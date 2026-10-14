@@ -1,11 +1,13 @@
 # Security Agent — Design Spec
 
 Date: 2026-10-14
-Status: Draft for review (rev 4: audit mode, validation gate)
+Status: Draft for review (rev 5: audit mode, validation gate, sensitive paths, positioning)
 
 ## 1. Purpose
 
 A **simple, unbloated** macOS file/network activity monitor that can also enforce per-process restrictions, plus an iOS companion. The author's motivation is that existing tools were overloaded with features and got in the way. Every feature below is checked against that: if it does not serve "see what apps do, and stop what you don't want", it is deferred.
+
+**Positioning:** *see and fence what your tools, dependencies and AI agents do.* Primary audience: Mac developers who run package managers and AI coding agents (supply-chain incidents such as Shai-Hulud, Nx "s1ngularity", GlassWorm and the LiteLLM PyPI compromise all hit this toolchain). Secondary: privacy-minded prosumers. The SDP controller and iOS companion are optional layers, not the pitch.
 
 ### Goals
 
@@ -281,7 +283,7 @@ Built only once the entitlement is granted; cancelled if denied. Same snapshot c
 ## 9. Host app (macOS UI)
 
 ### Monitor window (layout A: table + bottom inspector)
-- Toolbar: `Apps · Runs` switch, filter field, `All · Active · Blocked · Would block` segment, time range (`Live`, `5 m`, `1 h`, `24 h`), "Open fenced terminal".
+- Toolbar: `Apps · Runs` switch, filter field, `All · Active · Blocked · Would block · Sensitive` segment, time range (`Live`, `5 m`, `1 h`, `24 h`), "Open fenced terminal".
 - Overview table, one row per app (helpers grouped): app icon/name, files R/W/Del counts, net ↑/↓ bytes, distinct destinations, blocked count, activity sparkline.
 - Bottom inspector for the selected app, resizable, tabs:
   - **Files** — path, ops, count, last seen, verdict;
@@ -289,6 +291,11 @@ Built only once the entitlement is granted; cancelled if denied. Same snapshot c
   - **Process info** — signing identity, team, path, cdhash, PIDs, matched policies.
 - **Runs view** (`Runs` in the toolbar switch): one row per fenced run — command, label, started, duration, files touched outside the working directory, hosts contacted, blocked count. Inspector tabs: **Processes** (tree), **Files**, **Network**, **Blocked**.
 - **"+ Rule from selection"** on a file or destination row opens a prefilled sheet: scope (this file / this folder `**` / custom pattern; or this host / domain wildcard / IP / CIDR), operations, action, notify mode + message, target policy (existing for this app or new). Shows how many events in history the rule would have matched. New rules start in **audit**; a toggle switches to enforce. Saving requires authorization.
+
+### Sensitive paths
+- A built-in, editable list of sensitive locations: `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `.env` files, Keychain files (`~/Library/Keychains`), browser profiles (Safari, Chrome, Firefox, Arc, Brave), shell rc files (`~/.zshrc`, `~/.bashrc`, `~/.profile`), `~/Library/LaunchAgents`, `/Library/LaunchAgents`, `/Library/LaunchDaemons`.
+- Activity on these paths is **highlighted** (icon + color) in the Files tab, the Runs view and the companion; the overview table gets a "sensitive" count column and an `All · Active · Blocked · Would block · Sensitive` filter option.
+- Highlighting is display-only; it never blocks. "+ Rule from selection" on a highlighted row suggests the matching preset rule. The same list feeds the fence presets.
 
 ### Policy editor window
 - Sidebar list with status: remote, 🔒 locked, local pending sync ⏳, ⚠️ conflicted copy (draft, not enforced, with "Resubmit").
@@ -425,4 +432,4 @@ Built only once the entitlement is granted; cancelled if denied. Same snapshot c
 
 ## 17. Deferred
 
-CloudKit relay for the companion · SDP perimeter grants (`perimeter`) · system-wide child-process rules (needs ES) · evaluate `es_new_descendants_client` (Apple, 2026) as a fence backend with file `ask` · push notifications · remote "ask" answers · device groups / shared policy sets · signing-key rotation · on-device iOS network log (packet tunnel) · controller web UI.
+CloudKit relay for the companion · unusual-behavior detection (new domain, new sensitive path or new persistence item compared with a tool's normal pattern) · SDP perimeter grants (`perimeter`) · system-wide child-process rules (needs ES) · evaluate `es_new_descendants_client` (Apple, 2026) as a fence backend with file `ask` · push notifications · remote "ask" answers · device groups / shared policy sets · signing-key rotation · on-device iOS network log (packet tunnel) · controller web UI.
