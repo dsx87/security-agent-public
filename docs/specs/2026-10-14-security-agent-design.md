@@ -181,7 +181,7 @@ Format: JSON, validated by a versioned **JSON Schema** (`schema/policy.v1.json`)
 ## 7. NE system extension
 
 - `NEFilterDataProvider` (socket flows).
-- `handleNewFlow`: resolve process identity from the flow's audit token (`SecCode` lookup, cached per audit token — not deadline-bound but must be fast; cache hit expected), evaluate rules:
+- `handleNewFlow`: look up process identity by the flow's audit token in an in-memory cache. On a **cache miss**, `pause()` the flow, resolve identity (`SecCode` lookup) off the callback, cache it, then evaluate and `resumeFlow(_:with:)` — reusing the ask machinery. On a hit, evaluate rules directly:
   - allow → allow verdict with `statisticsReportFrequency` set, so byte counts arrive via `handle(_ report:)`;
   - block → drop;
   - ask → `pause()` the flow, send an ask request to the daemon → host app; `resumeFlow(_:with:)` on answer or on timeout with `ask.default`. If the host app is not running, `ask.default` applies after the timeout.
@@ -302,7 +302,7 @@ Format: JSON, validated by a versioned **JSON Schema** (`schema/policy.v1.json`)
 ## 13. Robustness and error handling
 
 - **ES deadlines**: in-memory decisions only; watchdog default response before the deadline; ES response cache; own processes muted; no calls into services that may themselves trigger AUTH events (directory services, code-signing, XPC, disk).
-- **NE**: no slow work in `handleNewFlow`; ask uses pause/resume.
+- **NE**: no slow work in `handleNewFlow`; identity cache misses and ask both use pause/resume.
 - **Hostile input**: SNI parser bounds-checked and fuzzed; paths handled as raw bytes (invalid UTF-8 tolerated, displayed escaped).
 - **Swift traps avoided**: no force-unwraps on external data, checked indexing, `UInt64` saturating counters. Swift 6 strict concurrency for data races.
 - **Bounded memory**: every cache/aggregator capped with eviction.
