@@ -1,7 +1,7 @@
 # Security Agent — Design Spec
 
 Date: 2026-10-14
-Status: Draft for review (rev 3: activity sources and file enforcers, fenced runs, ES deferred)
+Status: Draft for review (rev 4: audit mode, validation gate)
 
 ## 1. Purpose
 
@@ -106,6 +106,7 @@ Format: JSON, validated by a versioned **JSON Schema** (`schema/policy.v1.json`)
     "except": ["~/Documents/finance/public/**"],
     "ops": ["read", "write", "create", "delete", "rename"],
     "action": "block",
+    "audit": false,
     "user_note": { "mode": "banner", "message": "Finance data is restricted" }
   }],
   "network_rules": [{
@@ -142,6 +143,7 @@ Format: JSON, validated by a versioned **JSON Schema** (`schema/policy.v1.json`)
   - `except` — same shape as `dest` (hosts / cidrs / ports).
   - `direction` — `outbound | inbound | any`.
   - `action` — `block | alert | ask`; `ask` requires `ask.timeout_s` (5–120) and `ask.default` (`block | allow`).
+- `audit` — boolean on every file and network rule; absent = `false` (enforce). An audit rule is evaluated normally but **never changes the outcome**: the event is allowed and recorded as **"would have blocked"** (or "would have asked"). New rules created in the editor, from "+ Rule from selection", or on the iOS companion default to `audit: true` with `user_note.mode: "silent"`; built-in fence presets ship enforcing.
 - `user_note` — `{ mode: "silent" | "banner" | "alert", message?: string (≤ 200 chars) }`. `silent` = record only; `banner` = rate-limited notification; `alert` = persistent notification requiring a click.
 - `perimeter` — reserved for future SDP access grants; must be `null` in schema v1.
 
@@ -149,8 +151,10 @@ Format: JSON, validated by a versioned **JSON Schema** (`schema/policy.v1.json`)
 
 1. Default **allow**.
 2. For an event, collect rules from all enabled policies whose target matches the process and whose criteria match the event (and no `except` matches).
-3. Strongest action wins: `block` > `ask` > `alert` > allow.
-4. Notification uses the `user_note` of the winning rule (ties: first by policy name, then rule id — deterministic).
+3. Audit rules are evaluated separately: each matching audit rule records a "would have blocked/asked" decision but takes no part in step 4.
+4. Among enforcing rules, the strongest action wins: `block` > `ask` > `alert` > allow.
+5. Notification uses the `user_note` of the winning rule (ties: first by policy name, then rule id — deterministic). Audit decisions notify only if their `user_note.mode` is not `silent`.
+6. Mechanism notes: the NE extension and the fence proxy evaluate audit rules inline; audit file rules are **left out of fence sandbox profiles** and evaluated by the daemon against activity from the `ActivitySource` (so file audit inside fences needs `eslogger` or ES).
 
 ### Enforcement mapping by mechanism
 
@@ -277,18 +281,18 @@ Built only once the entitlement is granted; cancelled if denied. Same snapshot c
 ## 9. Host app (macOS UI)
 
 ### Monitor window (layout A: table + bottom inspector)
-- Toolbar: `Apps · Runs` switch, filter field, `All · Active · Blocked` segment, time range (`Live`, `5 m`, `1 h`, `24 h`), "Open fenced terminal".
+- Toolbar: `Apps · Runs` switch, filter field, `All · Active · Blocked · Would block` segment, time range (`Live`, `5 m`, `1 h`, `24 h`), "Open fenced terminal".
 - Overview table, one row per app (helpers grouped): app icon/name, files R/W/Del counts, net ↑/↓ bytes, distinct destinations, blocked count, activity sparkline.
 - Bottom inspector for the selected app, resizable, tabs:
   - **Files** — path, ops, count, last seen, verdict;
   - **Network** — destination (host or IP), port/proto, direction, ↑/↓ bytes, flows, verdict;
   - **Process info** — signing identity, team, path, cdhash, PIDs, matched policies.
 - **Runs view** (`Runs` in the toolbar switch): one row per fenced run — command, label, started, duration, files touched outside the working directory, hosts contacted, blocked count. Inspector tabs: **Processes** (tree), **Files**, **Network**, **Blocked**.
-- **"+ Rule from selection"** on a file or destination row opens a prefilled sheet: scope (this file / this folder `**` / custom pattern; or this host / domain wildcard / IP / CIDR), operations, action, notify mode + message, target policy (existing for this app or new). Shows how many events in history the rule would have matched. Saving requires authorization.
+- **"+ Rule from selection"** on a file or destination row opens a prefilled sheet: scope (this file / this folder `**` / custom pattern; or this host / domain wildcard / IP / CIDR), operations, action, notify mode + message, target policy (existing for this app or new). Shows how many events in history the rule would have matched. New rules start in **audit**; a toggle switches to enforce. Saving requires authorization.
 
 ### Policy editor window
 - Sidebar list with status: remote, 🔒 locked, local pending sync ⏳, ⚠️ conflicted copy (draft, not enforced, with "Resubmit").
-- Detail: header (name, enabled, revision, origin), **Applies to** (pick running app, drag an `.app`, manual entry, or a fence label; signing info filled automatically), **File rules**, **Network rules** (with the raw-IP warning), **Test this policy** (replay history against the draft).
+- Detail: header (name, enabled, revision, origin), **Applies to** (pick running app, drag an `.app`, manual entry, or a fence label; signing info filled automatically), **File rules**, **Network rules** (with the raw-IP warning), **Test this policy** (replay history against the draft). Each audit rule shows its "would have blocked" count since creation and a **"Start enforcing"** button.
 - Toolbar: mode + sync status, New, Import…, Export….
 - Locked policies open read-only. Save requires authorization.
 
@@ -320,8 +324,8 @@ Built only once the entitlement is granted; cancelled if denied. Same snapshot c
 
 ### 10.4 Local edits in server mode
 - Each edit is recorded as `{op_id, policy_id, base_revision, additions[], removals[]}`. An edit is decomposed at rule level:
-  - **Additions** (new rules, new target matchers, a modified rule's new version) take effect immediately as a local overlay.
-  - **Removals / loosening** (deleting or disabling a rule or policy, `block`→`alert`/`ask`/allow, adding or widening `except`, removing target matchers, the old version of a modified rule) remain enforced until the controller accepts.
+  - **Additions** (new rules, new target matchers, a modified rule's new version, switching a rule from audit to enforce) take effect immediately as a local overlay.
+  - **Removals / loosening** (deleting or disabling a rule or policy, switching a rule from enforce to audit, `block`→`alert`/`ask`/allow, adding or widening `except`, removing target matchers, the old version of a modified rule) remain enforced until the controller accepts.
   - While pending, both old and new versions are enforced; deny wins, so the device is never less protected than before the edit.
 - On connect, the log is sent. Per op the controller:
   - accepts (if `base_revision` is current), increments revision;
@@ -410,7 +414,11 @@ Built only once the entitlement is granted; cancelled if denied. Same snapshot c
 - **S1 Spike (1–2 days, throwaway, before M2)** — fences: profile operations and inheritance, denial log format and attribution, proxy with `npm`, `pip`, `git`, `claude`, self-sandboxing tools, signal restriction; `eslogger`: event coverage and CPU cost during a heavy build.
 - **M1 Network first** — NE extension, daemon (store, history, XPC), Monitor UI network-only.
 - **M2 Files & fences** — `eslogger` activity source, `fence` CLI + exec helper + proxy, Runs view, presets, Files tab, Protection status.
-- **M3 Editor** — policy editor, rule from selection, test against history, import/export, notifications, ask prompts. **Serverless v1 complete.**
+- **M3 Editor** — policy editor, rule from selection, audit mode, test against history, import/export, notifications, ask prompts. **Serverless v1 complete.**
+- **Validation gate (after M3)** — publish serverless v1 (GitHub release, Show HN, r/macapps, Claude Code / Cursor communities) and collect feedback for 6 weeks before starting M4. Initial, revisable targets: ≥ 300 GitHub stars or ≥ 1,000 downloads, and ≥ 5 independent requests for multi-device sync or a phone companion. Outcomes:
+  - targets met → continue with M4 and M5 as specified;
+  - usage strong but no demand for sync/companion → skip M4/M5, invest in M2/M3 depth (more presets, better reports) instead;
+  - weak usage → stop after v1; M4 is optional.
 - **M4 Server mode** — Go controller, enrollment, SPA, mTLS, sync with offline overlay, telemetry, mode lock.
 - **M5 iOS companion** — controller transport + Mac mini-controller transport and pairing.
 - **M-ES (conditional)** — ES extension as activity source (replaces `eslogger`) and system-wide file enforcer with self-protection. Starts when the entitlement is granted; cancelled if denied.
