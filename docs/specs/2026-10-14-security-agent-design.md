@@ -1,7 +1,7 @@
 # Security Agent — Design Spec
 
 Date: 2026-10-14
-Status: Draft for review
+Status: Draft for review (rev 2: file providers, fenced runs, ES deferred)
 
 ## 1. Purpose
 
@@ -11,7 +11,8 @@ A **simple, unbloated** macOS file/network activity monitor that can also enforc
 
 - Show which apps are active and roughly what they do with files and the network (overview table).
 - Drill into one app: which files it touched and how (read / write / create / delete / rename / exec), which destinations it talked to, bytes sent/received.
-- Enforce policies: per process, deny (or alert on, or ask about) file operations via Endpoint Security and network flows via a Network Extension content filter.
+- Enforce policies: per process, deny (or alert on, or ask about) network flows via a Network Extension content filter, and file operations via **fenced runs** (commands launched inside a generated macOS sandbox profile, covering the whole process tree) — and system-wide via Endpoint Security once the entitlement is granted.
+- Fenced runs produce a per-run report ("what did this `npm install` / agent session do"), with presets for package installers and AI coding agents.
 - Policies authored locally in an editor (including "rule from selection" in the monitor) or delivered from a user-hosted SDP controller, kept in sync both ways.
 - Work fully offline ("serverless") or with a controller ("server mode").
 - iOS companion to view activity and manage policies.
@@ -23,9 +24,10 @@ Kernel extensions, packet capture / deep content inspection, malware detection, 
 ## 2. Platform, distribution, constraints
 
 - **Targets:** macOS 15+ (agent + host app), iOS 18+ (companion). Swift 6 with strict concurrency, SwiftUI. Because of the macOS 15 floor, networking uses `NWConnection`/`NWListener` (not the macOS 26 `NetworkConnection` API).
-- **Entitlements:** Endpoint Security client entitlement is Apple-restricted; the author (paid Developer Program member) will request it. NE content-filter entitlement is available to any paid account. Until ES approval, ES development runs in a **macOS VM with SIP disabled** and `systemextensionsctl developer on`.
-- App must be installed in `/Applications` to activate system extensions; user must approve the extensions and grant Full Disk Access to the ES extension.
-- Distribution: Developer ID signed + notarized. README includes a demo video (others can't run the ES part without the entitlement or SIP off).
+- **Entitlements:** NE content-filter entitlement is available to any paid account. The Endpoint Security client entitlement is Apple-restricted; the author will request it now, but **ES development is deferred** until approval (and cancelled if denied). Nothing in v1 requires the ES entitlement or SIP changes: file monitoring uses `eslogger`, file enforcement uses fenced runs (§6).
+- App must be installed in `/Applications` to activate the NE system extension; user approves the extension and grants Full Disk Access to the agent daemon (needed by `eslogger`).
+- The host app and `fence` launcher are **not** App-Sandboxed (a sandboxed process cannot launch arbitrary commands), so Mac App Store distribution is not planned.
+- Distribution: Developer ID signed + notarized.
 
 ## 3. Modes
 
@@ -51,13 +53,13 @@ Kernel extensions, packet capture / deep content inspection, malware detection, 
    - monitor, policy editor                        - policy store, sync client
    - notifications, "ask" prompts                  - SQLite history (WAL)
    - serverless mini-controller for iOS            - live state, aggregation merge
-                                                         │ XPC (daemon is client)
-                                     ┌───────────────────┴──────────────────┐
-                              ES system extension                    NE system extension
-                              - enforcement client                   - NEFilterDataProvider
-                              - monitor client                       - matcher, aggregator, ask
-                              - matcher, aggregator                  - cached policy snapshot
-                              - cached policy snapshot
+                                                         │
+              ┌───────────────────────┬──────────────────┼────────────────────────┐
+     fence CLI (user-level)      eslogger (spawned     NE system extension     ES system extension
+     - C exec helper applies      by daemon; file +    - NEFilterDataProvider  (only if entitled;
+       sandbox profile            process events)      - matcher, aggregator,    replaces eslogger)
+     - local proxy (per run)                             ask, cached snapshot
+     - XPC to daemon
 
  Shared Swift package (all Apple targets): Policy model · JSON Schema validation · Matcher ·
  XPC protocols · controller/companion API client · formatting
@@ -67,13 +69,13 @@ Kernel extensions, packet capture / deep content inspection, malware detection, 
 
 - **Host app** — a menu-bar app launched at login (`SMAppService.mainApp`); windows (Monitor, Policies) open on demand. Owns everything that needs the user session: notifications, "ask" prompts, Authorization Services prompts (Touch ID / admin password), and the serverless mini-controller listener. Never enforces anything.
 - **Agent daemon** — root LaunchDaemon registered via `SMAppService.daemon`. The always-on hub: policy store, mode/enrollment state, sync with the controller, history database, merging deltas from both extensions, serving the host app. Never on a deadline-critical path.
-- **ES system extension** — enforcement and file/process monitoring. Keeps an on-disk cached policy snapshot so enforcement survives daemon restarts.
-- **NE system extension** — network flow monitoring and enforcement. Same snapshot caching.
-- **Two extensions, not one:** failure isolation (an ES crash doesn't drop network filtering), independent activation (NE works before ES approval), and lean deadline-critical processes.
+- **File providers** (§6) — `eslogger` (monitoring, v1), fenced runs (enforcement for launched process trees, v1), ES system extension (system-wide monitoring + enforcement, conditional on the entitlement). One provider interface in the daemon.
+- **NE system extension** — network flow monitoring and enforcement. Keeps an on-disk cached policy snapshot so enforcement survives daemon restarts.
+- **ES as a separate extension (when built):** failure isolation (an ES crash doesn't drop network filtering), independent activation, and lean deadline-critical processes.
 
 **IPC**
 - The daemon is the XPC **client** of both extensions, connecting to their declared Mach services (`NSEndpointSecurityMachServiceName`, `NEMachServiceName`), avoiding sandbox mach-lookup exceptions in the NE extension. Connections are bidirectional (exported objects on both sides) so extensions push deltas.
-- The host app connects to the daemon's Mach service.
+- The host app and the `fence` CLI connect to the daemon's Mach service.
 - **Every XPC listener validates the peer's code-signing requirement** (team ID + bundle identifier) before accepting.
 
 ## 5. Policy model
@@ -94,7 +96,8 @@ Format: JSON, validated by a versioned **JSON Schema** (`schema/policy.v1.json`)
     "match": [
       { "signing_id": "com.tinyspeck.slackmacgap", "team_id": "BQR82RBBHL" },
       { "signing_id": "com.apple.curl", "platform": true },
-      { "path": "/opt/tools/unsigned-bin", "cdhash": "a1b2…" }
+      { "path": "/opt/tools/unsigned-bin", "cdhash": "a1b2…" },
+      { "fence": "ai-agent" }
     ]
   },
   "file_rules": [{
@@ -127,7 +130,8 @@ Format: JSON, validated by a versioned **JSON Schema** (`schema/policy.v1.json`)
 - `target.match` — list; a process matches the policy if it matches **any** entry. Entry kinds:
   - `signing_id` + `team_id` (third-party signed code),
   - `signing_id` + `platform: true` (Apple platform binaries),
-  - `path` + optional `cdhash` (unsigned/ad-hoc code; the editor encourages pinning `cdhash`).
+  - `path` + optional `cdhash` (unsigned/ad-hoc code; the editor encourages pinning `cdhash`),
+  - `fence` + label — applies to every process of a fenced run launched with that label (§6.2). Signature/path entries apply system-wide; `fence` entries apply only inside fences.
 - `file_rules[]`:
   - `paths`, `except` — glob patterns (`*` within a component, `**` across components). `~` expands to the home directory of the user the process runs as.
   - `ops` ⊆ `read | write | create | delete | rename | exec`.
@@ -148,7 +152,30 @@ Format: JSON, validated by a versioned **JSON Schema** (`schema/policy.v1.json`)
 3. Strongest action wins: `block` > `ask` > `alert` > allow.
 4. Notification uses the `user_note` of the winning rule (ties: first by policy name, then rule id — deterministic).
 
-### ES operation mapping
+### Enforcement mapping by provider
+
+| Rule | NE extension | Fenced run | ES extension (conditional) |
+|---|---|---|---|
+| network `block` / `alert` | ✓ | ✓ (fence proxy; NE also applies) | — |
+| network `ask` | ✓ | ✓ (proxy waits for the answer) | — |
+| file `block` | — | ✓ (sandbox profile) | ✓ |
+| file `alert` | — | recorded via `eslogger` | ✓ |
+| scope | process | whole launched process tree | process |
+
+### Sandbox profile mapping (fenced runs)
+
+| op | SBPL operation |
+|---|---|
+| read | `file-read-data` (metadata stays readable so listing/`stat` keep working) |
+| write | `file-write-data` |
+| create | `file-write-create` |
+| delete | `file-write-unlink` |
+| rename | `file-write-unlink` on the source / `file-write-create` on the destination |
+| exec | `process-exec` |
+
+Profiles start from `(allow default)`; each `block` rule becomes `deny` filters (`subpath` / `regex` compiled from globs, `~` and the run's working directory passed as profile parameters); `except` becomes a later `allow` (later rules win). Exact operation names are verified in spike S1.
+
+### ES operation mapping (conditional milestone)
 
 | op | ES events |
 |---|---|
@@ -165,10 +192,49 @@ Format: JSON, validated by a versioned **JSON Schema** (`schema/policy.v1.json`)
 
 - No write enforcement after open: already-open descriptors and memory-mapped writes are not stopped.
 - Host rules depend on a known hostname; apps connecting by raw IP are only matched by `cidrs` (editor shows a warning on host-only rules).
-- Rules apply to the matched process only, not its children (deferred, §17).
+- Outside fences, rules apply to the matched process only, not its children (system-wide subtree rules need ES; §17). Inside a fence the whole launched tree is covered.
+- Fences cover only commands launched through `fence`; GUI apps started by Launch Services (Finder, Dock) do not inherit the sandbox.
 - Established network flows are not re-evaluated when a policy changes; new flows are.
 
-## 6. ES system extension
+## 6. File activity and enforcement providers
+
+The daemon talks to file providers through one interface (`FileEventProvider`: start/stop, capabilities, a stream of normalized process and file events, and `apply(snapshot)` for providers that enforce). Aggregation (key `(process identity, path, op)` → count, first/last seen, verdict; capped per process and globally; 1 s delta flush; `block` events immediate) is shared code. A **Protection status** panel shows which providers are active and what is actually enforced.
+
+| Provider | Requires | Monitors | Enforces | Scope |
+|---|---|---|---|---|
+| `eslogger` (v1) | root daemon + Full Disk Access, macOS 13+ | file + process events | — | all processes |
+| Fenced runs (v1) | nothing extra (user-level) | blocks (sandbox log), network via proxy; files via `eslogger` | file `block`; network `block`/`ask` via proxy | launched process tree |
+| ES extension (conditional) | ES entitlement | file + process events | file `block`, self-protection | all processes |
+
+When the ES provider is active it replaces `eslogger`.
+
+### 6.1 `eslogger` provider (v1 file monitor)
+- The daemon spawns `/usr/bin/eslogger` with the events `exec fork exit open close create unlink rename` and JSON output, reading one JSON object per line.
+- Tolerant decoder: only required fields are validated; unknown fields ignored. Apple states `eslogger` output is not intended for applications and may change, so: decoder fixtures per macOS version, and if the decode-failure rate crosses a threshold the provider marks itself **degraded** (shown in Protection status) instead of failing hard.
+- Supervised with restart + backoff; each restart is a **monitoring-gap** event.
+- `eslogger` cannot mute; the daemon drops its own processes and the mute list immediately after decoding. Its CPU cost under heavy load (e.g. an Xcode build) is measured in spike S1; if too high, `open` is dropped and read visibility degrades to writes/creates/deletes/renames only.
+- Process identity (signing ID, team ID, cdhash, platform flag, audit tokens) comes from the event data, same as ES. Fork/exec events maintain the process tree used to attribute activity to fenced runs.
+
+### 6.2 Fenced runs (v1 file enforcement)
+- **Entry points:** `fence run [--fence <label>] -- <command> [args…]` (CLI installed by the app; label defaults to `default`), and **"Open fenced terminal"** in the host app (opens Terminal with a shell started via `fence run`, label chosen from a menu). Shell aliases (`alias npm='fence run --fence installers -- npm'`) are documented.
+- **Policies:** every enabled policy whose `target.match` contains `{ "fence": "<label>" }`. Built-in presets ship as editable local policies:
+  - `installers` — deny read/write of `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.kube`, `~/.npmrc` tokens, Keychain files, browser profiles; deny writes to shell rc files and `~/Library/LaunchAgents`; network only through the proxy with registry hosts allowed and others `ask`.
+  - `ai-agent` — same secret and persistence denials, `.env` files outside the working directory denied; network through the proxy with `ask` for unknown hosts.
+- **Launch sequence:**
+  1. `fence` (Developer ID signed, not sandboxed) registers the run with the daemon over XPC: run id, label, command, working directory, user. The daemon returns the compiled profile and the run's network rules.
+  2. `fence` starts a **local proxy** for this run (HTTP CONNECT + SOCKS5 on `127.0.0.1`, ephemeral port). It enforces the run's network rules using the hostname from CONNECT/SOCKS, forwards `ask` to the daemon → host app, and logs destinations and bytes.
+  3. `fence` spawns a minimal C helper that applies the profile with `sandbox_init_with_parameters` and `exec`s the command, with proxy environment variables set (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and lowercase variants).
+  4. The profile allows outbound network only to the proxy's port (plus Unix-domain sockets needed by system services) — tools that ignore proxy settings fail closed. Signals are restricted to the run's own processes.
+  5. `fence` stays as the outer parent (outside the sandbox), reports exit status, and closes the run.
+- The sandbox is inherited by every descendant and cannot be removed by them.
+- **Blocks:** the daemon follows the unified log for sandbox denials and attributes them to runs by process tree (from `eslogger`), falling back to the run's root PID ancestry. Tagging denials with the run id inside the profile is evaluated in spike S1.
+- **NE interplay:** proxied traffic leaves the Mac from the `fence` process; the NE extension attributes it to the run (it recognizes the `fence` binary by signing identity and asks the daemon for the PID → run mapping).
+- **Run record:** run id, label, command, cwd, start/end, exit code, processes, files (from `eslogger`, filtered to the run's tree), destinations (proxy + NE), blocked events. Stored with the history and the same retention.
+- **Limits:** only launched process trees; no file `ask` (profile is static); file `alert` needs `eslogger`; tools that apply their own sandbox may conflict (spike S1); `sandbox-exec`/`sandbox_init*` are deprecated and SBPL is undocumented — the provider interface keeps this replaceable. DNS lookups through system resolver sockets are a residual exfiltration channel.
+
+### 6.3 ES system extension (conditional milestone)
+
+Built only once the entitlement is granted; cancelled if denied. Same snapshot caching as the NE extension.
 
 - **Two ES clients in one extension:**
   - *Enforcement client* — subscribes to the AUTH events in §5; uses **inverted muting** so only processes targeted by some enabled policy deliver events. Self-protection rules (§12.3) are also enforced here.
@@ -201,23 +267,25 @@ Format: JSON, validated by a versioned **JSON Schema** (`schema/policy.v1.json`)
   - individual records for every `block`/`ask` decision and for protection-gap events,
   - retention default 24 h, configurable 1–72 h; pruning runs periodically.
 - **Live state** — in-memory current window for the Monitor's "Live" view.
+- **Providers** — supervises `eslogger` and (when present) the ES extension; follows the unified log for sandbox denials; keeps the fenced-run registry (run id ↔ process tree, proxy port) and run records.
 - **Host app API** — snapshot + 1 Hz deltas while subscribed; range queries (Live / 5 m / 1 h / 24 h); policy CRUD (requires authorization, §12.1); "test policy against history"; notification and ask relay.
 - **Server mode** — sync client (§10), telemetry upload of 5-minute summaries, offline backlog ≤ 24 h (oldest dropped first).
 
 ## 9. Host app (macOS UI)
 
 ### Monitor window (layout A: table + bottom inspector)
-- Toolbar: filter field, `All · Active · Blocked` segment, time range (`Live`, `5 m`, `1 h`, `24 h`).
+- Toolbar: `Apps · Runs` switch, filter field, `All · Active · Blocked` segment, time range (`Live`, `5 m`, `1 h`, `24 h`), "Open fenced terminal".
 - Overview table, one row per app (helpers grouped): app icon/name, files R/W/Del counts, net ↑/↓ bytes, distinct destinations, blocked count, activity sparkline.
 - Bottom inspector for the selected app, resizable, tabs:
   - **Files** — path, ops, count, last seen, verdict;
   - **Network** — destination (host or IP), port/proto, direction, ↑/↓ bytes, flows, verdict;
   - **Process info** — signing identity, team, path, cdhash, PIDs, matched policies.
+- **Runs view** (`Runs` in the toolbar switch): one row per fenced run — command, label, started, duration, files touched outside the working directory, hosts contacted, blocked count. Inspector tabs: **Processes** (tree), **Files**, **Network**, **Blocked**.
 - **"+ Rule from selection"** on a file or destination row opens a prefilled sheet: scope (this file / this folder `**` / custom pattern; or this host / domain wildcard / IP / CIDR), operations, action, notify mode + message, target policy (existing for this app or new). Shows how many events in history the rule would have matched. Saving requires authorization.
 
 ### Policy editor window
 - Sidebar list with status: remote, 🔒 locked, local pending sync ⏳, ⚠️ conflicted copy (draft, not enforced, with "Resubmit").
-- Detail: header (name, enabled, revision, origin), **Applies to** (pick running app, drag an `.app`, or manual entry; signing info filled automatically), **File rules**, **Network rules** (with the raw-IP warning), **Test this policy** (replay history against the draft).
+- Detail: header (name, enabled, revision, origin), **Applies to** (pick running app, drag an `.app`, manual entry, or a fence label; signing info filled automatically), **File rules**, **Network rules** (with the raw-IP warning), **Test this policy** (replay history against the draft).
 - Toolbar: mode + sync status, New, Import…, Export….
 - Locked policies open read-only. Save requires authorization.
 
@@ -226,7 +294,8 @@ Format: JSON, validated by a versioned **JSON Schema** (`schema/policy.v1.json`)
 - Ask prompt: app, destination, rule message, Allow / Block, countdown to the default.
 
 ### Settings
-- Mode and enrollment (paste enrollment token; show recovery code once), history retention, monitor mute list, companion access (serverless pairing), launch at login.
+- Mode and enrollment (paste enrollment token; show recovery code once), history retention, monitor mute list, companion access (serverless pairing), launch at login, install `fence` CLI.
+- **Protection status**: active providers, degraded states, monitoring gaps; also reflected in the menu-bar icon.
 
 ## 10. Server mode: sync and SDP protocol
 
@@ -289,14 +358,16 @@ Format: JSON, validated by a versioned **JSON Schema** (`schema/policy.v1.json`)
 ### 12.2 `locked`
 - Controller-owned. The daemon rejects any local change to a locked policy, including changing `locked`, and rejects local attempts to set `locked` on any policy. Signed bundle bytes are re-verified on load, so on-disk tampering is detected.
 
-### 12.3 Self-protection (ES)
-- Deny modification/deletion of the agent's binaries, app bundle, policy store, history and settings by any process other than the daemon.
-- Updating or uninstalling the app (manual in v1) goes through an authorized "Prepare for update / uninstall" action that suspends self-protection for a short window (§12.1); with mode lock on it also requires an unenroll or recovery code to uninstall.
-- Deny `AUTH_SIGNAL` (terminating signals) and `AUTH_PROC_SUSPEND_RESUME` targeting agent processes from non-agent processes.
+### 12.3 Self-protection
+- **Without ES (v1):** the policy store, history and settings are root-owned `0600`, written only by the root daemon. This stops user-level malware and non-admin users, but a local admin can stop the daemon — so in v1, `locked` and mode lock hold against non-admin users and user-level code only (documented).
+- **With the ES provider (M-ES):**
+  - Deny modification/deletion of the agent's binaries, app bundle, policy store, history and settings by any process other than the daemon.
+  - Updating or uninstalling the app goes through an authorized "Prepare for update / uninstall" action that suspends self-protection for a short window (§12.1); with mode lock on it also requires an unenroll or recovery code to uninstall.
+  - Deny `AUTH_SIGNAL` (terminating signals) and `AUTH_PROC_SUSPEND_RESUME` targeting agent processes from non-agent processes.
 - Policies that target platform binaries (`platform: true`) must set `acknowledge_platform: true` (schema-enforced; the editor shows a warning), to avoid bricking the system with rules on core OS processes.
 
 ### 12.4 Threat model
-- In scope: user-level malware, non-admin users, accidental edits, network attackers against sync/companion channels, tampering with on-disk policy files.
+- In scope: user-level malware, non-admin users, accidental edits, network attackers against sync/companion channels, tampering with on-disk policy files, and (inside fences) malicious dependencies and misbehaving AI agents.
 - Out of scope: attackers with kernel access, or local admins with physical access willing to boot to Recovery and disable SIP; compromise of the user-hosted controller itself (the controller is the policy authority by design).
 
 ## 13. Robustness and error handling
@@ -310,6 +381,8 @@ Format: JSON, validated by a versioned **JSON Schema** (`schema/policy.v1.json`)
 - **Graceful stop**: NE `stopFilter` and ES `SIGTERM` handler (dispatch signal source) flush before exit.
 - **Daemon down**: extensions keep enforcing from their cached snapshot and buffer deltas in a bounded ring; replay on reconnect.
 - **Controller down**: last signed bundle enforced; edits queue (§10.4); telemetry backlog bounded.
+- **`eslogger`**: supervised restart with backoff; tolerant decoding; degraded state instead of crashing on format changes.
+- **Fences**: if the daemon is unreachable, `fence` refuses to start the command (fail closed) unless `--no-daemon` is given with a cached profile; proxy failures close connections rather than bypassing.
 
 ## 14. iOS companion
 
@@ -321,21 +394,24 @@ Format: JSON, validated by a versioned **JSON Schema** (`schema/policy.v1.json`)
 
 - **Shared package (Swift Testing)**: matcher (globs, `~`, `except`, action order, tie-break), schema validation, edit decomposition into additions/removals, bundle signature verification and anti-rollback, `user_note` handling.
 - **Cross-language conformance**: golden JSON fixtures (valid/invalid policies, bundles, edit logs with expected outcomes) run by both Swift and Go test suites.
-- **Fuzzing**: SNI parser, path-byte handling, policy JSON decoding.
+- **Fuzzing**: SNI parser, path-byte handling, policy JSON decoding, `eslogger` line decoder.
+- **Fences**: policy → SBPL compiler golden tests; integration tests run real commands under fences and assert denials and proxy decisions (runs in CI — no root or SIP changes needed); `eslogger` decoder fixtures per macOS version.
 - **Extensions**: ES/NE adapters kept thin over pure logic (event → decision, aggregation) tested with synthetic events. VM integration script: a signed test binary performs reads/writes/deletes/renames on protected paths and network calls to chosen hosts; assertions on verdicts and recorded history. Decision-latency benchmark (p99) against the ES deadline.
 - **Daemon**: store, history bucketing/pruning, snapshot compilation; sync client against the Go controller in Docker (conflicts, locked policies, replayed SPA/bundles, mode lock, unenroll and recovery codes).
 - **Go controller**: unit + integration tests (SPA replay window, mTLS, signing).
-- **CI (GitHub Actions)**: macOS — build, shared-package and app unit tests; Linux — Go tests and conformance fixtures. ES/NE integration is a documented manual VM run (needs SIP off).
+- **CI (GitHub Actions)**: macOS — build, shared-package and app unit tests; Linux — Go tests and conformance fixtures. NE (and later ES) integration is a documented manual VM run.
 
 ## 16. Milestones (each gets its own implementation plan)
 
 - **M0 Foundations** — repo, Xcode project + shared package (model, schema, matcher) with tests, VM dev-setup guide.
-- **M1 Network first** — NE extension, daemon (store, history, XPC), Monitor UI network-only. Demo-able without the ES entitlement.
-- **M2 Endpoint Security** — ES extension (monitor + enforcement + self-protection), Files tab.
+- **S1 Spike (1–2 days, throwaway, before M2)** — fences: profile operations and inheritance, denial log format and attribution, proxy with `npm`, `pip`, `git`, `claude`, self-sandboxing tools, signal restriction; `eslogger`: event coverage and CPU cost during a heavy build.
+- **M1 Network first** — NE extension, daemon (store, history, XPC), Monitor UI network-only.
+- **M2 Files & fences** — `eslogger` provider, `fence` CLI + exec helper + proxy, Runs view, presets, Files tab, Protection status.
 - **M3 Editor** — policy editor, rule from selection, test against history, import/export, notifications, ask prompts. **Serverless v1 complete.**
 - **M4 Server mode** — Go controller, enrollment, SPA, mTLS, sync with offline overlay, telemetry, mode lock.
 - **M5 iOS companion** — controller transport + Mac mini-controller transport and pairing.
+- **M-ES (conditional)** — ES extension provider (system-wide file enforcement, self-protection, replaces `eslogger`). Starts when the entitlement is granted; cancelled if denied.
 
 ## 17. Deferred
 
-CloudKit relay for the companion · SDP perimeter grants (`perimeter`) · rules inherited by child processes · push notifications · remote "ask" answers · device groups / shared policy sets · signing-key rotation · on-device iOS network log (packet tunnel) · controller web UI.
+CloudKit relay for the companion · SDP perimeter grants (`perimeter`) · system-wide child-process rules (needs ES) · evaluate `es_new_descendants_client` (Apple, 2026) as a fence backend with file `ask` · push notifications · remote "ask" answers · device groups / shared policy sets · signing-key rotation · on-device iOS network log (packet tunnel) · controller web UI.
