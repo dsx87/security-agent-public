@@ -358,7 +358,7 @@ Built only once the entitlement is granted; cancelled if denied. Same snapshot c
 - Ask prompt: app or run, destination, rule message, **Allow once / Allow for this run** (fenced runs) **/ Block**, countdown to the default.
 
 ### Settings
-- Mode and enrollment (paste enrollment token; show recovery code once), history retention, monitor mute list, companion access (serverless pairing), launch at login, install `fence` CLI.
+- Mode and enrollment (paste enrollment token; show recovery code once), history retention, monitor mute list, companion access (serverless pairing), launch at login, install `fence` CLI, debug logging per component and **Export diagnostics** (§13.1).
 - **Protection status**: installation state of the daemon, extension and filter (§4.1), active activity source, active enforcers and their coverage, degraded states, monitoring gaps; also reflected in the menu-bar icon.
 
 ## 10. Server mode: sync protocol
@@ -455,6 +455,30 @@ Server mode starts only after the validation gate, so these are resolved in the 
 - **`eslogger`**: supervised restart with backoff; tolerant decoding; degraded state instead of crashing on format changes.
 - **Fences**: if the daemon is unreachable, `fence` refuses to start the command (fail closed) unless `--no-daemon` is given with a cached profile (user-writable, so it protects only against code inside the fence); proxy failures close connections rather than bypassing.
 
+### 13.1 Diagnostic logs
+
+Logs about our own components, for debugging — separate from the activity history (§8), which records what monitored apps do. Rationale: ADR 0016.
+
+- **One file per component**, each written only by that component:
+
+  | Component | File | Access |
+  |---|---|---|
+  | Agent daemon | `/Library/Logs/<bundle-id>/daemon.log` | root, readable by `admin` (`0640`) |
+  | NE extension (and ES extension, if built) | inside the extension's container (`ne.log`, `es.log`) | root |
+  | Host app | `~/Library/Logs/<bundle-id>/app.log` | user |
+  | `fence` CLI | `~/Library/Logs/<bundle-id>/fence.log` | user |
+
+- **Record** — one line per entry, at least: UTC time with milliseconds, level, component, **PID**, call site (`#fileID:#line #function`; Swift has no automatic class name, and the file normally holds one type), message:
+  `2026-10-15T10:22:31.123Z INFO daemon[412] Daemon/Store.swift:142 save(_:) — policy set saved (rev 42)`
+- **Levels:** `ERROR`, `WARNING`, `INFO`, `DEBUG`. Default `INFO`; `DEBUG` is switched on per component in Settings. User activity (paths, hosts, commands) is logged only at `DEBUG`. Exact log statements are decided during implementation.
+- **Rotation:** when a file reaches **10 MB** it is closed, compressed to `<component>.<UTC timestamp>.log.gz`, and a new file is started. The **10 newest archives** per component are kept; older ones are deleted. Log files are never removed on restart, update or crash.
+- **Two instances at once:** every line carries the PID. On start each process takes an advisory lock on `<component>.lock` next to its log. If the lock is held by another live process, the newcomer logs a `WARNING` naming the other PID and keeps writing to the same file (`O_APPEND`, one write per line), so both instances show up interleaved; only the lock holder rotates. Each process logs a start line (version, PID, parent PID) and a stop line.
+- **Writing** is asynchronous and buffered, flushed on every `ERROR` and at least once a second, so the NE and ES hot paths never wait on disk; a crash loses at most about a second of lower-level lines.
+- **Reading:** `fence logs [--component …] [--level …] [--since …] [--follow]` merges the files by timestamp. User-level files are read directly; daemon and extension logs are streamed by the daemon over XPC to admin callers only.
+- **Export diagnostics** (Settings): the daemon zips all current logs and archives plus a state dump (versions, Protection status, settings without secrets) for bug reports.
+- **Go controller:** the same line format to stdout by default (Docker convention), optionally to a file with the same rotation; tokens, keys and recovery codes are never logged.
+- One shared logging module in the shared package (Swift) implements format, levels, rotation and locking for all Apple components.
+
 ## 14. iOS companion
 
 - Server mode: enrolls as `operator` with the controller (QR scan). Serverless: pairs with a Mac (§11). Face ID to open.
@@ -465,6 +489,7 @@ Server mode starts only after the validation gate, so these are resolved in the 
 
 - **Shared package (Swift Testing)**: matcher (globs, `~`, `except`, action order, tie-break), schema validation, edit decomposition into additions/removals, bundle signature verification and anti-rollback, `user_note` handling.
 - **Cross-language conformance**: golden JSON fixtures (valid/invalid policies, bundles, edit logs with expected outcomes) run by both Swift and Go test suites.
+- **Diagnostic logging**: line format, level filtering, rotation at 10 MB, archive cap of 10, two-writer locking and the PID warning, merge order in `fence logs`.
 - **Fuzzing**: SNI parser, path-byte handling, policy JSON decoding, `eslogger` line decoder, proxy request parsing (HTTP CONNECT, SOCKS5).
 - **Fences**: policy → SBPL compiler golden tests; integration tests run real commands under fences and assert denials and proxy decisions, including the S1 escape and nesting matrix as a regression suite — every escape route must stay denied (runs in CI — no root or SIP changes needed); `eslogger` decoder fixtures per macOS version.
 - **Extensions**: ES/NE adapters kept thin over pure logic (event → decision, aggregation) tested with synthetic events. VM integration script: a signed test binary performs reads/writes/deletes/renames on protected paths and network calls to chosen hosts; assertions on verdicts and recorded history. Decision-latency benchmark (p99) against the ES deadline.
@@ -476,7 +501,7 @@ Server mode starts only after the validation gate, so these are resolved in the 
 
 Fences are the core feature and the riskiest part, so they are proven first.
 
-- **M0 Foundations** — repo, Xcode project + shared package (model, schema, matcher) with tests, VM dev-setup guide.
+- **M0 Foundations** — repo, Xcode project + shared package (model, schema, matcher, diagnostic logging §13.1) with tests, VM dev-setup guide.
 - **S1 Spike (2–3 days, throwaway, before M1)** — a **pass/fail matrix**; any failure in items 1, 3, 5 or 6 sends the design back to this spec before M1:
   1. *Escapes* — `open -a`, `open <url>`, `osascript` → System Events, Docker socket, tmux, ssh ControlMaster, emacsclient, `launchctl submit`: all denied by the containment baseline.
   2. *Nesting* — failure mode and detection for Claude Code sandbox mode and Codex CLI inside a fence.
