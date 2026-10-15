@@ -9,7 +9,8 @@ Our own components (host app, daemon, NE/ES extensions, `fence`, controller) nee
 - One text log file per component, written only by that component; one line per record with time, level, component, **PID**, call site (`file:line function`) and message.
 - Levels `ERROR`, `WARNING`, `INFO`, `DEBUG`; default `INFO`; user activity only at `DEBUG`.
 - Rotate at **10 MB** into compressed archives; keep the **10 newest** per component. Never removed on restart, update or crash.
-- PID on every line plus an advisory lock per component, so two simultaneous instances are visible (a `WARNING` names the other PID).
+- PID on every line plus an advisory lock per component, so two simultaneous instances of the daemon, host app or an extension are visible (a `WARNING` names the other PID); several `fence` processes are normal and not warned about.
+- Rotation by rename; every writer reopens when the file's inode changes, so concurrent writers lose no lines.
 - `fence logs` merges the files by timestamp; **Export diagnostics** zips them for bug reports.
 
 ## Consequences
