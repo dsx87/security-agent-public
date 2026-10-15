@@ -323,10 +323,11 @@ Built only once the entitlement is granted; cancelled if denied. Same snapshot c
   - 1-minute buckets per `(process, item)` (item = file path+op or destination tuple),
   - individual records for every `block`/`ask` decision and for protection-gap events,
   - retention default 24 h, configurable 1–72 h; pruning runs periodically.
+- **Audit log** — append-only, hash-chained record of protection changes, 90-day retention (§12.5).
 - **Live state** — in-memory current window for the Monitor's "Live" view.
 - **Sources and enforcers** — supervises `eslogger` and (when present) the ES extension; follows the unified log for sandbox denials; keeps the fenced-run registry (run id ↔ process tree, proxy port) and run records.
 - **Host app API** — snapshot + 1 Hz deltas while subscribed; range queries (Live / 5 m / 1 h / 24 h); policy CRUD (requires authorization, §12.1); "test policy against history"; notification and ask relay.
-- **Server mode** — sync client (§10), telemetry upload of 5-minute summaries, offline backlog ≤ 24 h (oldest dropped first).
+- **Server mode** — sync client (§10), telemetry upload of 5-minute summaries, offline backlog ≤ 24 h (oldest dropped first); audit-log upload (§12.5).
 
 ## 9. Host app (macOS UI)
 
@@ -358,7 +359,7 @@ Built only once the entitlement is granted; cancelled if denied. Same snapshot c
 - Ask prompt: app or run, destination, rule message, **Allow once / Allow for this run** (fenced runs) **/ Block**, countdown to the default.
 
 ### Settings
-- Mode and enrollment (paste enrollment token; show recovery code once), history retention, monitor mute list, companion access (serverless pairing), launch at login, install `fence` CLI, debug logging per component and **Export diagnostics** (§13.1).
+- Mode and enrollment (paste enrollment token; show recovery code once), history retention, monitor mute list, companion access (serverless pairing), launch at login, install `fence` CLI, debug logging per component and **Export diagnostics** (§13.1), **Change log** (§12.5).
 - **Protection status**: installation state of the daemon, extension and filter (§4.1), active activity source, active enforcers and their coverage, degraded states, monitoring gaps; also reflected in the menu-bar icon.
 
 ## 10. Server mode: sync protocol
@@ -390,6 +391,7 @@ Built only once the entitlement is granted; cancelled if denied. Same snapshot c
 
 ### 10.5 Telemetry
 - 5-minute summaries (same shape as history buckets). Offline backlog ≤ 24 h, oldest dropped first.
+- Audit-log entries (§12.5) are uploaded on the same channel; they are never dropped from the backlog within the audit retention period. The controller stores them per device.
 
 ### 10.6 Leaving server mode / mode lock
 - Controller setting **mode lock** (per device). With mode lock on, leaving server mode requires one of:
@@ -441,6 +443,23 @@ Server mode starts only after the validation gate, so these are resolved in the 
 - In scope: user-level malware, non-admin users, accidental edits, network attackers against sync/companion channels, tampering with on-disk policy files, and (inside fences) malicious dependencies and misbehaving AI agents.
 - Out of scope: attackers with kernel access, or local admins with physical access willing to boot to Recovery and disable SIP; compromise of the user-hosted controller itself (the controller is the policy authority by design).
 
+### 12.5 Audit log
+
+An append-only record of every change to protection — who changed what, when, and whether it worked. Separate from the activity history (§8) and from diagnostic logs (§13.1).
+
+- **Written only by the daemon**, which is the component that applies every change, so no change path can skip it.
+- **Recorded events:**
+  - policies: create, edit (rule-level additions/removals summary), delete, enable/disable, audit ↔ enforce switches, import; in server mode, sync results (accepted, conflict, rejected) and new signed bundles applied;
+  - modes and enrollment: mode switches, enrollment, unenrollment, mode-lock changes, unenroll-code and recovery-code attempts (including failures);
+  - companion: pairing, unpairing, every signed change from a phone;
+  - settings that weaken protection (retention, mute list, presets) and Export diagnostics;
+  - protection state: extension or filter disabled/re-enabled, Full Disk Access lost/restored, daemon start/stop.
+- **Entry:** sequence number, UTC time, actor (local user name + UID from the authorization, companion key fingerprint, or controller), source (host app, `fence`, companion, controller sync), action, target (policy id, setting), revision before/after, result (`ok | denied | failed`), detail (JSON), and the SHA-256 hash of the previous entry.
+- **Tamper evidence:** the hash chain makes edits or deletions inside the log detectable (the daemon verifies the chain on start and records a break as an entry). In v1 a local admin can still delete the whole log (§12.3); in server mode the controller's copy is the reference.
+- **Storage:** its own table in the daemon's SQLite database (root, `0600`), never pruned with the 24 h history. Retention default 90 days, configurable 30–365.
+- **Viewing:** Settings → **Change log** (filter by type and date, JSON export); the iOS companion shows the device's change log.
+- **Server mode:** entries are uploaded to the controller with telemetry; unlike telemetry, audit entries are never dropped from the offline backlog within the retention period.
+
 ## 13. Robustness and error handling
 
 - **ES deadlines**: in-memory decisions only; watchdog default response before the deadline; ES response cache; own processes muted; no calls into services that may themselves trigger AUTH events (directory services, code-signing, XPC, disk).
@@ -482,13 +501,14 @@ Logs about our own components, for debugging — separate from the activity hist
 ## 14. iOS companion
 
 - Server mode: enrolls as `operator` with the controller (QR scan). Serverless: pairs with a Mac (§11). Face ID to open.
-- Screens: Devices (online/last seen, mode lock, sync revision, recent protection gaps) → Device activity (overview table → app detail with Files / Network, read-only) → Blocked feed; Policies (view/edit/create, lock/unlock in server mode) using the shared model, validation and matcher (preview of what a rule matches); Unenroll code (server mode, mode-locked Macs).
+- Screens: Devices (online/last seen, mode lock, sync revision, recent protection gaps, change log) → Device activity (overview table → app detail with Files / Network, read-only) → Blocked feed; Policies (view/edit/create, lock/unlock in server mode) using the shared model, validation and matcher (preview of what a rule matches); Unenroll code (server mode, mode-locked Macs).
 - Not in v1: push notifications, answering "ask" prompts remotely, on-device network log, CloudKit relay.
 
 ## 15. Testing
 
 - **Shared package (Swift Testing)**: matcher (globs, `~`, `except`, action order, tie-break), schema validation, edit decomposition into additions/removals, bundle signature verification and anti-rollback, `user_note` handling.
 - **Cross-language conformance**: golden JSON fixtures (valid/invalid policies, bundles, edit logs with expected outcomes) run by both Swift and Go test suites.
+- **Audit log**: an entry for every change path (policy CRUD, mode, pairing, codes, settings), hash-chain verification and break detection, retention independent of history, backlog never dropped.
 - **Diagnostic logging**: line format, level filtering, rotation at 10 MB, archive cap of 10, two-writer locking and the PID warning, merge order in `fence logs`.
 - **Fuzzing**: SNI parser, path-byte handling, policy JSON decoding, `eslogger` line decoder, proxy request parsing (HTTP CONNECT, SOCKS5).
 - **Fences**: policy → SBPL compiler golden tests; integration tests run real commands under fences and assert denials and proxy decisions, including the S1 escape and nesting matrix as a regression suite — every escape route must stay denied (runs in CI — no root or SIP changes needed); `eslogger` decoder fixtures per macOS version.

@@ -1,0 +1,17 @@
+# 0017 — Hash-chained audit log of protection changes
+
+- Status: Accepted · Date: 2026-10-15 · Spec: §12.5
+
+## Context
+A security tool must answer "who weakened protection, and when?". Activity history (24 h) and diagnostic logs (rotated, for debugging) don't serve that: they expire quickly and aren't designed as evidence.
+
+## Decision
+The daemon keeps an append-only audit log of every protection change (policies, modes, enrollment, codes, pairing, weakening settings, extension/filter state), with actor, source, revisions and result. Entries are hash-chained, kept 90 days by default, shown as **Change log** in Settings and on the companion, and uploaded to the controller in server mode without being dropped from the backlog.
+
+## Consequences
+- Every change path must go through the daemon (already true) and emit an entry; tests cover each path.
+- Tampering inside the log is detectable; deleting the whole log is not preventable in v1 for a local admin — the controller copy is the reference in server mode.
+
+## Alternatives rejected
+- Reusing the activity history — 24 h retention and different shape.
+- Reusing diagnostic logs — rotated away, not structured, not tamper-evident.

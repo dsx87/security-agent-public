@@ -25,3 +25,4 @@ Rules:
 | [0014](0014-milestones-fences-first.md) | Fences first, S1 pass/fail matrix, validation gate | Accepted |
 | [0015](0015-platform-floor.md) | macOS 15+ / iOS 18+, Swift 6 | Accepted |
 | [0016](0016-diagnostic-logs-in-files.md) | Diagnostic logs in rotated per-component text files | Accepted |
+| [0017](0017-audit-log.md) | Hash-chained audit log of protection changes | Accepted |
