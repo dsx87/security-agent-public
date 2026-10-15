@@ -1,7 +1,7 @@
 # Security Agent — Design Spec
 
 Date: 2026-10-14
-Status: Draft for review (rev 6: SDP deferred; installation and activation by the host app)
+Status: Draft for review (rev 7: review fixes — fence containment, proxy, NE `ask`, companion signing, milestone order)
 
 ## 1. Purpose
 
@@ -78,18 +78,19 @@ Kernel extensions, packet capture / deep content inspection, malware detection, 
 **IPC**
 - The daemon is the XPC **client** of both extensions, connecting to their declared Mach services (`NSEndpointSecurityMachServiceName`, `NEMachServiceName`), avoiding sandbox mach-lookup exceptions in the NE extension. Connections are bidirectional (exported objects on both sides) so extensions push deltas.
 - The host app and the `fence` CLI connect to the daemon's Mach service.
-- **Every XPC listener validates the peer's code-signing requirement** (team ID + bundle identifier) before accepting.
+- **Every XPC listener validates the peer's code-signing requirement** before accepting: team ID + bundle identifier for app components; team ID + signing identifier for the `fence` CLI, which has no bundle (`setCodeSigningRequirement`).
+- The daemon also **authorizes per method**: caller UID from the audit token, run ownership (a user can only see and close their own runs), and the Authorization right for mutating methods (§12.1).
 
 ### 4.1 Installation and activation (host app)
 
 Every install step is performed by the host app. The APIs act on the calling app's own bundle and need the user session, so the root daemon cannot do them.
 
-**First-run onboarding** (one guided screen per step, each showing its current state):
+**First-run onboarding** (one guided screen per step, each showing its current state). Steps 1, 2, 5 and 6 ship in M1; steps 3 and 4 ship with the network extension in M2.
 1. **Location** — verify the app runs from `/Applications`; otherwise offer to move it.
 2. **Daemon** — `SMAppService.daemon(plistName:).register()`. If the status is `requiresApproval`, open System Settings → Login Items & Extensions (`SMAppService.openSystemSettingsLoginItems()`).
 3. **NE system extension** — `OSSystemExtensionRequest.activationRequest` for the extension embedded in `Contents/Library/SystemExtensions`; the user approves it in System Settings.
 4. **Filter** — `NEFilterManager.shared()`: load, set the provider configuration (`filterSockets = true`) and `isEnabled = true`, then `saveToPreferences`. The system shows its "filter network content" prompt.
-5. **Full Disk Access** for the daemon (needed by `eslogger`) — a manual step in System Settings, guided with instructions; the daemon reports when access is confirmed.
+5. **Full Disk Access** for the daemon (needed by `eslogger`) — a manual step: the user adds the daemon with "+" in System Settings → Privacy & Security → Full Disk Access (the daemon carries an embedded Info.plist so it shows with a name). The daemon reports when access is confirmed. A LaunchDaemon cannot trigger the prompt itself, and whether the grant covers the `eslogger` child process is verified in S1; the fallback, if needed, is decided there.
 6. **`fence` CLI** — optional install.
 
 **Updates** — on launch after an update, the host app submits the activation request again; the delegate answers `actionForReplacingExtension` with `.replace`. The daemon registration is checked and repeated if needed.
@@ -163,7 +164,7 @@ Format: JSON, validated by a versioned **JSON Schema** (`schema/policy.v1.json`)
   - `dest.cidrs`, `dest.ports` (empty = any), `dest.protocol` — `tcp | udp | any`.
   - `except` — same shape as `dest` (hosts / cidrs / ports).
   - `direction` — `outbound | inbound | any`.
-  - `action` — `block | alert | ask`; `ask` requires `ask.timeout_s` (5–120) and `ask.default` (`block | allow`).
+  - `action` — `block | alert | ask`; `ask` requires `ask.timeout_s` (5–120) and `ask.default` (`block | allow`). `ask` applies to TCP flows only: a UDP flow matching an `ask` rule gets `ask.default` immediately (the system drops a paused UDP flow after 10 s).
 - `audit` — boolean on every file and network rule; absent = `false` (enforce). An audit rule is evaluated normally but **never changes the outcome**: the event is allowed and recorded as **"would have blocked"** (or "would have asked"). New rules created in the editor, from "+ Rule from selection", or on the iOS companion default to `audit: true` with `user_note.mode: "silent"`; built-in fence presets ship enforcing.
 - `user_note` — `{ mode: "silent" | "banner" | "alert", message?: string (≤ 200 chars) }`. `silent` = record only; `banner` = rate-limited notification; `alert` = persistent notification requiring a click.
 
@@ -180,8 +181,8 @@ Format: JSON, validated by a versioned **JSON Schema** (`schema/policy.v1.json`)
 
 | Rule | NE extension | Fenced run | ES extension (conditional) |
 |---|---|---|---|
-| network `block` / `alert` | ✓ | ✓ (fence proxy; NE also applies) | — |
-| network `ask` | ✓ | ✓ (proxy waits for the answer) | — |
+| network `block` / `alert` | ✓ | ✓ (fence proxy; NE records only) | — |
+| network `ask` | ✓ (TCP only) | ✓ (proxy waits for the answer) | — |
 | file `block` | — | ✓ (sandbox profile) | ✓ |
 | file `alert` | — | recorded via `eslogger` | ✓ |
 | scope | process | whole launched process tree | process |
@@ -195,9 +196,11 @@ Format: JSON, validated by a versioned **JSON Schema** (`schema/policy.v1.json`)
 | create | `file-write-create` |
 | delete | `file-write-unlink` |
 | rename | `file-write-unlink` on the source / `file-write-create` on the destination |
+
+Because rename has no SBPL operation of its own, inside fences `create`, `delete` and `rename` collapse: a rule with any of them is compiled as all three (the editor shows this). Other operations: truncate and metadata writes count as `write`; hard links and clones of a read-denied file are denied (verified), and creating a link or clone inside a denied folder counts as `create`; `exchangedata`/swap renames count as `rename`; descriptors opened before the sandbox was applied are not covered (`fence` opens none).
 | exec | `process-exec` |
 
-Profiles start from `(allow default)`; each `block` rule becomes `deny` filters (`subpath` / `regex` compiled from globs, `~` and the run's working directory passed as profile parameters); `except` becomes a later `allow` (later rules win). Exact operation names are verified in spike S1.
+Profiles start from `(allow default)` plus the containment baseline (§6.2). Each `block` rule becomes one `deny` whose filter carries its own exceptions — e.g. `(deny file-read-data (require-all (subpath A) (require-not (subpath A/public))) (with message "run:<id> rule:<id>"))` — so an `except` never reopens a path denied by another rule or policy (globs compile to `subpath` / `regex`). Paths are canonicalized at compile time: glob prefixes go through `realpath` (`/tmp` → `/private/tmp`, verified; symlinked folders resolved), and `~` and the working directory are passed as canonical profile parameters. Exact operation names, the `/Users` firmlink, iCloud folders and cross-policy overlap are S1 acceptance tests.
 
 ### ES operation mapping (conditional milestone)
 
@@ -217,7 +220,8 @@ Profiles start from `(allow default)`; each `block` rule becomes `deny` filters 
 - No write enforcement after open: already-open descriptors and memory-mapped writes are not stopped.
 - IP/CIDR rules always match. Host rules match only when the hostname is known (`remoteHostname` for Network.framework/URLSession apps, or TLS SNI); otherwise the flow is matched by IP only, so a host-only rule cannot match it (editor shows a warning on host-only rules).
 - Outside fences, rules apply to the matched process only, not its children (system-wide subtree rules need ES; §17). Inside a fence the whole launched tree is covered.
-- Fences cover only commands launched through `fence`; GUI apps started by Launch Services (Finder, Dock) do not inherit the sandbox.
+- Fences cover only commands launched through `fence`; GUI apps started by Launch Services (Finder, Dock) do not inherit the sandbox. Fence-specific limits (delegated work, nested sandboxes, per-run profiles, system-wide network policies) are listed in §6.2.
+- `ask` holds TCP flows only; UDP gets the rule's default at once.
 - Established network flows are not re-evaluated when a policy changes; new flows are.
 - The network filter can be turned off in System Settings (Network → Filters) or the extension removed. The daemon detects this and records a protection gap; only the host app can re-enable it, with the user's approval (§4.1).
 
@@ -237,36 +241,59 @@ Two separate protocols, each with one job. The daemon combines them; the shared 
 Network is handled separately by the NE extension (§7) and the fence proxy (§6.2). A **Protection status** panel lists the active source, the active enforcers with their coverage, and any degraded state or gaps.
 
 ### 6.1 `eslogger` activity source (v1)
-- The daemon spawns `/usr/bin/eslogger` with the events `exec fork exit open close create unlink rename` and JSON output, reading one JSON object per line.
+- The daemon spawns `/usr/bin/eslogger` with the events `exec fork exit open close create unlink rename btm_launch_item_add` and JSON output, reading one JSON object per line. Candidate events, kept if S1 shows the cost is acceptable: `write truncate link clone copyfile uipc_connect xpc_connect`.
+- Needs Full Disk Access for the responsible process, granted to the daemon during onboarding (§4.1); coverage of the spawned `eslogger` is verified in S1.
 - Tolerant decoder: only required fields are validated; unknown fields ignored. Apple states `eslogger` output is not intended for applications and may change, so: decoder fixtures per macOS version, and if the decode-failure rate crosses a threshold the source reports **degraded** health (shown in Protection status) instead of failing hard.
 - Supervised with restart + backoff; each restart is a **monitoring-gap** event.
-- `eslogger` cannot mute; the daemon drops its own processes and the mute list immediately after decoding. Its CPU cost under heavy load (e.g. an Xcode build) is measured in spike S1; if too high, `open` is dropped and read visibility degrades to writes/creates/deletes/renames only.
+- `eslogger` suppresses events from its own process group; the daemon drops its own processes and the mute list immediately after decoding. Its CPU cost under heavy load (e.g. an Xcode build) is measured in spike S1; if too high, `open` is dropped and read visibility degrades to writes/creates/deletes/renames only.
+- **Delivery guarantee: best effort.** `open`/`close` show which files a process opened for reading or writing and whether it modified them — not every read or write call; operations derived this way are labelled *inferred* in the UI. Decode failures, dropped lines and restarts are counted and recorded as monitoring gaps.
 - Process identity (signing ID, team ID, cdhash, platform flag, audit tokens) comes from the event data, same as ES. Fork/exec events maintain the process tree used to attribute activity to fenced runs.
 
 ### 6.2 Fenced runs — file enforcer (v1)
 - **Entry points:** `fence run [--fence <label>] -- <command> [args…]` (CLI installed by the app; label defaults to `default`), and **"Open fenced terminal"** in the host app (opens Terminal with a shell started via `fence run`, label chosen from a menu). Shell aliases (`alias npm='fence run --fence installers -- npm'`) are documented.
-- **Policies:** every enabled policy whose `target.match` contains `{ "fence": "<label>" }`. Built-in presets ship as editable local policies:
-  - `installers` — deny read/write of `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.kube`, `~/.npmrc` tokens, Keychain files, browser profiles; deny writes to shell rc files and `~/Library/LaunchAgents`; network only through the proxy with registry hosts allowed and others `ask`.
-  - `ai-agent` — same secret and persistence denials, `.env` files outside the working directory denied; network through the proxy with `ask` for unknown hosts.
+- **Containment baseline** — part of every fence profile, independent of policies (exact rules verified in S1):
+  - *Network:* all outbound network is denied, including Unix-domain sockets (`network*` covers both; verified), except the run's proxy port and an explicit socket allowlist: the system resolver socket only when the preset enables resolver access, and the ssh-agent socket (`SSH_AUTH_SOCK`) only in `ai-agent`. This also closes Docker, tmux, emacsclient and ssh ControlMaster sockets. Direct loopback connections are denied too, so local services cannot be used to get around the proxy.
+  - *Delegation:* `(deny lsopen)`, `(deny appleevent-send)`, and `mach-lookup` denied for the Launch Services and Apple Events services, so `open -a`, `open <url>` and `osascript` cannot hand work to unfenced processes. Submitting jobs to `launchd` from inside a sandbox is already refused by the system (verified).
+  - *Signals* are restricted to the run's own processes.
+  - *Inbound:* `network-bind` and inbound connections on loopback are allowed in `ai-agent` (dev servers) and denied in `installers`.
+- **Policies:** every enabled policy whose `target.match` contains `{ "fence": "<label>" }`. Built-in presets ship as editable local policies, built from the sensitive-path categories in §9:
+  - `installers` — block read/write of **secrets**; block writes to **persistence** paths; writes under `~/.config/**` are `alert`; network: registry hosts allowed, others `ask` (default `block`); resolver access off.
+  - `ai-agent` — block read/write of secrets, except read of `~/.ssh/known_hosts` and `~/.ssh/config`; `.env` files outside the working directory blocked; block writes to persistence paths, except the agent's own state and settings (`~/.claude.json`, `~/.claude/settings.json`) and `~/.config/**`, which are `alert` because agents update them during normal work; network `ask` for unknown hosts; resolver access off; ssh-agent socket allowed (keys stay unreadable, but the agent can still authenticate with them — documented).
+- **Run-report flags** (not rules, and not part of the global sensitive-path highlighting): writes that persist in the working directory (`.git/hooks/**`, `.envrc`, `.vscode/tasks.json`, `package.json`) and new login/background items (`eslogger` `btm_launch_item_add`).
+- **Nested sandboxes are impossible:** a process inside a fence cannot apply its own sandbox (`sandbox_apply` fails; verified). Tools that sandbox themselves (Claude Code's sandbox mode, Codex CLI, Bazel/Nix darwin sandboxes) must run with their own sandbox off inside a fence — the fence replaces it. `fence` detects the failure and marks it in the run report. GUI apps and Electron/Chromium apps inside fences are unsupported.
 - **Launch sequence:**
-  1. `fence` (Developer ID signed, not sandboxed) registers the run with the daemon over XPC: run id, label, command, working directory, user. The daemon returns the compiled profile and the run's network rules.
-  2. `fence` starts a **local proxy** for this run (HTTP CONNECT + SOCKS5 on `127.0.0.1`, ephemeral port). It enforces the run's network rules using the hostname from CONNECT/SOCKS, forwards `ask` to the daemon → host app, and logs destinations and bytes.
-  3. `fence` spawns a minimal C helper that applies the profile with `sandbox_init_with_parameters` and `exec`s the command, with proxy environment variables set (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and lowercase variants).
-  4. The profile allows outbound network only to the proxy's port (plus Unix-domain sockets needed by system services) — tools that ignore proxy settings fail closed. Signals are restricted to the run's own processes.
+  1. `fence` (Developer ID signed, not sandboxed) registers the run with the daemon over XPC: run id, label, command, working directory, user. The daemon returns the compiled profile and the run's network rules. If the host app is not running, `fence` launches it so `ask` prompts can be shown.
+  2. `fence` starts a **local proxy** for this run (HTTP CONNECT + SOCKS5 on `127.0.0.1`, ephemeral port) with random per-run credentials.
+  3. `fence` spawns a minimal C helper that applies the profile with `sandbox_init_with_parameters` and `exec`s the command with this environment: proxy variables carrying the credentials (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and lowercase variants, as `http://run:<token>@127.0.0.1:<port>`), `NO_PROXY` cleared, `NODE_USE_ENV_PROXY=1` (Node's built-in `fetch` ignores proxy variables otherwise); in `ai-agent` also `GIT_SSH_COMMAND` with a `ProxyCommand` of `fence connect %h %p`, so git over SSH goes through the proxy. Which tools honour credentials in proxy URLs is verified in S1.
+  4. Tools that ignore proxy settings fail closed (the baseline denies direct network).
   5. `fence` stays as the outer parent (outside the sandbox), reports exit status, and closes the run.
 - The sandbox is inherited by every descendant and cannot be removed by them.
-- **Blocks:** the daemon follows the unified log for sandbox denials and attributes them to runs by process tree (from `eslogger`), falling back to the run's root PID ancestry. Tagging denials with the run id inside the profile is evaluated in spike S1.
-- **NE interplay:** proxied traffic leaves the Mac from the `fence` process; the NE extension attributes it to the run (it recognizes the `fence` binary by signing identity and asks the daemon for the PID → run mapping).
-- **Run record:** run id, label, command, cwd, start/end, exit code, processes, files (from `eslogger`, filtered to the run's tree), destinations (proxy + NE), blocked events. Stored with the history and the same retention.
-- **Limits:** only launched process trees; no file `ask` (profile is static); file `alert` needs `eslogger`; tools that apply their own sandbox may conflict (spike S1); `sandbox-exec`/`sandbox_init*` are deprecated and SBPL is undocumented — the `FileEnforcer` protocol keeps this replaceable. DNS lookups through system resolver sockets are a residual exfiltration channel.
+- **Proxy** — the network enforcer for fenced runs; it applies the policies targeting the run's fence label:
+  - Clients must present the run's credentials (`Proxy-Authorization` or SOCKS5 username/password). Where macOS exposes the peer process of a loopback connection, it must also belong to the run's process tree (feasibility checked in S1).
+  - The proxy resolves the hostname itself, evaluates host and CIDR rules against the hostname and the resolved addresses together (strongest action wins), and connects only to an address it evaluated — no second lookup. IPv4 and IPv6 are handled alike; SOCKS5 requests with a raw IP are matched by CIDR only; SOCKS5 UDP is refused.
+  - Local destinations (`127.0.0.0/8`, `::1`) are reachable only through the proxy and matched by normal rules; presets `ask` for them.
+  - `ask` answers: **Allow once**, **Allow for this run**, **Block**.
+- **Blocks:** every `deny` carries `(with message "run:<id> rule:<id>")`; the daemon follows the unified log for sandbox denials and attributes them by this tag (verified for the run id). The kernel de-duplicates repeated reports, so blocked counts are lower bounds.
+- **NE interplay:** proxied traffic leaves the Mac from the `fence` process. The NE extension recognizes the `fence` binary by signing identity and **records these flows without enforcing them**; the daemon merges them with the proxy's log (hostname, run) via the PID → run mapping. This avoids double prompts and double counts.
+- **Profile lifetime:** a run keeps the profile and network rules it started with; policy changes apply to new runs.
+- **Run record:** run id, label, command, cwd, start/end, exit code, processes, files (from `eslogger`, filtered to the run's tree), destinations (proxy + NE), blocked events, flags. Stored with the history and the same retention.
+- **Limits:**
+  - only launched process trees; no file `ask` (the profile is static); file `alert` needs `eslogger`;
+  - delegated work: the baseline closes the known routes, but anything an already-running, unfenced process does on the run's behalf through a route not covered is outside the fence;
+  - system-wide (signature-based) network policies do not apply to traffic inside a fence: the NE sees `fence`, and the proxy applies only fence-label policies;
+  - fences protect against code inside the fence, not against the user: commands can be run without `fence`, and `--no-daemon` cached profiles are user-writable;
+  - tools that open a browser (OAuth logins) cannot do so inside a fence; run logins outside fences;
+  - `sandbox-exec`/`sandbox_init*` are deprecated and SBPL is undocumented — the `FileEnforcer` protocol keeps this replaceable;
+  - when a preset enables resolver access, DNS queries are a residual exfiltration channel.
 
 ### 6.3 ES system extension — source and enforcer (conditional milestone)
 
 Built only once the entitlement is granted; cancelled if denied. Same snapshot caching as the NE extension.
 
-- **Two ES clients in one extension:**
-  - *Enforcement client* — subscribes to the AUTH events in §5; uses **inverted muting** so only processes targeted by some enabled policy deliver events. Self-protection rules (§12.3) are also enforced here.
-  - *Monitor client* — subscribes to `NOTIFY_EXEC/FORK/EXIT` (process table) and `NOTIFY_OPEN`, `NOTIFY_CLOSE` (with `modified`), `NOTIFY_CREATE`, `NOTIFY_UNLINK`, `NOTIFY_RENAME` for all processes, minus a configurable mute list of noisy system paths and processes. Our own processes are muted in both clients.
+- **Three ES clients in one extension:**
+  - *Enforcement client* — subscribes to the AUTH events in §5; uses **inverted muting** so only processes targeted by some enabled policy deliver events.
+  - *Self-protection client* — subscribes to the AUTH events for §12.3 from **all** processes (inverted muting would hide attackers), muted by target path to the agent's own files so only relevant events arrive.
+  - *Monitor client* — subscribes to `NOTIFY_EXEC/FORK/EXIT` (process table) and `NOTIFY_OPEN`, `NOTIFY_CLOSE` (with `modified`), `NOTIFY_CREATE`, `NOTIFY_UNLINK`, `NOTIFY_RENAME` for all processes, minus a configurable mute list of noisy system paths and processes. Our own processes are muted in the enforcement and monitor clients.
 - **Process identity** comes directly from `es_process_t` (signing ID, team ID, cdhash, platform flag) and is cached per audit token at exec; no code-signing API calls on the decision path.
 - **Decision path rules** (crash/deadline safety, §13): in-memory only; no disk, network, XPC, directory-service or code-signing calls. A watchdog responds with the safe default before `deadline` minus a margin. Allowed results are cached via the ES response cache; `es_clear_cache` is called on every policy snapshot change.
 - **Aggregator** — key `(process identity, path, op)` → count, first/last seen, verdict. Capped per process (top N paths + an "other" bucket) and globally. Flushes deltas to the daemon every 1 s; `block` events are sent immediately and individually.
@@ -278,8 +305,9 @@ Built only once the entitlement is granted; cancelled if denied. Same snapshot c
 - `handleNewFlow`: look up process identity by the flow's audit token in an in-memory cache. On a **cache miss**, `pause()` the flow, resolve identity (`SecCode` lookup) off the callback, cache it, then evaluate and `resumeFlow(_:with:)` — reusing the ask machinery. On a hit, evaluate rules directly:
   - allow → allow verdict with `statisticsReportFrequency` set, so byte counts arrive via `handle(_ report:)`;
   - block → drop;
-  - ask → `pause()` the flow, send an ask request to the daemon → host app; `resumeFlow(_:with:)` on answer or on timeout with `ask.default`. If the host app is not running, `ask.default` applies after the timeout.
-- **Hostname**: `remoteHostname` when present; otherwise, only if hostname is needed (a host rule could apply, or for display), peek the first outbound bytes and parse the TLS ClientHello SNI with a bounds-checked parser (fuzzed). Otherwise IP only.
+  - ask (TCP) → `pause()` the flow, send an ask request to the daemon → host app; `resumeFlow(_:with:)` on answer or on timeout with `ask.default`. If the host app is not running, `ask.default` applies after the timeout. UDP flows get `ask.default` immediately.
+- **Flows from `fence`** (recognized by signing identity) are recorded but not enforced — the fence proxy enforces them (§6.2).
+- **Hostname**: `remoteHostname` when present (set for Network.framework/URLSession flows); otherwise, only if hostname is needed (a host rule could apply, or for display), peek the outbound bytes up to the end of the first TLS record (at most 16 KiB) and parse the ClientHello SNI with a bounds-checked parser (fuzzed). If the bytes are not a ClientHello or carry no SNI (QUIC has no plaintext SNI; Encrypted Client Hello hides it), the host is unknown: host rules do not match, `*` and CIDR rules do.
 - **Attribution**: records both the source process and the responsible app (e.g. browser networking helpers grouped under the browser).
 - **Aggregator** — key `(process, host|ip, port, protocol, direction)` → bytes up/down, flow count, verdict. Same flush rules as ES.
 - Graceful shutdown in `stopFilter(with:completionHandler:)` flushes before completing.
@@ -312,9 +340,11 @@ Built only once the entitlement is granted; cancelled if denied. Same snapshot c
 - **"+ Rule from selection"** on a file or destination row opens a prefilled sheet: scope (this file / this folder `**` / custom pattern; or this host / domain wildcard / IP / CIDR), operations, action, notify mode + message, target policy (existing for this app or new). Shows how many events in history the rule would have matched. New rules start in **audit**; a toggle switches to enforce. Saving requires authorization.
 
 ### Sensitive paths
-- A built-in, editable list of sensitive locations: `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `.env` files, Keychain files (`~/Library/Keychains`), browser profiles (Safari, Chrome, Firefox, Arc, Brave), shell rc files (`~/.zshrc`, `~/.bashrc`, `~/.profile`), `~/Library/LaunchAgents`, `/Library/LaunchAgents`, `/Library/LaunchDaemons`.
+- A built-in, editable list of sensitive locations in two categories:
+  - **Secrets:** `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.cargo/credentials.toml`, `.env` files, Keychain files (`~/Library/Keychains`), browser profiles (Safari, Chrome, Firefox, Arc, Brave).
+  - **Persistence:** shell startup files (`~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.bashrc`, `~/.bash_profile`, `~/.profile`), `~/.gitconfig`, `~/.ssh/config`, `~/.cargo/config.toml`, agent and editor settings (`~/.claude/settings.json`, `~/.claude.json`, VS Code `User/settings.json`), `~/Library/LaunchAgents`, `/Library/LaunchAgents`, `/Library/LaunchDaemons`, `/private/var/at`.
 - Activity on these paths is **highlighted** (icon + color) in the Files tab, the Runs view and the companion; the overview table gets a "sensitive" count column and an `All · Active · Blocked · Would block · Sensitive` filter option.
-- Highlighting is display-only; it never blocks. "+ Rule from selection" on a highlighted row suggests the matching preset rule. The same list feeds the fence presets.
+- Highlighting is display-only; it never blocks. "+ Rule from selection" on a highlighted row suggests the matching preset rule. The same categories feed the fence presets (§6.2).
 
 ### Policy editor window
 - Sidebar list with status: remote, 🔒 locked, local pending sync ⏳, ⚠️ conflicted copy (draft, not enforced, with "Resubmit").
@@ -324,7 +354,7 @@ Built only once the entitlement is granted; cancelled if denied. Same snapshot c
 
 ### Notifications and prompts
 - Delivered per winning rule's `user_note`. `banner` is rate-limited to 1 per (process, rule) per 60 s, with a grouped count.
-- Ask prompt: app, destination, rule message, Allow / Block, countdown to the default.
+- Ask prompt: app or run, destination, rule message, **Allow once / Allow for this run** (fenced runs) **/ Block**, countdown to the default.
 
 ### Settings
 - Mode and enrollment (paste enrollment token; show recovery code once), history retention, monitor mute list, companion access (serverless pairing), launch at login, install `fence` CLI.
@@ -373,18 +403,27 @@ Built only once the entitlement is granted; cancelled if denied. Same snapshot c
 - REST + WebSocket API used by Mac agents and iOS operators (operator role: read device list, summaries, blocked feed; policy CRUD incl. lock/unlock; issue unenroll codes).
 - v1: one policy set per device; "copy policy set from device X" helper.
 
+### 10.8 Open issues (deliberately deferred to the M4 spec)
+Server mode starts only after the validation gate, so these are resolved in the M4 spec rather than now:
+- The offline overlay cannot express policy-level changes (`enabled`, target, `ask` timeouts); several edits on one base revision; no idempotency or acknowledgements.
+- "Never fail open" needs recovery rules: atomic bundle + revision persistence, a last-good generation, and behaviour when no valid generation exists.
+- Mode lock and the enrollment generation sit outside signed state; unenroll-nonce consumption and recovery-code entropy and throttling are unspecified.
+- Certificate and key lifecycle: renewal and revocation.
+
 ## 11. Serverless companion channel (Mac as mini-controller)
 
 - Enabled in Settings ("Companion access"); the **host app** (user-level, never the root daemon) runs an `NWListener`, advertised via Bonjour; a manual address is supported for remote access over the user's own VPN (WireGuard, Tailscale).
-- **Pairing** (requires admin authorization on the Mac): the Mac shows a QR code with a random 256-bit pairing secret, the Mac's certificate fingerprint and address. The phone sends its Secure-Enclave-backed public key, authenticated with the pairing secret; the Mac records it as an `operator`. No passcode-derived TLS-PSK.
+- **Pairing** (requires admin authorization on the Mac): the Mac shows a QR code with a random 256-bit pairing secret, the Mac's certificate fingerprint and address. The phone sends its Secure-Enclave-backed public key, authenticated with the pairing secret; the daemon stores it as an `operator` key. No passcode-derived TLS-PSK.
 - Transport: **TLS 1.3 with mutually pinned certificates**.
-- API: the same companion API as the controller (same Swift client on iOS), subset relevant to one device: activity (1-minute buckets from local history), blocked feed, policies CRUD. Policy changes go through the daemon with the authorization granted at pairing time.
+- API: the same companion API as the controller (same Swift client on iOS), subset relevant to one device: activity (1-minute buckets from local history), blocked feed, policies CRUD. **Every policy change is signed by the phone's operator key** over a fresh nonce issued by the daemon; the host app only relays it, and the daemon verifies the signature against the operator keys it stored at pairing. Pairing registers the key; it gives the host app no standing authority.
 - iOS needs `NSLocalNetworkUsageDescription` and `NSBonjourServices`.
 
 ## 12. Security model
 
 ### 12.1 Authorization of local changes
 - Policy edits, mode switches, pairing and settings that weaken protection require an **Authorization Services** right (admin; Touch ID supported). The host app obtains it and passes the external form; **the daemon verifies the right** — the UI is never trusted.
+- The right is a custom right registered by the daemon with an admin-authentication rule; whether Touch ID is offered depends on that rule definition, verified with the first authorized change (M1).
+- Changes from the iOS companion are authorized by operator signatures instead (§11).
 
 ### 12.2 `locked`
 - Controller-owned. The daemon rejects any local change to a locked policy, including changing `locked`, and rejects local attempts to set `locked` on any policy. Signed bundle bytes are re-verified on load, so on-disk tampering is detected.
@@ -413,7 +452,7 @@ Built only once the entitlement is granted; cancelled if denied. Same snapshot c
 - **Daemon down**: extensions keep enforcing from their cached snapshot and buffer deltas in a bounded ring; replay on reconnect.
 - **Controller down**: last signed bundle enforced; edits queue (§10.4); telemetry backlog bounded.
 - **`eslogger`**: supervised restart with backoff; tolerant decoding; degraded state instead of crashing on format changes.
-- **Fences**: if the daemon is unreachable, `fence` refuses to start the command (fail closed) unless `--no-daemon` is given with a cached profile; proxy failures close connections rather than bypassing.
+- **Fences**: if the daemon is unreachable, `fence` refuses to start the command (fail closed) unless `--no-daemon` is given with a cached profile (user-writable, so it protects only against code inside the fence); proxy failures close connections rather than bypassing.
 
 ## 14. iOS companion
 
@@ -425,8 +464,8 @@ Built only once the entitlement is granted; cancelled if denied. Same snapshot c
 
 - **Shared package (Swift Testing)**: matcher (globs, `~`, `except`, action order, tie-break), schema validation, edit decomposition into additions/removals, bundle signature verification and anti-rollback, `user_note` handling.
 - **Cross-language conformance**: golden JSON fixtures (valid/invalid policies, bundles, edit logs with expected outcomes) run by both Swift and Go test suites.
-- **Fuzzing**: SNI parser, path-byte handling, policy JSON decoding, `eslogger` line decoder.
-- **Fences**: policy → SBPL compiler golden tests; integration tests run real commands under fences and assert denials and proxy decisions (runs in CI — no root or SIP changes needed); `eslogger` decoder fixtures per macOS version.
+- **Fuzzing**: SNI parser, path-byte handling, policy JSON decoding, `eslogger` line decoder, proxy request parsing (HTTP CONNECT, SOCKS5).
+- **Fences**: policy → SBPL compiler golden tests; integration tests run real commands under fences and assert denials and proxy decisions, including the S1 escape and nesting matrix as a regression suite — every escape route must stay denied (runs in CI — no root or SIP changes needed); `eslogger` decoder fixtures per macOS version.
 - **Extensions**: ES/NE adapters kept thin over pure logic (event → decision, aggregation) tested with synthetic events. VM integration script: a signed test binary performs reads/writes/deletes/renames on protected paths and network calls to chosen hosts; assertions on verdicts and recorded history. Decision-latency benchmark (p99) against the ES deadline.
 - **Daemon**: store, history bucketing/pruning, snapshot compilation; sync client against the Go controller in Docker (conflicts, locked policies, replayed bundles, mode lock, unenroll and recovery codes).
 - **Go controller**: unit + integration tests (enrollment, mTLS, signing).
@@ -434,19 +473,28 @@ Built only once the entitlement is granted; cancelled if denied. Same snapshot c
 
 ## 16. Milestones (each gets its own implementation plan)
 
+Fences are the core feature and the riskiest part, so they are proven first.
+
 - **M0 Foundations** — repo, Xcode project + shared package (model, schema, matcher) with tests, VM dev-setup guide.
-- **S1 Spike (1–2 days, throwaway, before M2)** — fences: profile operations and inheritance, denial log format and attribution, proxy with `npm`, `pip`, `git`, `claude`, self-sandboxing tools, signal restriction; `eslogger`: event coverage and CPU cost during a heavy build.
-- **M1 Network first** — NE extension, daemon (store, history, XPC), onboarding and repair (§4.1), Monitor UI network-only.
-- **M2 Files & fences** — `eslogger` activity source, `fence` CLI + exec helper + proxy, Runs view, presets, Files tab, Protection status.
-- **M3 Editor** — policy editor, rule from selection, audit mode, test against history, import/export, notifications, ask prompts. **Serverless v1 complete.**
+- **S1 Spike (2–3 days, throwaway, before M1)** — a **pass/fail matrix**; any failure in items 1, 3, 5 or 6 sends the design back to this spec before M1:
+  1. *Escapes* — `open -a`, `open <url>`, `osascript` → System Events, Docker socket, tmux, ssh ControlMaster, emacsclient, `launchctl submit`: all denied by the containment baseline.
+  2. *Nesting* — failure mode and detection for Claude Code sandbox mode and Codex CLI inside a fence.
+  3. *Proxy* — credentials in proxy URLs honoured by `npm`, `pip`, `git` (HTTPS), `curl`, `cargo`, Node `fetch` with `NODE_USE_ENV_PROXY`, `claude`; git over SSH via `fence connect`; peer-process check for loopback connections.
+  4. *Paths and operations* — `/tmp`, the `/Users` firmlink, symlinked folders, iCloud Drive; operation names and coverage (truncate, metadata, links, clones, swaps); per-rule exceptions across overlapping policies.
+  5. *Attribution* — `(with message "run:<id> rule:<id>")` in the denial log; de-duplication behaviour.
+  6. *`eslogger`* — Full Disk Access via the SMAppService daemon chain; CPU cost during a heavy build with the candidate events.
+  7. *Baseline details* — signal restriction, resolver toggle, loopback bind/inbound for dev servers.
+- **M1 Files & fences (CLI-first alpha)** — daemon (store, history, XPC with per-method authorization), onboarding steps for the daemon, Full Disk Access and the `fence` CLI (§4.1), `eslogger` activity source, `fence` CLI + exec helper + proxy, containment baseline, presets, run reports (`fence` prints a summary; JSON export), and a minimal menu-bar host app (onboarding, `ask` prompts, notifications). Published as an alpha.
+- **M2 Network & Monitor** — NE extension and its onboarding steps (§4.1), Monitor UI (Apps/Runs, Files and Network tabs, sensitive-path highlighting), Protection status.
+- **M3 Editor** — policy editor, rule from selection, audit mode, test against history, import/export. **Serverless v1 complete.**
 - **Validation gate (after M3)** — publish serverless v1 (GitHub release, Show HN, r/macapps, Claude Code / Cursor communities) and collect feedback for 6 weeks before starting M4. Initial, revisable targets: ≥ 300 GitHub stars or ≥ 1,000 downloads, and ≥ 5 independent requests for multi-device sync or a phone companion. Outcomes:
   - targets met → continue with M4 and M5 as specified;
-  - usage strong but no demand for sync/companion → skip M4/M5, invest in M2/M3 depth (more presets, better reports) instead;
+  - usage strong but no demand for sync/companion → skip M4/M5, invest in fences and the editor (more presets, better reports) instead;
   - weak usage → stop after v1; M4 is optional.
-- **M4 Server mode** — Go controller, enrollment, mTLS, sync with offline overlay, telemetry, mode lock.
-- **M5 iOS companion** — controller transport + Mac mini-controller transport and pairing.
-- **M-ES (conditional)** — ES extension as activity source (replaces `eslogger`) and system-wide file enforcer with self-protection. Starts when the entitlement is granted; cancelled if denied.
+- **M4 Server mode** — Go controller, enrollment, mTLS, sync with offline overlay, telemetry, mode lock; starts by resolving §10.8.
+- **M5 iOS companion** — controller transport + Mac mini-controller transport, pairing and signed changes.
+- **M-ES (conditional)** — ES extension as activity source (replaces `eslogger`) and system-wide file enforcer with self-protection. Not scheduled until the entitlement is granted; cancelled if denied.
 
 ## 17. Deferred
 
-CloudKit relay for the companion · unusual-behavior detection (new domain, new sensitive path or new persistence item compared with a tool's normal pattern) · **SDP** — perimeter access grants through a gateway (needs a traffic-rerouting extension: transparent proxy or packet tunnel), with SPA in front of the controller and gateways; a `perimeter` policy field would arrive with a new schema version · system-wide child-process rules (needs ES) · evaluate `es_new_descendants_client` (Apple, 2026) as a fence backend with file `ask` · push notifications · remote "ask" answers · device groups / shared policy sets · signing-key rotation · on-device iOS network log (packet tunnel) · controller web UI.
+CloudKit relay for the companion · unusual-behavior detection (new domain, new sensitive path or new persistence item compared with a tool's normal pattern) · **SDP** — perimeter access grants through a gateway (needs a traffic-rerouting extension: transparent proxy or packet tunnel), with SPA in front of the controller and gateways; a `perimeter` policy field would arrive with a new schema version · system-wide child-process rules (needs ES) · evaluate `es_new_descendants_client` (macOS 27; needs the same ES entitlement, so only within M-ES) as a fence backend with file `ask` · push notifications · remote "ask" answers · device groups / shared policy sets · signing-key rotation · on-device iOS network log (packet tunnel) · controller web UI.
