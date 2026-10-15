@@ -2,6 +2,7 @@
 
 Date: 2026-10-14
 Status: Draft for review (rev 7: review fixes — fence containment, proxy, NE `ask`, companion signing, milestone order)
+Decisions and their reasons: [`docs/decisions/`](../decisions/README.md).
 
 ## 1. Purpose
 
