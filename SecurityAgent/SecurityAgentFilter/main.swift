@@ -3,16 +3,20 @@ import Foundation
 import NetworkExtension
 import os
 
-final class PingService: NSObject, FilterPingProtocol {
-    func ping(_ reply: @escaping @Sendable (String) -> Void) {
-        reply("pong \(getpid())")
+final class FilterService: NSObject, FilterServiceProtocol {
+    func register(_ reply: @escaping @Sendable (Data) -> Void) {
+        reply(XPCCodec.encode(XPCResponse.ok(FilterHello(appliedRevision: nil, pid: getpid(), lastStopReason: nil))))
+    }
+
+    func applySnapshot(_ data: Data, reply: @escaping @Sendable (Data) -> Void) {
+        reply(XPCCodec.encode(XPCResponse<Empty>.failure(XPCError(code: .unavailable, message: "snapshots not supported yet"))))
     }
 }
 
 final class PingListenerDelegate: NSObject, NSXPCListenerDelegate {
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
-        newConnection.exportedInterface = NSXPCInterface(with: FilterPingProtocol.self)
-        newConnection.exportedObject = PingService()
+        newConnection.exportedInterface = XPCInterfaces.filterService()
+        newConnection.exportedObject = FilterService()
         newConnection.activate()
         return true
     }
