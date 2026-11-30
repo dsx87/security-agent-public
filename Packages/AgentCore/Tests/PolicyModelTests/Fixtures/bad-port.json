@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "id": "0b7e5f0c-3d52-4c1a-8f46-9a1d2c3b4e5f",
+  "name": "Bad port",
+  "target": { "match": [ { "signing_id": "com.example.app", "team_id": "ABCDE12345" } ] },
+  "file_rules": [ { "id": "r1", "paths": ["~/Documents/**"], "ops": ["read"], "action": "block", "audit": true } ],
+  "network_rules": [ { "id": "r2", "dest": { "hosts": ["example.com"], "ports": [70000], "protocol": "tcp" }, "action": "block" } ]
+}

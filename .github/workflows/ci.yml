@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v7
+
+      # The committed project.xcproj format needs Xcode 27.
+      - name: Select Xcode 27
+        run: |
+          xcode=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$xcode" ]; then
+            echo "::error::This runner image has no Xcode 27 (/Applications/Xcode_27*.app). The project format needs Xcode 27."
+            exit 1
+          fi
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+
+      - name: Test AgentCore
+        run: swift test --package-path Packages/AgentCore
+
+      - name: Build SecurityAgent
+        run: xcodebuild -project SecurityAgent/SecurityAgent.xcodeproj -scheme SecurityAgent build CODE_SIGNING_ALLOWED=NO
