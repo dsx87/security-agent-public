@@ -1,6 +1,6 @@
 # 0017 — Hash-chained audit log of protection changes
 
-- Status: Accepted · Date: 2026-10-15 · Spec: §12.5
+- Status: Amended by 0020 · Date: 2026-10-15 · Spec: §12.5
 
 ## Context
 A security tool must answer "who weakened protection, and when?". Activity history (24 h) and diagnostic logs (rotated, for debugging) don't serve that: they expire quickly and aren't designed as evidence.

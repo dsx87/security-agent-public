@@ -1,6 +1,6 @@
 # 0009 — Rule actions block / alert / ask, audit by default
 
-- Status: Accepted · Date: 2026-10-14 · Spec: §5, §9
+- Status: Amended by 0021 · Date: 2026-10-14 · Spec: §5, §9
 
 ## Context
 A rule needs to block, merely watch, or let the user decide. File decisions can't wait for a person (ES deadlines; fence profiles are static), and a paused UDP flow is dropped after 10 s. New rules risk breaking apps before the user knows what they match.

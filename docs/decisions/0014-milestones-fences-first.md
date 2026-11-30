@@ -1,6 +1,6 @@
 # 0014 — Fences first, S1 pass/fail matrix, validation gate
 
-- Status: Accepted · Date: 2026-10-15 · Spec: §16
+- Status: Order superseded by 0018 · Date: 2026-10-15 · Spec: §16
 
 ## Context
 Fences are the core differentiator (0001) and the riskiest mechanism (deprecated API, escape routes, nesting, proxy behaviour). Both reviewers recommended proving them before building the NE extension. Server mode and the companion are expensive and only worth it with real demand.

@@ -1,6 +1,6 @@
 # 0016 — Diagnostic logs in rotated per-component text files
 
-- Status: Accepted · Date: 2026-10-15 · Spec: §13.1
+- Status: Superseded by 0019 · Date: 2026-10-15 · Spec: §13.1
 
 ## Context
 Our own components (host app, daemon, NE/ES extensions, `fence`, controller) need logs for debugging and bug reports. Options were one text file per component, or one SQLite database with a reader program. The NE extension is sandboxed to its own container; several processes write logs at once; logs matter most when a component — including the daemon — is failing.

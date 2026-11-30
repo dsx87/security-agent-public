@@ -1,7 +1,7 @@
 # Security Agent — Design Spec
 
 Date: 2026-10-14
-Status: Draft for review (rev 8: diagnostic logs, audit log, rev 7 review fixes)
+Status: rev 8. MVP scope and changes: [`2026-11-30-mvp-design.md`](2026-11-30-mvp-design.md); this spec remains the reference for postponed features.
 Decisions and their reasons: [`docs/decisions/`](../decisions/README.md).
 
 ## 1. Purpose
