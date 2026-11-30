@@ -11,6 +11,10 @@
 		<key>com.igorpivnyk.SecurityAgent.daemon.xpc</key>
 		<true/>
 	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
 	<key>AssociatedBundleIdentifiers</key>
 	<array>
 		<string>com.igorpivnyk.SecurityAgent</string>

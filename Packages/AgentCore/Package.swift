@@ -1,0 +1,24 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "AgentCore",
+    platforms: [.macOS(.v15)],
+    products: [
+        .library(name: "PolicyModel", targets: ["PolicyModel"]),
+        .library(name: "PolicyEngine", targets: ["PolicyEngine"]),
+        .library(name: "FlowAggregation", targets: ["FlowAggregation"]),
+        .library(name: "AgentIPC", targets: ["AgentIPC"]),
+        .library(name: "DaemonCore", targets: ["DaemonCore"]),
+        .library(name: "FilterCore", targets: ["FilterCore"]),
+    ],
+    targets: [
+        .target(name: "PolicyModel"),
+        .target(name: "PolicyEngine", dependencies: ["PolicyModel"]),
+        .target(name: "FlowAggregation", dependencies: ["PolicyEngine"]),
+        .target(name: "AgentIPC", dependencies: ["PolicyModel", "PolicyEngine", "FlowAggregation"]),
+        .target(name: "DaemonCore", dependencies: ["AgentIPC", "PolicyModel", "PolicyEngine", "FlowAggregation"]),
+        .target(name: "FilterCore", dependencies: ["AgentIPC", "PolicyEngine", "PolicyModel", "FlowAggregation"]),
+    ],
+    swiftLanguageModes: [.v6]
+)

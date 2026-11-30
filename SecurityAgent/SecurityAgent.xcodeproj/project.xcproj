@@ -10,6 +10,12 @@
       "Base",
     ],
   },
+  "packages": [
+    {
+      "kind": "local",
+      "path": "../Packages/AgentCore",
+    },
+  ],
   "files": [
     {
       "kind": "folder",
@@ -59,7 +65,7 @@
       "children": [
         { "path": "<PRODUCTS>/SecurityAgent.app", "id": "000000000000000000000120", "type": "wrapper.application", "index": false },
         { "path": "<PRODUCTS>/SecurityAgentDaemon", "id": "000000000000000000000220", "type": "compiled.mach-o.executable", "index": false, "target-membership": [ { "build-phase": "SecurityAgent/copy/Embed Daemon", "code-sign-on-copy": true } ] },
-        { "path": "<PRODUCTS>/SecurityAgentFilter.systemextension", "id": "000000000000000000000320", "type": "wrapper.system-extension", "index": false, "target-membership": [ "SecurityAgent/copy/Embed System Extensions" ] },
+        { "path": "<PRODUCTS>/com.igorpivnyk.SecurityAgent.filter.systemextension", "id": "000000000000000000000320", "type": "wrapper.system-extension", "index": false, "target-membership": [ "SecurityAgent/copy/Embed System Extensions" ] },
       ],
     },
   ],
@@ -93,6 +99,21 @@
           "relative-path": "Library/LaunchDaemons",
         },
       ],
+      "package-product-members": [
+        {
+          "product-name": "AgentIPC",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "FlowAggregation",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "PolicyEngine",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "PolicyModel",
+          "build-phase": { "build-phase": "frameworks" },
+        },
+      ],
       "build-settings": {
         "CODE_SIGN_ENTITLEMENTS": "SecurityAgent/SecurityAgent.entitlements",
         "ENABLE_PREVIEWS": "YES",
@@ -112,6 +133,24 @@
         "compile-sources",
         "frameworks",
       ],
+      "package-product-members": [
+        {
+          "product-name": "AgentIPC",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "DaemonCore",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "FlowAggregation",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "PolicyEngine",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "PolicyModel",
+          "build-phase": { "build-phase": "frameworks" },
+        },
+      ],
       "build-settings": {
         "CREATE_INFOPLIST_SECTION_IN_BINARY": "YES",
         "ENTITLEMENTS_REQUIRED": "NO",
@@ -122,12 +161,30 @@
     }, {
       "name": "SecurityAgentFilter",
       "id": "000000000000000300000000",
-      "product": "Products/SecurityAgentFilter.systemextension",
+      "product": "Products/com.igorpivnyk.SecurityAgent.filter.systemextension",
       "product-type": "system-extension",
       "build-phases": [
         "compile-sources",
         "frameworks",
         "resources",
+      ],
+      "package-product-members": [
+        {
+          "product-name": "AgentIPC",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "FilterCore",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "FlowAggregation",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "PolicyEngine",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "PolicyModel",
+          "build-phase": { "build-phase": "frameworks" },
+        },
       ],
       "build-settings": {
         "CODE_SIGN_ENTITLEMENTS": "SecurityAgentFilter/SecurityAgentFilter.entitlements",
@@ -138,6 +195,8 @@
           "@executable_path/../../../../Frameworks",
         ],
         "PRODUCT_BUNDLE_IDENTIFIER": "$(BUNDLE_ID_PREFIX).filter",
+        "PRODUCT_MODULE_NAME": "SecurityAgentFilter",
+        "PRODUCT_NAME": "$(PRODUCT_BUNDLE_IDENTIFIER)",
         "PROVISIONING_PROFILE_SPECIFIER": "SecurityAgent Filter Developer ID",
         "SKIP_INSTALL": "YES",
       },
