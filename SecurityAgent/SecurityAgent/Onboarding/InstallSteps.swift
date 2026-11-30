@@ -1,0 +1,277 @@
+import AgentIPC
+import AppKit
+import NetworkExtension
+import Observation
+import os
+import ServiceManagement
+import SystemExtensions
+
+struct StepState: Equatable {
+    var isOK: Bool
+    var detail: String
+
+    static let checking = StepState(isOK: false, detail: "Checking…")
+
+    /// Keeps the last failure of a step's action visible until that action is retried or succeeds.
+    func noting(_ failure: String?) -> StepState {
+        guard !isOK, let failure else { return self }
+        return StepState(isOK: false, detail: "\(detail) (\(failure))")
+    }
+}
+
+/// Install steps 1–4 of base spec §4.1 and their live state.
+@MainActor @Observable
+final class InstallSteps: NSObject {
+    private(set) var daemon = StepState.checking
+    private(set) var systemExtension = StepState.checking
+    private(set) var filter = StepState.checking
+    private(set) var moveError: String?
+
+    @ObservationIgnored private let ids: AgentIdentifiers
+    @ObservationIgnored private let log: Logger
+    @ObservationIgnored private let daemonService: SMAppService
+    @ObservationIgnored private var daemonError: String?
+    @ObservationIgnored private var extensionError: String?
+    @ObservationIgnored private var filterError: String?
+    /// Delegate callbacks for any other request come from a properties request.
+    @ObservationIgnored private var activation: OSSystemExtensionRequest?
+
+    init(ids: AgentIdentifiers) {
+        self.ids = ids
+        log = Logger(subsystem: ids.prefix, category: "app")
+        daemonService = SMAppService.daemon(plistName: "\(ids.daemon).plist")
+    }
+
+    var isInApplications: Bool {
+        Bundle.main.bundleURL.standardizedFileURL.path.hasPrefix("/Applications/")
+    }
+
+    var location: StepState {
+        isInApplications
+            ? StepState(isOK: true, detail: "In /Applications")
+            : StepState(isOK: false, detail: moveError ?? "Running from \(Bundle.main.bundlePath)")
+    }
+
+    /// `nil` until every step has reported its first state.
+    var needsSetup: Bool? {
+        let steps = [location, daemon, systemExtension, filter]
+        guard !steps.contains(.checking) else { return nil }
+        return !steps.allSatisfy(\.isOK)
+    }
+
+    /// Re-submits the activation request (installs updates) and re-registers the daemon if needed.
+    /// Skipped outside /Applications: a registration there would point at the bundle about to move.
+    func performLaunchMaintenance() {
+        guard isInApplications else { return }
+        if daemonService.status != .enabled {
+            registerDaemon(openingSettings: false)
+        }
+        submitActivation()
+    }
+
+    func refresh() async {
+        refreshDaemon()
+        refreshExtension()
+        await refreshFilter()
+    }
+
+    // MARK: Step 1: Location
+
+    /// Copies the bundle in under a temporary name and swaps it into place, so a failure leaves
+    /// /Applications as it was. The source stays: it may be a read-only translocated mount.
+    func moveToApplications() {
+        let fileManager = FileManager.default
+        let source = Bundle.main.bundleURL
+        let applications = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        let destination = applications.appendingPathComponent(source.lastPathComponent)
+        let staging = applications.appendingPathComponent(".\(UUID().uuidString)-\(source.lastPathComponent)")
+        do {
+            try fileManager.copyItem(at: source, to: staging)
+            // A quarantined copy that Finder did not move is translocated again on launch.
+            if removexattr(staging.path, "com.apple.quarantine", XATTR_NOFOLLOW) != 0, errno != ENOATTR {
+                log.error("could not clear quarantine on the copy: errno \(errno)")
+            }
+            if fileManager.fileExists(atPath: destination.path) {
+                _ = try fileManager.replaceItemAt(destination, withItemAt: staging)
+            } else {
+                try fileManager.moveItem(at: staging, to: destination)
+            }
+        } catch {
+            try? fileManager.removeItem(at: staging)
+            log.error("copy to /Applications failed")
+            log.debug("copy failure: \(String(describing: error), privacy: .private)")
+            moveError = "Could not copy the app: \(error.localizedDescription) Move it to /Applications in Finder."
+            return
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        // Without this, Launch Services may just activate this running copy instead of the new one.
+        configuration.createsNewApplicationInstance = true
+        // NSWorkspace calls this on its own queue; `@Sendable` keeps it from inheriting main-actor isolation.
+        NSWorkspace.shared.openApplication(at: destination, configuration: configuration) { @Sendable _, error in
+            let message = error?.localizedDescription
+            Task { @MainActor in
+                if let message {
+                    self.moveError = "Copied, but could not relaunch: \(message) Open it from /Applications."
+                } else {
+                    NSApp.terminate(nil)
+                }
+            }
+        }
+    }
+
+    // MARK: Step 2: Daemon
+
+    func registerDaemon(openingSettings: Bool) {
+        do {
+            try daemonService.register()
+            daemonError = nil
+        } catch {
+            log.error("daemon register failed: \(error.localizedDescription, privacy: .public)")
+            daemonError = error.localizedDescription
+        }
+        refreshDaemon()
+        if openingSettings, daemonService.status == .requiresApproval {
+            SMAppService.openSystemSettingsLoginItems()
+        }
+    }
+
+    private func refreshDaemon() {
+        let status = daemonService.status
+        let detail = switch status {
+        case .enabled: "Registered"
+        case .requiresApproval: "Allow it in System Settings → General → Login Items & Extensions"
+        case .notRegistered: "Not registered"
+        case .notFound: "Not found in the app bundle"
+        @unknown default: "Unknown status \(status.rawValue)"
+        }
+        daemon = StepState(isOK: status == .enabled, detail: detail).noting(daemonError)
+    }
+
+    // MARK: Step 3: Extension
+
+    func activateExtension() {
+        extensionError = nil
+        if !systemExtension.isOK {
+            systemExtension = StepState(isOK: false, detail: "Activation requested…")
+        }
+        submitActivation()
+    }
+
+    private func submitActivation() {
+        let request = OSSystemExtensionRequest.activationRequest(forExtensionWithIdentifier: ids.filter, queue: .main)
+        request.delegate = self
+        activation = request
+        OSSystemExtensionManager.shared.submitRequest(request)
+    }
+
+    private func refreshExtension() {
+        let request = OSSystemExtensionRequest.propertiesRequest(forExtensionWithIdentifier: ids.filter, queue: .main)
+        request.delegate = self
+        OSSystemExtensionManager.shared.submitRequest(request)
+    }
+
+    // MARK: Step 4: Filter
+
+    func enableFilter() async {
+        filterError = nil
+        let manager = NEFilterManager.shared()
+        do {
+            try await manager.loadFromPreferences()
+        } catch {
+            filterError = filterFailure("load", error)
+            filter = StepState(isOK: false, detail: "Not enabled").noting(filterError)
+            return
+        }
+        let configuration = NEFilterProviderConfiguration()
+        configuration.filterSockets = true
+        configuration.filterPackets = false
+        configuration.filterDataProviderBundleIdentifier = ids.filter
+        manager.providerConfiguration = configuration
+        manager.isEnabled = true
+        do {
+            try await manager.saveToPreferences()
+        } catch {
+            filterError = filterFailure("save", error)
+            filter = StepState(isOK: false, detail: "Not enabled").noting(filterError)
+            return
+        }
+        filter = filterState(manager)
+    }
+
+    private func refreshFilter() async {
+        let manager = NEFilterManager.shared()
+        do {
+            try await manager.loadFromPreferences()
+        } catch {
+            filter = StepState(isOK: false, detail: filterFailure("load", error))
+            return
+        }
+        filter = filterState(manager).noting(filterError)
+    }
+
+    private func filterState(_ manager: NEFilterManager) -> StepState {
+        guard manager.providerConfiguration?.filterDataProviderBundleIdentifier == ids.filter else {
+            return StepState(isOK: false, detail: "Not configured")
+        }
+        return manager.isEnabled
+            ? StepState(isOK: true, detail: "Enabled")
+            : StepState(isOK: false, detail: "Disabled")
+    }
+
+    private func filterFailure(_ step: String, _ error: any Error) -> String {
+        log.error("filter \(step, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+        return "Could not \(step) the configuration: \(error.localizedDescription)"
+    }
+}
+
+extension InstallSteps: @preconcurrency OSSystemExtensionRequestDelegate {
+    func request(
+        _ request: OSSystemExtensionRequest,
+        actionForReplacingExtension existing: OSSystemExtensionProperties,
+        withExtension ext: OSSystemExtensionProperties
+    ) -> OSSystemExtensionRequest.ReplacementAction {
+        .replace
+    }
+
+    func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
+        systemExtension = StepState(
+            isOK: false, detail: "Allow it in System Settings → General → Login Items & Extensions")
+    }
+
+    func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
+        guard request === activation else { return }
+        activation = nil
+        extensionError = nil
+        systemExtension = switch result {
+        case .completed: StepState(isOK: true, detail: "Active")
+        case .willCompleteAfterReboot: StepState(isOK: false, detail: "Restart the Mac to finish activation")
+        @unknown default: StepState(isOK: false, detail: "Unknown activation result \(result.rawValue)")
+        }
+    }
+
+    func request(_ request: OSSystemExtensionRequest, didFailWithError error: any Error) {
+        if request === activation {
+            activation = nil
+            log.error("extension activation failed: \(error.localizedDescription, privacy: .public)")
+            extensionError = "Activation failed: \(error.localizedDescription)"
+            systemExtension = StepState(isOK: false, detail: "Not active").noting(extensionError)
+        } else if activation == nil {
+            log.error("extension properties request failed: \(error.localizedDescription, privacy: .public)")
+            systemExtension = StepState(isOK: false, detail: "Could not read the state: \(error.localizedDescription)")
+                .noting(extensionError)
+        }
+    }
+
+    func request(_ request: OSSystemExtensionRequest, foundProperties properties: [OSSystemExtensionProperties]) {
+        let state = if let active = properties.first(where: {
+            $0.isEnabled && !$0.isUninstalling && !$0.isAwaitingUserApproval
+        }) {
+            StepState(isOK: true, detail: "Active, version \(active.bundleShortVersion) (\(active.bundleVersion))")
+        } else if properties.contains(where: \.isAwaitingUserApproval) {
+            StepState(isOK: false, detail: "Allow it in System Settings → General → Login Items & Extensions")
+        } else {
+            StepState(isOK: false, detail: "Not installed")
+        }
+        systemExtension = state.noting(extensionError)
+    }
+}

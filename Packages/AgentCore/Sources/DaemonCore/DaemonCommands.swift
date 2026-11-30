@@ -36,7 +36,7 @@ public final class DaemonCommands: Sendable {
         do throws(PolicyDecodeError) {
             policy = try PolicyCodec.decode(json)
         } catch {
-            return .failure(XPCError(code: .invalidInput, message: Self.describe(error)))
+            return .failure(XPCError(code: .invalidInput, message: error.message))
         }
         return mutations.withLock { _ in
             do {
@@ -115,12 +115,4 @@ public final class DaemonCommands: Sendable {
     private static let notAuthorized = XPCError(code: .notAuthorized, message: "Not authorized.")
     private static let snapshotFailed = XPCError(
         code: .storageFailed, message: "The policy change was saved but could not be applied yet.")
-
-    private static func describe(_ error: PolicyDecodeError) -> String {
-        switch error {
-        case .tooLarge: "The policy is larger than 1 MiB."
-        case .malformed(let detail): "The policy is not valid JSON: \(detail)"
-        case .invalid(let errors): "The policy is invalid: " + errors.map { String(describing: $0) }.joined(separator: "; ")
-        }
-    }
 }

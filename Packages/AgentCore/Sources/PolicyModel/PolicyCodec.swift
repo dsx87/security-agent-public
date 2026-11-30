@@ -4,6 +4,15 @@ public enum PolicyDecodeError: Error, Equatable {
     case tooLarge
     case malformed(String)
     case invalid([PolicyValidationError])
+
+    /// Shown to the user, whichever side rejects the file.
+    public var message: String {
+        switch self {
+        case .tooLarge: "The policy is larger than 1 MiB."
+        case .malformed(let detail): "The policy is not valid JSON: \(detail)"
+        case .invalid(let errors): "The policy is invalid: " + errors.map { String(describing: $0) }.joined(separator: "; ")
+        }
+    }
 }
 
 public enum PolicyEncodeError: Error, Equatable {
