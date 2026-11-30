@@ -1,0 +1,186 @@
+import Foundation
+import AgentIPC
+import FlowAggregation
+import PolicyEngine
+import PolicyModel
+import Testing
+
+// Nothing in this file refers to a DaemonCore symbol, so a compile error here is a test bug.
+
+let authForm = Data((0..<32).map { UInt8($0) })
+
+/// Skip note for tests that rely on file modes; root ignores them.
+let notRootReason: Comment = "File modes do not stop root, so this test would pass vacuously when run as root."
+
+struct TempDir {
+    let url: URL
+
+    init() throws {
+        url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DaemonCoreTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o755])
+    }
+
+    func sub(_ path: String) -> URL { url.appendingPathComponent(path) }
+
+    func remove() {
+        Self.restore(url)
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private static func restore(_ url: URL) {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return }
+        try? fm.setAttributes([.posixPermissions: isDir.boolValue ? 0o700 : 0o600], ofItemAtPath: url.path)
+        guard isDir.boolValue, let names = try? fm.contentsOfDirectory(atPath: url.path) else { return }
+        for name in names { restore(url.appendingPathComponent(name)) }
+    }
+}
+
+func mode(_ url: URL) -> Int? {
+    guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+          let number = attributes[.posixPermissions] as? NSNumber
+    else { return nil }
+    return number.intValue & 0o777
+}
+
+func setMode(_ mode: Int, _ url: URL) throws {
+    try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+}
+
+/// Every file and directory under `url`, relative path to contents (nil for a directory).
+func tree(_ url: URL) -> [String: Data?] {
+    let fm = FileManager.default
+    var result: [String: Data?] = [:]
+    func walk(_ current: URL, _ prefix: String) {
+        guard let names = try? fm.contentsOfDirectory(atPath: current.path) else { return }
+        for name in names {
+            let child = current.appendingPathComponent(name)
+            var isDir: ObjCBool = false
+            fm.fileExists(atPath: child.path, isDirectory: &isDir)
+            if isDir.boolValue {
+                result[prefix + name] = .some(nil)
+                walk(child, prefix + name + "/")
+            } else {
+                result[prefix + name] = .some(fm.contents(atPath: child.path))
+            }
+        }
+    }
+    walk(url, "")
+    return result
+}
+
+func entryNames(_ url: URL) -> [String] {
+    ((try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? []).sorted()
+}
+
+/// The `.json` files directly inside `<base>/policies`. File names are never built by hand because the UUID case is not specified.
+func policyFiles(in base: URL) -> [URL] {
+    let dir = base.appendingPathComponent("policies", isDirectory: true)
+    return entryNames(dir).filter { $0.hasSuffix(".json") }.map { dir.appendingPathComponent($0) }
+}
+
+func policyFileIDs(in base: URL) -> [UUID?] {
+    policyFiles(in: base).map { UUID(uuidString: $0.deletingPathExtension().lastPathComponent) }
+}
+
+func okValue<T>(_ response: XPCResponse<T>) -> T? {
+    if case .ok(let value) = response { value } else { nil }
+}
+
+func failureValue<T>(_ response: XPCResponse<T>) -> XPCError? {
+    if case .failure(let error) = response { error } else { nil }
+}
+
+func json(_ text: String) -> Data { Data(text.utf8) }
+
+/// Ids that differ in the first byte, so any plausible ordering of them agrees.
+func testID(_ n: Int) -> String { String(format: "%02x000000-0000-4000-8000-000000000000", n) }
+
+/// Valid under the M1 rules (network `block`, file rules `audit: true`).
+func policyJSON(
+    id: String = testID(1), name: String = "Alpha", revision: Int = 1, enabled: Bool = true,
+    ports: String = "[443]", networkAction: String = "block", secondRuleID: String = "r2"
+) -> Data {
+    let encodedName = String(decoding: (try? JSONEncoder().encode(name)) ?? Data(), as: UTF8.self)
+    return json(
+        """
+        {
+          "schema_version": 1,
+          "id": "\(id)",
+          "name": \(encodedName),
+          "revision": \(revision),
+          "enabled": \(enabled),
+          "target": { "match": [ { "signing_id": "com.example.app", "team_id": "ABCDE12345" } ] },
+          "file_rules": [ { "id": "r1", "paths": ["/tmp/x"], "ops": ["read"], "action": "block", "audit": true } ],
+          "network_rules": [
+            { "id": "\(secondRuleID)", "dest": { "hosts": ["example.com"], "ports": \(ports), "protocol": "tcp" }, "action": "\(networkAction)" }
+          ]
+        }
+        """)
+}
+
+func makePolicy(
+    id: String = testID(1), name: String = "Alpha", revision: Int = 1, enabled: Bool = true
+) throws -> Policy {
+    try PolicyCodec.decode(policyJSON(id: id, name: name, revision: revision, enabled: enabled))
+}
+
+func padded(_ data: Data, to count: Int) -> Data {
+    data + Data(repeating: 0x20, count: max(0, count - data.count))
+}
+
+// MARK: - Flows
+
+func processIdentity(_ name: String, uid: UInt32 = 501) -> ProcessIdentity {
+    var p = ProcessIdentity.unknown(uid: uid)
+    p.signingID = "com.test.\(name)"
+    p.teamID = "ABCDE12345"
+    p.path = "/usr/bin/\(name)"
+    return p
+}
+
+func ts(_ seconds: Double) -> Date { Date(timeIntervalSince1970: seconds) }
+
+func flowKey(
+    _ endpoint: String = "example.com", port: Int = 443, uid: UInt32 = 501, name: String = "curl", appUID: UInt32? = nil
+) -> FlowKey {
+    FlowKey(
+        origin: FlowOrigin(
+            process: processIdentity(name, uid: uid), app: appUID.map { processIdentity("app", uid: $0) }),
+        endpoint: endpoint, port: port, transport: .tcp, direction: .outbound)
+}
+
+func flowStats(
+    out: UInt64 = 0, in bytesIn: UInt64 = 0, allowed: UInt64 = 0, blocked: UInt64 = 0, wouldBlock: UInt64 = 0,
+    first: Double = 0, last: Double = 0
+) -> FlowStats {
+    FlowStats(
+        bytesOut: out, bytesIn: bytesIn, allowedFlows: allowed, blockedFlows: blocked, wouldBlockFlows: wouldBlock,
+        firstSeen: ts(first), lastSeen: ts(last))
+}
+
+func delta(_ key: FlowKey, _ stats: FlowStats) -> FlowDelta { FlowDelta(key: key, stats: stats) }
+
+func byKey(_ rows: [LiveRow]) -> [FlowKey: FlowStats] {
+    Dictionary(rows.map { ($0.key, $0.stats) }, uniquingKeysWith: { first, _ in first })
+}
+
+struct SeededGenerator: RandomNumberGenerator {
+    private var state: UInt64
+    init(seed: UInt64) { state = seed }
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
+
+extension SeededGenerator {
+    mutating func int(_ range: Range<Int>) -> Int { Int.random(in: range, using: &self) }
+    mutating func pick<T>(_ items: [T]) -> T { items[int(0..<items.count)] }
+}
