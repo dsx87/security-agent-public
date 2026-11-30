@@ -1,0 +1,98 @@
+import AgentIPC
+import FlowAggregation
+import PolicyEngine
+import SwiftUI
+
+struct MonitorView: View {
+    @Bindable var model: MonitorModel
+
+    var body: some View {
+        VSplitView {
+            Table(model.apps, selection: $model.selection) {
+                TableColumn("App", value: \.name)
+                TableColumn("↑") { Text(bytes($0.bytesOut)) }
+                TableColumn("↓") { Text(bytes($0.bytesIn)) }
+                TableColumn("Destinations") { Text($0.destinations, format: .number) }
+                TableColumn("Blocked") { Text($0.blocked, format: .number) }
+                TableColumn("Would block") { Text($0.wouldBlock, format: .number) }
+            }
+            .frame(minHeight: 160)
+            TabView {
+                Tab("Network", systemImage: "network") { NetworkTab(rows: model.networkRows) }
+                Tab("Process info", systemImage: "info.circle") { ProcessInfoTab(identities: model.selectedIdentities) }
+            }
+            .frame(minHeight: 160)
+        }
+        .safeAreaInset(edge: .bottom) {
+            if let error = model.errorMessage {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+            }
+        }
+        .searchable(text: $model.filter, placement: .toolbar, prompt: "App or destination")
+        .toolbar {
+            ToolbarItem {
+                Toggle("All users", isOn: $model.allUsers)
+                    .disabled(model.isSubscribing)
+            }
+        }
+        .frame(minWidth: 720, minHeight: 480)
+        .task { await model.start() }
+        .onDisappear { model.stop() }
+    }
+}
+
+private struct NetworkTab: View {
+    let rows: [LiveRow]
+
+    var body: some View {
+        Table(rows) {
+            TableColumn("Destination") { Text($0.key.endpoint) }
+            TableColumn("Port/Proto") { Text(verbatim: "\($0.key.port)/\($0.key.transport.rawValue)") }
+            TableColumn("Direction") { Text($0.key.direction.rawValue) }
+            TableColumn("↑") { Text(bytes($0.stats.bytesOut)) }
+            TableColumn("↓") { Text(bytes($0.stats.bytesIn)) }
+            TableColumn("Flows") { Text(flows($0.stats), format: .number) }
+            TableColumn("Allowed") { Text($0.stats.allowedFlows, format: .number) }
+            TableColumn("Blocked") { Text($0.stats.blockedFlows, format: .number) }
+            TableColumn("Would block") { Text($0.stats.wouldBlockFlows, format: .number) }
+        }
+    }
+
+    private func flows(_ stats: FlowStats) -> UInt64 {
+        let (partial, overflow1) = stats.allowedFlows.addingReportingOverflow(stats.blockedFlows)
+        let (total, overflow2) = partial.addingReportingOverflow(stats.wouldBlockFlows)
+        return overflow1 || overflow2 ? .max : total
+    }
+}
+
+private struct ProcessInfoTab: View {
+    let identities: [ProcessIdentity]
+
+    var body: some View {
+        Form {
+            ForEach(Array(identities.enumerated()), id: \.element) { index, identity in
+                Section(index == 0 ? "App" : "Process: \(DisplayName.forIdentity(identity))") {
+                    LabeledContent("Signing ID", value: identity.signingID ?? "—")
+                    LabeledContent("Team", value: identity.teamID ?? "—")
+                    LabeledContent("Path", value: identity.path.isEmpty ? "—" : identity.path)
+                    LabeledContent("CDHash", value: identity.cdhash ?? "—")
+                    LabeledContent("Platform binary", value: identity.isPlatform ? "Yes" : "No")
+                    LabeledContent("UID", value: String(identity.uid))
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .textSelection(.enabled)
+    }
+}
+
+extension LiveRow: @retroactive Identifiable {
+    public var id: FlowKey { key }
+}
+
+private func bytes(_ count: UInt64) -> String {
+    Int64(clamping: count).formatted(.byteCount(style: .file))
+}

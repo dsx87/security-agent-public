@@ -8,6 +8,7 @@ import SwiftUI
     private let steps: InstallSteps
     private let client: DaemonClient
     private let protection: ProtectionStatus
+    private let monitor: MonitorModel
 
     init() {
         guard let ids = AgentIdentifiers.fromMainBundle() else {
@@ -18,6 +19,7 @@ import SwiftUI
         steps = InstallSteps(ids: ids)
         client = DaemonClient(ids: ids)
         protection = ProtectionStatus(steps: steps, client: client)
+        monitor = MonitorModel(client: client)
         // Runs at launch, not when a window or the menu is first shown.
         steps.performLaunchMaintenance()
         protection.startMonitoring()
@@ -32,6 +34,10 @@ import SwiftUI
             ProtectionStatusView(status: protection)
         }
         .defaultLaunchBehavior(.suppressed)
+        Window("Monitor", id: WindowID.monitor) {
+            MonitorView(model: monitor)
+        }
+        .defaultLaunchBehavior(.suppressed)
         MenuBarExtra {
             AppMenu(client: client, ids: ids)
         } label: {
@@ -41,6 +47,7 @@ import SwiftUI
 }
 
 private enum WindowID {
+    static let monitor = "monitor"
     static let setup = "setup"
     static let protection = "protection"
 }
@@ -71,6 +78,7 @@ private struct AppMenu: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
+        Button("Open Monitor") { show(WindowID.monitor) }
         Button("Setup…") { show(WindowID.setup) }
         Button("Protection Status") { show(WindowID.protection) }
         Button("Import Policy…") { Task { await PolicyImport.run(client: client, ids: ids) } }
