@@ -154,7 +154,7 @@ Checked on a macOS 15 VM with the walking skeleton. Nothing below is verified ye
 | # | Check | Result |
 |---|---|---|
 | 1 | `systemextensionsctl list` shows the extension `[activated enabled]`; which loop works (and the error text if the primary loop refused) | pending — author runs on VM |
-| 2 | The daemon log shows `filter replied: pid <pid>, applied revision none` every 10 s (root daemon reaches the extension's Mach service under its app-group name) | pending — author runs on VM |
+| 2 | The daemon log shows `extension connected, applied revision <n>` after each (re)connect (root daemon reaches the extension's Mach service under its app-group name) | pending — author runs on VM |
 | 3 | A daemon whose code-signing requirement names a different signing identifier is refused by the extension's listener | pending — author runs on VM |
 | 4 | Token identities for Safari, Chrome, one Electron app (e.g. VS Code) and `curl` to an IP: what the process token and the app token resolve to; which apps need Task 8's `AppBundle.outermost` fallback | pending — author runs on VM |
 | 5 | `bytesInboundCount` for `curl -o /dev/null` of a known 10 MB file: cumulative per flow or per interval | pending — author runs on VM |
