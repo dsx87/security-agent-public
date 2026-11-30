@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "id": "3c9a1f42-7d0e-4b6a-a1c5-1e1e1e1e0001",
+  "name": "M1 check: block curl to 1.1.1.1",
+  "target": { "match": [ { "path": "/usr/bin/curl" } ] },
+  "network_rules": [
+    { "id": "block-1.1.1.1", "dest": { "cidrs": ["1.1.1.1/32"] }, "action": "block" }
+  ]
+}

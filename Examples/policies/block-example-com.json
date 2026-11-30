@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "id": "3c9a1f42-7d0e-4b6a-a1c5-1e1e1e1e0002",
+  "name": "M1 check: block example.com for curl and nscurl",
+  "target": { "match": [ { "path": "/usr/bin/curl" }, { "path": "/usr/bin/nscurl" } ] },
+  "network_rules": [
+    { "id": "block-example.com", "dest": { "hosts": ["example.com"] }, "action": "block" }
+  ]
+}
