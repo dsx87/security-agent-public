@@ -1,0 +1,149 @@
+import AgentIPC
+import Foundation
+import FlowAggregation
+import PolicyEngine
+import PolicyModel
+import Synchronization
+import Testing
+import FilterCore
+
+// `resume` and `sendBlockNow` must run outside the engine's lock. Every engine call that could deadlock runs on a
+// global queue and is awaited with a timeout, so a regression fails instead of hanging the run.
+
+private final class EngineBox: Sendable {
+    private let slot = Mutex<FilterEngine?>(nil)
+    var engine: FilterEngine? { slot.withLock { $0 } }
+    func set(_ engine: FilterEngine) { slot.withLock { $0 = engine } }
+}
+
+private struct Observation: Sendable {
+    let result: NewFlowResult
+    let allowedInDrain: UInt64
+    let blockedInDrain: UInt64
+}
+
+/// Runs the first call only; later calls (the re-entered engine call may trigger the callback again) do nothing.
+private final class Once: Sendable {
+    private let fired = Mutex(false)
+    func claim() -> Bool { fired.withLock { let first = !$0; $0 = true; return first } }
+}
+
+private let timeout: TimeInterval = 5
+
+@Test func resumeCallbackMayCallNewFlowAndDrainDeltas() async throws {
+    let box = EngineBox()
+    let once = Once()
+    let observed = EventLog<Observation>()
+    let tokens = Fixtures.tokens(1)
+    let facts = try Fixtures.facts()
+    let engine = FilterEngine(
+        resolve: { _ in Fixtures.chromeOrigin },
+        resume: { _, _ in
+            guard once.claim(), let engine = box.engine else { return }
+            let result = engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts))
+            let drained = engine.drainDeltas()
+            observed.record(Observation(
+                result: result, allowedInDrain: total(drained, \.allowedFlows),
+                blockedInDrain: total(drained, \.blockedFlows)))
+        },
+        sendBlockNow: { _ in })
+    box.set(engine)
+    engine.apply(PolicySnapshot(revision: 1, policies: []))
+    #expect(engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts)) == .pending)
+    #expect(await observed.waitForCount(1, timeout: timeout))
+    let observation = try #require(observed.events.first)
+    #expect(observation.result == .decided(.allow))
+    // The paused flow was already recorded when `resume` ran, and so was the flow sent from inside the callback.
+    #expect(observation.allowedInDrain == 2)
+}
+
+@Test func sendBlockNowCallbackMayCallNewFlowAndDrainDeltasAfterResolution() async throws {
+    let box = EngineBox()
+    let once = Once()
+    let observed = EventLog<Observation>()
+    let blocks = EventLog<[FlowDelta]>()
+    let tokens = Fixtures.tokens(1)
+    let facts = try Fixtures.facts()
+    let engine = FilterEngine(
+        resolve: { _ in Fixtures.chromeOrigin },
+        resume: { _, _ in },
+        sendBlockNow: { deltas in
+            blocks.record(deltas)
+            guard once.claim(), let engine = box.engine else { return }
+            let result = engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts))
+            let drained = engine.drainDeltas()
+            observed.record(Observation(
+                result: result, allowedInDrain: total(drained, \.allowedFlows),
+                blockedInDrain: total(drained, \.blockedFlows)))
+        })
+    box.set(engine)
+    engine.apply(PolicySnapshot(revision: 1, policies: [try Fixtures.blockAll()]))
+    #expect(engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts)) == .pending)
+    #expect(await observed.waitForCount(1, timeout: timeout))
+    #expect(observed.events.first?.result == .decided(.drop))
+    #expect(observed.events.first?.blockedInDrain == 0)
+    #expect(await blocks.waitForCount(2, timeout: timeout))
+    #expect(total(blocks.events.flatMap { $0 }, \.blockedFlows) == 2)
+}
+
+@Test func sendBlockNowCallbackFromAnInlineDecisionMayCallBackIntoTheEngine() async throws {
+    let box = EngineBox()
+    let armed = Once()
+    let resumes = EventLog<UUID>()
+    let observed = EventLog<Observation>()
+    let done = EventLog<NewFlowResult>()
+    let tokens = Fixtures.tokens(1)
+    let facts = try Fixtures.facts()
+    let armedFlag = Mutex(false)
+    let engine = FilterEngine(
+        resolve: { _ in Fixtures.chromeOrigin },
+        resume: { id, _ in resumes.record(id) },
+        sendBlockNow: { _ in
+            guard armedFlag.withLock({ $0 }), armed.claim(), let engine = box.engine else { return }
+            let result = engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts))
+            observed.record(Observation(
+                result: result, allowedInDrain: 0, blockedInDrain: total(engine.drainDeltas(), \.blockedFlows)))
+        })
+    box.set(engine)
+    engine.apply(PolicySnapshot(revision: 1, policies: [try Fixtures.blockAll()]))
+    #expect(engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts)) == .pending)
+    #expect(await resumes.waitForCount(1, timeout: timeout))
+
+    armedFlag.withLock { $0 = true }
+    DispatchQueue.global().async {
+        done.record(engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts)))
+    }
+    #expect(await done.waitForCount(1, timeout: timeout))
+    #expect(done.events.first == .decided(.drop))
+    #expect(await observed.waitForCount(1, timeout: timeout))
+    #expect(observed.events.first?.result == .decided(.drop))
+}
+
+@Test func drainDeltasAndStatisticsFromInsideResumeDoNotDeadlockWithConcurrentNewFlows() async throws {
+    let box = EngineBox()
+    let reentered = EventLog<UUID>()
+    let facts = try Fixtures.facts()
+    let engine = FilterEngine(
+        resolve: { _ in Fixtures.chromeOrigin },
+        resume: { id, _ in
+            guard let engine = box.engine else { return }
+            engine.statistics(id: id, totalIn: 1, totalOut: 1)
+            _ = engine.drainDeltas()
+            engine.flowClosed(id: id, totalIn: 2, totalOut: 2)
+            reentered.record(id)
+        },
+        sendBlockNow: { _ in })
+    box.set(engine)
+    engine.apply(PolicySnapshot(revision: 1, policies: []))
+    let ids = (0..<50).map { _ in UUID() }
+    DispatchQueue.global().async {
+        DispatchQueue.concurrentPerform(iterations: ids.count) { index in
+            _ = engine.newFlow(FlowRequest(id: ids[index], tokens: Fixtures.tokens(UInt8(index % 5)), facts: facts))
+        }
+    }
+    let expected = Set(ids)
+    // Flows that found their token cached are decided inline and never resume; the others resume once.
+    #expect(await reentered.waitForCount(5, timeout: timeout))
+    #expect(Set(reentered.events).isSubset(of: expected))
+    #expect(Set(reentered.events).count == reentered.events.count)
+}
