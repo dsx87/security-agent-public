@@ -55,7 +55,7 @@ struct Harness {
     init(modify: Bool = true, readAll: Bool = true, live: LiveState = LiveState()) throws {
         dir = try TempDir()
         store = try PolicyStore(directory: dir.url)
-        snapshots = try SnapshotState(directory: dir.url)
+        snapshots = SnapshotState()
         self.live = live
         var granted: Set<String> = []
         if modify { granted.insert(Self.ids.modifyRight) }

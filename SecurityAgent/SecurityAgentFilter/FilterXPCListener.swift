@@ -9,14 +9,12 @@ import os
 final class FilterXPCListener: NSObject, NSXPCListenerDelegate, FilterServiceProtocol, Sendable {
     private let engine: FilterEngine
     private let link: DaemonLink
-    private let snapshotURL: URL?
-    private let log: Logger
+    private let snapshotURL: URL
 
-    init(engine: FilterEngine, link: DaemonLink, snapshotURL: URL?, log: Logger) {
+    init(engine: FilterEngine, link: DaemonLink, snapshotURL: URL) {
         self.engine = engine
         self.link = link
         self.snapshotURL = snapshotURL
-        self.log = log
     }
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
@@ -27,7 +25,7 @@ final class FilterXPCListener: NSObject, NSXPCListenerDelegate, FilterServicePro
         newConnection.invalidationHandler = { [link] in link.disconnected(id) }
         newConnection.activate()
         link.connected(newConnection)
-        log.info("daemon connected")
+        filterLog.info("daemon connected")
         return true
     }
 
@@ -42,21 +40,20 @@ final class FilterXPCListener: NSObject, NSXPCListenerDelegate, FilterServicePro
         do throws(XPCError) {
             snapshot = try XPCCodec.decode(PolicySnapshot.self, from: data)
         } catch {
-            log.error("daemon sent a malformed policy snapshot")
+            filterLog.error("daemon sent a malformed policy snapshot")
             reply(XPCCodec.encode(XPCResponse<Empty>.failure(error)))
             return
         }
         do {
-            guard let snapshotURL else { throw CocoaError(.fileNoSuchFile) }
             try FileManager.default.createDirectory(
                 at: snapshotURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try SnapshotFile.save(snapshot, to: snapshotURL)
         } catch {
-            log.error("could not save policy snapshot revision \(snapshot.revision)")
-            log.debug("snapshot save failure: \(String(describing: error), privacy: .private)")
+            filterLog.error("could not save policy snapshot revision \(snapshot.revision)")
+            filterLog.debug("snapshot save failure: \(String(describing: error), privacy: .private)")
         }
         engine.apply(snapshot)
-        log.info("applied policy snapshot revision \(snapshot.revision)")
+        filterLog.info("applied policy snapshot revision \(snapshot.revision)")
         reply(XPCCodec.encode(XPCResponse.ok(Empty())))
     }
 }
@@ -64,14 +61,9 @@ final class FilterXPCListener: NSObject, NSXPCListenerDelegate, FilterServicePro
 /// The daemon's latest connection, used for flow events back to it. Deltas wait in a capped buffer while no daemon
 /// is connected and go out ahead of the next batch once one is. All mutable state is confined to `queue`.
 final class DaemonLink: @unchecked Sendable {
-    private let buffer = DeltaBuffer()
-    private let log: Logger
+    private var buffer = DeltaBuffer()
     private let queue = DispatchQueue(label: "DaemonLink")
     private var connection: NSXPCConnection?
-
-    init(log: Logger) {
-        self.log = log
-    }
 
     func connected(_ new: NSXPCConnection) {
         // The old connection's invalidation handler runs later and finds it is no longer current.
@@ -112,12 +104,11 @@ final class DaemonLink: @unchecked Sendable {
 
     private func daemon() -> FilterEventsProtocol? {
         guard let connection else { return nil }
-        let log = log
         let proxy = connection.remoteObjectProxyWithErrorHandler { error in
-            log.error("daemon call failed: \(error.localizedDescription, privacy: .public)")
+            filterLog.error("daemon call failed: \(error.localizedDescription, privacy: .public)")
         }
         guard let daemon = proxy as? FilterEventsProtocol else {
-            log.error("daemon proxy does not conform to FilterEventsProtocol")
+            filterLog.error("daemon proxy does not conform to FilterEventsProtocol")
             return nil
         }
         return daemon

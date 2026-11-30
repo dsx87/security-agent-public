@@ -10,7 +10,6 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
     private let ids: AgentIdentifiers
     private let snapshots: SnapshotState
     private let live: LiveState
-    private let log: Logger
     private let queue: DispatchQueue
 
     private var connection: NSXPCConnection?
@@ -27,7 +26,6 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
         self.ids = ids
         self.snapshots = snapshots
         self.live = live
-        log = Logger(subsystem: ids.prefix, category: "daemon")
         queue = DispatchQueue(label: ids.prefix + ".extension-link")
     }
 
@@ -56,13 +54,13 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
         do throws(XPCError) {
             live.merge(try XPCCodec.decode([FlowDelta].self, from: data))
         } catch {
-            log.error("extension sent malformed flow deltas")
+            daemonLog.error("extension sent malformed flow deltas")
         }
         queue.async { self.lastContact = Date() }
     }
 
     func filterStopping(_ reason: String) {
-        log.info("filter stopping: \(reason, privacy: .private)")
+        daemonLog.info("filter stopping: \(reason, privacy: .private)")
         queue.async {
             self.lastStopReason = reason
             self.lastContact = Date()
@@ -113,7 +111,7 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
                 throw error
             }
         } catch {
-            log.error("extension register failed: \(error.code.rawValue, privacy: .public): \(error.message, privacy: .private)")
+            daemonLog.error("extension register failed: \(error.code.rawValue, privacy: .public): \(error.message, privacy: .private)")
             connection.invalidate()
             return
         }
@@ -121,10 +119,8 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
         backoffSeconds = 1
         appliedRevision = hello.appliedRevision
         if let reason = hello.lastStopReason { lastStopReason = reason }
-        log.info("extension connected, applied revision \(hello.appliedRevision.map(String.init) ?? "none", privacy: .public)")
-        if hello.appliedRevision != snapshots.current.revision {
-            sendCurrentSnapshot()
-        }
+        daemonLog.info("extension connected, applied revision \(hello.appliedRevision.map(String.init) ?? "none", privacy: .public)")
+        sendCurrentSnapshot()
     }
 
     private func sendCurrentSnapshot() {
@@ -144,12 +140,12 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
             switch try XPCCodec.decode(XPCResponse<Empty>.self, from: data) {
             case .ok:
                 appliedRevision = revision
-                log.info("extension applied revision \(revision)")
+                daemonLog.info("extension applied revision \(revision)")
             case .failure(let error):
                 throw error
             }
         } catch {
-            log.error("""
+            daemonLog.error("""
                 extension did not apply revision \(revision): \
                 \(error.code.rawValue, privacy: .public): \(error.message, privacy: .private)
                 """)
@@ -159,7 +155,7 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
     private func connectionLost(_ current: UInt64) {
         guard connectionIfCurrent(current) != nil else { return }
         connection = nil
-        if registered { log.error("extension connection lost") }
+        if registered { daemonLog.error("extension connection lost") }
         registered = false
         let delay = backoffSeconds
         backoffSeconds = min(backoffSeconds * 2, Self.maxBackoffSeconds)
@@ -171,12 +167,11 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
     }
 
     private func proxy(_ connection: NSXPCConnection, operation: String) -> FilterServiceProtocol? {
-        let log = log
         let proxy = connection.remoteObjectProxyWithErrorHandler { error in
-            log.error("extension \(operation, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+            daemonLog.error("extension \(operation, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
         }
         guard let filter = proxy as? FilterServiceProtocol else {
-            log.error("extension proxy does not conform to FilterServiceProtocol")
+            daemonLog.error("extension proxy does not conform to FilterServiceProtocol")
             return nil
         }
         return filter

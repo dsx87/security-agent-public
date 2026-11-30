@@ -9,18 +9,13 @@ autoreleasepool {
 }
 
 let listenerDelegate = FilterXPCListener(
-    engine: FilterDataProvider.engine, link: FilterDataProvider.link, snapshotURL: FilterDataProvider.snapshotURL,
-    log: filterLog)
+    engine: FilterDataProvider.engine, link: FilterDataProvider.link, snapshotURL: FilterDataProvider.snapshotURL)
 var listener: NSXPCListener?
 
 // Before the listener starts, so a snapshot the daemon sends can't be overwritten by this older file.
-if let url = FilterDataProvider.snapshotURL {
-    if let snapshot = SnapshotFile.load(from: url) {
-        FilterDataProvider.engine.apply(snapshot)
-        filterLog.info("loaded saved policy snapshot revision \(snapshot.revision)")
-    }
-} else {
-    filterLog.error("no Application Support directory for the saved policy snapshot")
+if let snapshot = SnapshotFile.load(from: FilterDataProvider.snapshotURL) {
+    FilterDataProvider.engine.apply(snapshot)
+    filterLog.info("loaded saved policy snapshot revision \(snapshot.revision)")
 }
 
 if let ids = AgentIdentifiers.fromMainBundle() {

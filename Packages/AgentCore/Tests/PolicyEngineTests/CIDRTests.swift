@@ -1,5 +1,6 @@
 import Foundation
 import PolicyEngine
+import PolicyModel
 import Testing
 
 // MARK: - IPAddress

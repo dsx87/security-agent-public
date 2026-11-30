@@ -33,7 +33,7 @@ public struct FlowStats: Codable, Equatable, Sendable {
     }
 }
 
-public struct FlowDelta: Codable, Sendable {
+public struct FlowDelta: Codable, Sendable, Equatable {
     public var key: FlowKey
     public var stats: FlowStats
 

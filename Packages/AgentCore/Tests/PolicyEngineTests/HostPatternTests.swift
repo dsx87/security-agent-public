@@ -1,4 +1,5 @@
 import PolicyEngine
+import PolicyModel
 import Testing
 
 @Test func wildcardMatchesSubdomainsNotApex() throws {

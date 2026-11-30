@@ -1,5 +1,4 @@
 import Foundation
-import Network
 
 public enum PolicyValidationError: Error, Equatable {
     case unsupportedSchemaVersion(Int), emptyName, emptyTarget, platformNotAcknowledged
@@ -65,8 +64,8 @@ extension PolicyDocument {
     }
 
     private func addressErrors(rule: String, hosts: [String], cidrs: [String], ports: [Int]) -> [PolicyValidationError] {
-        hosts.filter { !isValidHostPattern($0) }.map { .invalidHostPattern(rule: rule, $0) }
-            + cidrs.filter { !isValidCIDR($0) }.map { .invalidCIDR(rule: rule, $0) }
+        hosts.filter { HostPattern($0) == nil }.map { .invalidHostPattern(rule: rule, $0) }
+            + cidrs.filter { CIDR($0) == nil }.map { .invalidCIDR(rule: rule, $0) }
             + ports.filter { !(1...65535).contains($0) }.map { .invalidPort(rule: rule, $0) }
     }
 }
@@ -75,46 +74,4 @@ private func isValidGlob(_ glob: String) -> Bool {
     !glob.isEmpty && glob.split(separator: "/", omittingEmptySubsequences: false).allSatisfy {
         $0 == "**" || !$0.contains("**")
     }
-}
-
-private func isValidHostPattern(_ pattern: String) -> Bool {
-    if pattern == "*" { return true }
-    let name = pattern.hasPrefix("*.") ? pattern.utf8.dropFirst(2) : pattern.utf8[...]
-    guard (1...253).contains(name.count) else { return false }
-    let allowed = name.allSatisfy { byte in
-        switch byte {
-        case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"),
-             UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "-"), UInt8(ascii: "."): true
-        default: false
-        }
-    }
-    return allowed && !name.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false).contains { $0.isEmpty }
-}
-
-private func isValidCIDR(_ cidr: String) -> Bool {
-    let parts = cidr.split(separator: "/", omittingEmptySubsequences: false)
-    guard (1...2).contains(parts.count), let address = parts.first else { return false }
-    let maxPrefix: Int
-    if address.contains(":") {
-        // IPv6Address also accepts a "%interface" zone and stops at NUL; the allowlist rejects both, as the engine does.
-        guard address.allSatisfy({ $0.isASCII && ($0.isHexDigit || $0 == ":" || $0 == ".") }),
-              IPv6Address(String(address)) != nil
-        else { return false }
-        maxPrefix = 128
-    } else {
-        // IPv4Address accepts inet_aton shorthands ("10.0.0", "1", "0x7f.0.0.1"); require four decimal parts.
-        let octets = address.split(separator: ".", omittingEmptySubsequences: false)
-        guard octets.count == 4, octets.allSatisfy({ (1...3).contains($0.count) && $0.allSatisfy(\.isASCIIDigit) }),
-              IPv4Address(String(address)) != nil
-        else { return false }
-        maxPrefix = 32
-    }
-    guard parts.count == 2 else { return true }
-    let prefix = parts[1]
-    guard (1...3).contains(prefix.count), prefix.allSatisfy(\.isASCIIDigit), let bits = Int(prefix) else { return false }
-    return bits <= maxPrefix
-}
-
-private extension Character {
-    var isASCIIDigit: Bool { isASCII && isNumber }
 }

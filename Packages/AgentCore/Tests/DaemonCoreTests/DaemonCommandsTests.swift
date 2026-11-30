@@ -98,12 +98,11 @@ private func observe(_ h: Harness) -> Observed {
     #expect(h.snapshots.current == PolicySnapshot(revision: 1, policies: [expected]))
 }
 
-@Test func importedPolicyFileAndStateFileAreOwnerOnly() throws {
+@Test func importedPolicyFileAndDirectoriesAreOwnerOnly() throws {
     let h = try Harness()
     defer { h.dir.remove() }
     _ = h.importPolicy(policyJSON())
     #expect(policyFiles(in: h.dir.url).compactMap(mode) == [0o600])
-    #expect(mode(h.dir.sub("state.json")) == 0o600)
     #expect(mode(h.dir.url) == 0o700)
     #expect(mode(h.dir.sub("policies")) == 0o700)
 }
@@ -319,7 +318,7 @@ func deleteOfAMalformedIDIsInvalidInputAndChangesNothing(id: String) throws {
     #expect(h.published.all.last?.policies.map(\.name) == ["Alpha", "Bravo", "Charlie"])
 }
 
-@Test func eachSuccessfulMutationPublishesExactlyOnceWithThePersistedRevision() throws {
+@Test func eachSuccessfulMutationPublishesExactlyOnceWithTheNextRevision() throws {
     let h = try Harness()
     defer { h.dir.remove() }
     _ = h.importPolicy(policyJSON(id: testID(1), name: "Alpha"))
@@ -329,22 +328,7 @@ func deleteOfAMalformedIDIsInvalidInputAndChangesNothing(id: String) throws {
     _ = h.deletePolicy(testID(1))
     #expect(h.published.all.count == 3)
     #expect(h.published.all.map(\.revision) == [1, 2, 3])
-    #expect(try SnapshotState(directory: h.dir.url).current.revision == 3)
     #expect(h.published.all.last == PolicySnapshot(revision: 3, policies: try h.store.all()))
-}
-
-@Test func restartedDaemonContinuesSnapshotNumbering() throws {
-    let h = try Harness()
-    defer { h.dir.remove() }
-    _ = h.importPolicy(policyJSON())
-    let snapshots = try SnapshotState(directory: h.dir.url)
-    let store = try PolicyStore(directory: h.dir.url)
-    let published = PublishedSnapshots()
-    let commands = DaemonCommands(
-        store: store, snapshots: snapshots, live: LiveState(), auth: h.auth, ids: ids, publish: published.publish)
-    _ = commands.importPolicy(json: policyJSON(id: testID(2), name: "Bravo"), authorization: authForm)
-    #expect(published.all.map(\.revision) == [2])
-    #expect(published.all.first?.policies.count == 2)
 }
 
 // MARK: - Viewer
@@ -430,61 +414,6 @@ func deleteFromAnUnwritablePoliciesDirectoryIsStorageFailedAndPublishesNothing()
     #expect(observe(h) == before)
 }
 
-@Test(.enabled(if: getuid() != 0, notRootReason))
-func snapshotWriteFailureAfterTheStoreWriteIsStorageFailedThenTheNextMutationRepublishes() throws {
-    let h = try Harness()
-    defer { h.dir.remove() }
-    let a = try #require(okValue(h.importPolicy(policyJSON(id: testID(1), name: "Alpha"))))
-    try setMode(0o400, h.dir.sub("state.json"))
-    try setMode(0o500, h.dir.url)
-    #expect(failureValue(h.importPolicy(policyJSON(id: testID(2), name: "Bravo")))?.code == .storageFailed)
-    #expect(h.published.all.count == 1)
-    #expect(h.snapshots.current.revision == 1)
-    try setMode(0o700, h.dir.url)
-    try setMode(0o600, h.dir.sub("state.json"))
-    #expect(okValue(h.importPolicy(policyJSON(id: testID(3), name: "Charlie"))) != nil)
-    #expect(h.published.all.count == 2)
-    #expect(h.published.all.last?.revision == 2)
-    #expect(h.published.all.last?.policies.map(\.name) == ["Alpha", "Bravo", "Charlie"])
-    #expect(h.published.all.last?.policies.first == a)
-}
-
-@Test(.enabled(if: getuid() != 0, notRootReason))
-func deleteOfAPolicyGoneFromTheStoreButStillInTheSnapshotRepublishesAndSucceeds() throws {
-    let h = try Harness()
-    defer { h.dir.remove() }
-    _ = h.importPolicy(policyJSON(id: testID(1), name: "Alpha"))
-    #expect(h.published.all.count == 1)
-    try setMode(0o400, h.dir.sub("state.json"))
-    try setMode(0o500, h.dir.url)
-    #expect(failureValue(h.deletePolicy(testID(1)))?.code == .storageFailed)
-    #expect(try h.store.all().isEmpty, "the store write succeeded before the snapshot write failed")
-    #expect(h.snapshots.current.policies.count == 1, "the snapshot still lists the policy")
-    #expect(h.published.all.count == 1)
-    try setMode(0o700, h.dir.url)
-    try setMode(0o600, h.dir.sub("state.json"))
-
-    #expect(okValue(h.deletePolicy(testID(1))) != nil)
-    #expect(h.published.all.count == 2)
-    #expect(h.published.all.last?.revision == 2)
-    #expect(h.published.all.last?.policies.isEmpty == true)
-    #expect(h.snapshots.current == h.published.all.last)
-
-    let before = observe(h)
-    #expect(failureValue(h.deletePolicy(testID(1)))?.code == .invalidInput)
-    #expect(observe(h) == before)
-}
-
-@Test(.enabled(if: getuid() != 0, notRootReason))
-func snapshotWriteFailureOnTheFirstEverMutationDoesNotPublish() throws {
-    let h = try Harness()
-    defer { h.dir.remove() }
-    try setMode(0o500, h.dir.url)
-    #expect(failureValue(h.importPolicy(policyJSON()))?.code == .storageFailed)
-    #expect(h.published.all.isEmpty)
-    #expect(h.snapshots.current.revision == 0)
-}
-
 // MARK: - Concurrency
 
 @Test func concurrentImportsOfOneIDLoseNoUpdate() async throws {
@@ -513,7 +442,6 @@ func snapshotWriteFailureOnTheFirstEverMutationDoesNotPublish() throws {
         #expect(snapshot.policies.map(\.revision) == [Int(snapshot.revision)], "snapshot \(snapshot.revision)")
     }
     #expect(h.snapshots.current.revision == UInt64(count))
-    #expect(try SnapshotState(directory: h.dir.url).current.revision == UInt64(count))
 }
 
 @Test func concurrentImportsOfDistinctIDsAreAllStoredAndNumberedOnce() async throws {

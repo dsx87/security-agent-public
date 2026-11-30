@@ -42,7 +42,7 @@ public struct HostPattern: Sendable {
     }
 
     /// A flow without a hostname matches only `*`.
-    func matches(optional hostname: String?) -> Bool {
+    public func matches(optional hostname: String?) -> Bool {
         if case .any = kind { return true }
         guard let hostname else { return false }
         return matches(hostname)

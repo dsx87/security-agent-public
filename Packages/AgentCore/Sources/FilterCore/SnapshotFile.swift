@@ -2,7 +2,8 @@ import AgentIPC
 import Foundation
 import os
 
-let filterLog = Logger(subsystem: AgentIdentifiers.fromMainBundle()?.prefix ?? "SecurityAgentFilter", category: "ne")
+/// The filter extension's one logger.
+public let filterLog = Logger(subsystem: AgentIdentifiers.fromMainBundle()?.prefix ?? "SecurityAgentFilter", category: "ne")
 
 public enum SnapshotFileError: Error, Equatable {
     /// The encoded snapshot exceeds the size `load` accepts.
@@ -37,19 +38,12 @@ public enum SnapshotFile {
         }
     }
 
-    /// Writes a temporary file beside `url`, makes it 0600, then renames it over `url`. Throws
-    /// `SnapshotFileError.tooLarge`, leaving `url` untouched, when `load` could not read the result back.
+    /// Replaces `url` atomically, then makes it 0600. Throws `SnapshotFileError.tooLarge`, leaving `url` untouched,
+    /// when `load` could not read the result back.
     public static func save(_ s: PolicySnapshot, to url: URL) throws {
         let data = try JSONEncoder().encode(s)
         guard data.count <= maxBytes else { throw SnapshotFileError.tooLarge }
-        let temp = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
-        do {
-            try data.write(to: temp, options: .withoutOverwriting)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temp.path)
-            guard rename(temp.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        } catch {
-            unlink(temp.path)
-            throw error
-        }
+        try data.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 }

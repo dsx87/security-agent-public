@@ -17,11 +17,12 @@ private func batch(_ labels: String...) -> [FlowDelta] { labels.map(delta) }
 private func labels(_ batches: [[FlowDelta]]) -> [[String]] { batches.map { $0.map(\.key.endpoint) } }
 
 @Test func takeAllOnAnEmptyBufferReturnsNothing() {
-    #expect(DeltaBuffer(capacity: 3).takeAll().isEmpty)
+    var buffer = DeltaBuffer(capacity: 3)
+    #expect(buffer.takeAll().isEmpty)
 }
 
 @Test func takeAllReturnsBatchesOldestFirstAndKeepsTheirContents() {
-    let buffer = DeltaBuffer(capacity: 5)
+    var buffer = DeltaBuffer(capacity: 5)
     buffer.append(batch("a", "b"))
     buffer.append(batch("c"))
     let taken = buffer.takeAll()
@@ -31,7 +32,7 @@ private func labels(_ batches: [[FlowDelta]]) -> [[String]] { batches.map { $0.m
 }
 
 @Test func takeAllEmptiesTheBuffer() {
-    let buffer = DeltaBuffer(capacity: 3)
+    var buffer = DeltaBuffer(capacity: 3)
     buffer.append(batch("a"))
     #expect(buffer.takeAll().count == 1)
     #expect(buffer.takeAll().isEmpty)
@@ -40,33 +41,33 @@ private func labels(_ batches: [[FlowDelta]]) -> [[String]] { batches.map { $0.m
 }
 
 @Test func appendingToAFullBufferDropsTheOldestBatch() {
-    let buffer = DeltaBuffer(capacity: 3)
+    var buffer = DeltaBuffer(capacity: 3)
     for label in ["1", "2", "3", "4"] { buffer.append(batch(label)) }
     #expect(labels(buffer.takeAll()) == [["2"], ["3"], ["4"]])
 }
 
 @Test func filledToExactlyCapacityDropsNothing() {
-    let buffer = DeltaBuffer(capacity: 3)
+    var buffer = DeltaBuffer(capacity: 3)
     for label in ["1", "2", "3"] { buffer.append(batch(label)) }
     #expect(labels(buffer.takeAll()) == [["1"], ["2"], ["3"]])
 }
 
 @Test func capacityIsCountedInBatchesNotDeltas() {
-    let buffer = DeltaBuffer(capacity: 2)
+    var buffer = DeltaBuffer(capacity: 2)
     buffer.append(batch("a", "b", "c", "d"))
     buffer.append(batch("e"))
     #expect(labels(buffer.takeAll()) == [["a", "b", "c", "d"], ["e"]])
 }
 
 @Test func capacityOfOneKeepsTheNewestBatch() {
-    let buffer = DeltaBuffer(capacity: 1)
+    var buffer = DeltaBuffer(capacity: 1)
     buffer.append(batch("a"))
     buffer.append(batch("b"))
     #expect(labels(buffer.takeAll()) == [["b"]])
 }
 
 @Test func defaultCapacityIs600Batches() {
-    let buffer = DeltaBuffer()
+    var buffer = DeltaBuffer()
     for n in 0..<601 { buffer.append(batch("\(n)")) }
     let taken = labels(buffer.takeAll())
     #expect(taken.count == 600)
@@ -78,7 +79,7 @@ private func labels(_ batches: [[FlowDelta]]) -> [[String]] { batches.map { $0.m
 func randomOperationsMatchADropOldestModel(capacity: Int) {
     let seed = UInt64(0xD17A + capacity)
     var rng = SeededGenerator(seed: seed)
-    let buffer = DeltaBuffer(capacity: capacity)
+    var buffer = DeltaBuffer(capacity: capacity)
     var model: [[String]] = []
     for step in 0..<400 {
         if rng.chance(25) {

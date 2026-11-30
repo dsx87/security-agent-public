@@ -22,20 +22,22 @@ public struct FlowAggregator: Sendable {
             self.globalLimit = globalLimit
         }
 
-        mutating func add(_ delta: FlowStats, to key: FlowKey) {
+        @discardableResult
+        mutating func add(_ delta: FlowStats, to key: FlowKey) -> FlowKey {
             var slot = key.isFolded ? key.folded : key
             if stats[slot] == nil, !slot.isFolded, namedKeysPerOrigin[slot.origin, default: 0] >= perOriginLimit {
                 slot = slot.folded
             }
             if stats[slot] != nil {
                 stats[slot]?.merge(delta)
-                return
+                return slot
             }
             stats[slot] = delta
             if !slot.isFolded { namedKeysPerOrigin[slot.origin, default: 0] += 1 }
             while stats.count > globalLimit, let oldest = leastRecentlySeen() {
                 remove(oldest)
             }
+            return slot
         }
 
         // Scans values only; copying every key during the scan costs several times more.
@@ -98,8 +100,10 @@ public struct FlowAggregator: Sendable {
         if let flow = openFlows.removeValue(forKey: id) { openOrder[flow.sequence] = nil }
     }
 
-    public mutating func merge(_ deltas: [FlowDelta]) {
-        for delta in deltas { live.add(delta.stats, to: delta.key) }
+    /// Returns the keys the deltas landed in, which differ from the delta keys when folded.
+    @discardableResult
+    public mutating func merge(_ deltas: [FlowDelta]) -> [FlowKey] {
+        deltas.map { live.add($0.stats, to: $0.key) }
     }
 
     public mutating func drain() -> [FlowDelta] {

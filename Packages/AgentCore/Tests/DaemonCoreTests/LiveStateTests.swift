@@ -207,6 +207,18 @@ private func keys(_ rows: [LiveRow]) -> Set<FlowKey> { Set(rows.map(\.key)) }
     #expect(keys(live.changes(since: 0, for: .admin).rows) == keys(rows))
 }
 
+@Test func aSlotEvictedLaterInTheSameBatchIsNotReportedAsChanged() {
+    let live = LiveState(aggregator: FlowAggregator(perOriginLimit: 200, globalLimit: 2, openFlowLimit: 10))
+    let touchedThenEvicted = flowKey("a.example"), kept = flowKey("b.example"), newest = flowKey("c.example")
+    live.merge([delta(touchedThenEvicted, flowStats(out: 1, first: 5, last: 5)), delta(kept, flowStats(first: 6, last: 6))])
+    let baseline = live.changes(since: 0, for: .admin).latest
+    // The first delta updates the oldest entry; the second adds a third key, which evicts that entry again.
+    live.merge([delta(touchedThenEvicted, flowStats(out: 1, first: 5, last: 5)), delta(newest, flowStats(first: 9, last: 9))])
+    #expect(keys(live.rows(for: .admin)) == [kept, newest])
+    #expect(keys(live.changes(since: baseline, for: .admin).rows) == [newest])
+    #expect(keys(live.changes(since: 0, for: .admin).rows) == [kept, newest])
+}
+
 // MARK: - Concurrency
 
 @Test func concurrentMergesLoseNoCounts() async {

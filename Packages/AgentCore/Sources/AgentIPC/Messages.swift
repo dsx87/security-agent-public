@@ -45,15 +45,7 @@ public struct DaemonStatus: Codable, Sendable {
     }
 }
 
-public struct LiveRow: Codable, Sendable, Equatable {
-    public var key: FlowKey
-    public var stats: FlowStats
-
-    public init(key: FlowKey, stats: FlowStats) {
-        self.key = key
-        self.stats = stats
-    }
-}
+public typealias LiveRow = FlowDelta
 
 public struct LiveUpdate: Codable, Sendable {
     public var rows: [LiveRow]

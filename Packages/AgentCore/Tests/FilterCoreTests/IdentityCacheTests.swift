@@ -11,7 +11,7 @@ private func origin(_ uid: UInt32) -> FlowOrigin {
 }
 
 @Test func cacheReturnsWhatWasPut() {
-    let cache = IdentityCache(limit: 4)
+    var cache = IdentityCache(limit: 4)
     cache.put(key(1), origin(1))
     #expect(cache.get(key(1)) == origin(1))
 }
@@ -22,7 +22,7 @@ private func origin(_ uid: UInt32) -> FlowOrigin {
 }
 
 @Test func cacheDistinguishesTokensThatDifferOnlyInTheAppToken() {
-    let cache = IdentityCache(limit: 4)
+    var cache = IdentityCache(limit: 4)
     cache.put(Fixtures.tokens(1), origin(1))
     cache.put(Fixtures.tokens(1, app: 2), origin(2))
     #expect(cache.get(Fixtures.tokens(1)) == origin(1))
@@ -31,7 +31,7 @@ private func origin(_ uid: UInt32) -> FlowOrigin {
 }
 
 @Test func cacheEvictsTheOldestInsertionAtTheLimit() {
-    let cache = IdentityCache(limit: 3)
+    var cache = IdentityCache(limit: 3)
     for n in 1...3 { cache.put(key(UInt8(n)), origin(UInt32(n))) }
     for n in 1...3 { #expect(cache.get(key(UInt8(n))) == origin(UInt32(n))) }
     cache.put(key(4), origin(4))
@@ -43,7 +43,7 @@ private func origin(_ uid: UInt32) -> FlowOrigin {
 }
 
 @Test func cacheOfLimitOneKeepsOnlyTheNewest() {
-    let cache = IdentityCache(limit: 1)
+    var cache = IdentityCache(limit: 1)
     cache.put(key(1), origin(1))
     cache.put(key(2), origin(2))
     #expect(cache.get(key(1)) == nil)
@@ -51,7 +51,7 @@ private func origin(_ uid: UInt32) -> FlowOrigin {
 }
 
 @Test func putOfAnExistingKeyReplacesTheValueAndMakesItNewest() {
-    let cache = IdentityCache(limit: 3)
+    var cache = IdentityCache(limit: 3)
     for n in 1...3 { cache.put(key(UInt8(n)), origin(UInt32(n))) }
     cache.put(key(1), origin(100))
     #expect(cache.get(key(1)) == origin(100))
@@ -63,7 +63,7 @@ private func origin(_ uid: UInt32) -> FlowOrigin {
 }
 
 @Test func putOfAnExistingKeyDoesNotEvictAnythingWhenFull() {
-    let cache = IdentityCache(limit: 2)
+    var cache = IdentityCache(limit: 2)
     cache.put(key(1), origin(1))
     cache.put(key(2), origin(2))
     cache.put(key(2), origin(22))
@@ -72,7 +72,7 @@ private func origin(_ uid: UInt32) -> FlowOrigin {
 }
 
 @Test func getDoesNotRefreshTheEntry() {
-    let cache = IdentityCache(limit: 3)
+    var cache = IdentityCache(limit: 3)
     for n in 1...3 { cache.put(key(UInt8(n)), origin(UInt32(n))) }
     for _ in 0..<5 { #expect(cache.get(key(1)) == origin(1)) }
     cache.put(key(4), origin(4))
@@ -81,7 +81,7 @@ private func origin(_ uid: UInt32) -> FlowOrigin {
 }
 
 @Test func defaultLimitIs4096() {
-    let cache = IdentityCache()
+    var cache = IdentityCache()
     func token(_ n: Int) -> FlowTokens { FlowTokens(processToken: Data("t\(n)".utf8), appToken: nil) }
     for n in 0..<4096 { cache.put(token(n), origin(UInt32(n))) }
     #expect(cache.get(token(0)) == origin(0))
@@ -95,7 +95,7 @@ private func origin(_ uid: UInt32) -> FlowOrigin {
 func randomOperationsMatchAnInsertionOrderModel(limit: Int) {
     let seed = UInt64(0xC4C4E + limit)
     var rng = SeededGenerator(seed: seed)
-    let cache = IdentityCache(limit: limit)
+    var cache = IdentityCache(limit: limit)
     var model: [(key: UInt8, uid: UInt32)] = []
     for step in 0..<500 {
         let k = UInt8(Int.random(in: 0..<12, using: &rng))

@@ -3,8 +3,8 @@ import Foundation
 import os
 import PolicyModel
 
-/// PolicyStore and SnapshotState take no identifiers, so they read the prefix the daemon's Info.plist carries.
-let daemonLog = Logger(subsystem: AgentIdentifiers.fromMainBundle()?.prefix ?? "SecurityAgentDaemon", category: "daemon")
+/// The daemon's one logger. It reads the prefix the daemon's Info.plist carries, so callers need no identifiers.
+public let daemonLog = Logger(subsystem: AgentIdentifiers.fromMainBundle()?.prefix ?? "SecurityAgentDaemon", category: "daemon")
 
 /// One JSON file per policy at `<directory>/policies/<UUID>.json`, mode 0600, directories 0700.
 public final class PolicyStore: Sendable {
@@ -12,8 +12,11 @@ public final class PolicyStore: Sendable {
 
     public init(directory: URL) throws {
         policies = directory.appendingPathComponent("policies", isDirectory: true)
-        try OwnerOnly.directory(directory)
-        try OwnerOnly.directory(policies)
+        for url in [directory, policies] {
+            try FileManager.default.createDirectory(
+                at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        }
     }
 
     /// Sorted by name, then id. Files that fail to read, decode or validate, or whose name is not their policy id, are skipped.
@@ -39,7 +42,9 @@ public final class PolicyStore: Sendable {
     }
 
     public func put(_ policy: Policy) throws {
-        try OwnerOnly.write(PolicyCodec.encode(policy), to: file(for: policy.id))
+        let url = file(for: policy.id)
+        try PolicyCodec.encode(policy).write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     public func delete(id: UUID) throws {
@@ -55,26 +60,5 @@ public final class PolicyStore: Sendable {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         return try handle.read(upToCount: PolicyCodec.maxBytes + 1) ?? Data()
-    }
-}
-
-enum OwnerOnly {
-    static func directory(_ url: URL) throws {
-        try FileManager.default.createDirectory(
-            at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
-    }
-
-    /// Writes a temporary file beside `url`, makes it 0600, then renames it over `url`.
-    static func write(_ data: Data, to url: URL) throws {
-        let temp = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
-        do {
-            try data.write(to: temp, options: .withoutOverwriting)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temp.path)
-            guard rename(temp.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        } catch {
-            unlink(temp.path)
-            throw error
-        }
     }
 }

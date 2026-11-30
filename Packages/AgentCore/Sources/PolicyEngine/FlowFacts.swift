@@ -1,4 +1,5 @@
 import Foundation
+import PolicyModel
 
 public enum FlowTransport: String, Codable, Sendable {
     case tcp, udp

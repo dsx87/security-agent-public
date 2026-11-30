@@ -136,14 +136,21 @@ private let timeout: TimeInterval = 5
     box.set(engine)
     engine.apply(PolicySnapshot(revision: 1, policies: []))
     let ids = (0..<50).map { _ in UUID() }
+    let pendingIDs = EventLog<UUID>()
+    let submitted = EventLog<Int>()
     DispatchQueue.global().async {
         DispatchQueue.concurrentPerform(iterations: ids.count) { index in
-            _ = engine.newFlow(FlowRequest(id: ids[index], tokens: Fixtures.tokens(UInt8(index % 5)), facts: facts))
+            let request = FlowRequest(id: ids[index], tokens: Fixtures.tokens(UInt8(index % 5)), facts: facts)
+            if engine.newFlow(request) == .pending { pendingIDs.record(ids[index]) }
         }
+        submitted.record(ids.count)
     }
-    let expected = Set(ids)
-    // Flows that found their token cached are decided inline and never resume; the others resume once.
-    #expect(await reentered.waitForCount(5, timeout: timeout))
-    #expect(Set(reentered.events).isSubset(of: expected))
-    #expect(Set(reentered.events).count == reentered.events.count)
+    #expect(await submitted.waitForCount(1, timeout: timeout))
+    // Flows that found their token cached are decided inline and never resume; each pending flow resumes once.
+    let pending = pendingIDs.events
+    #expect(pending.count >= 5)
+    #expect(await reentered.waitForCount(pending.count, timeout: timeout))
+    let resumed = reentered.events
+    #expect(Set(resumed).count == resumed.count)
+    #expect(Set(resumed) == Set(pending))
 }

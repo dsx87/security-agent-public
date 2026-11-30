@@ -10,13 +10,12 @@ final class SystemAuthorizationChecker: AuthorizationChecking {
     private let definedRights: Set<String>
 
     init(ids: AgentIdentifiers) {
-        let log = Logger(subsystem: ids.prefix, category: "daemon")
         let rights = [
             (ids.modifyRight, "SecurityAgent wants to change protection policies."),
             (ids.readAllRight, "SecurityAgent wants to show network activity of all users."),
         ]
         definedRights = Set(rights.compactMap { right, description in
-            Self.define(right, description: description, log: log) ? right : nil
+            Self.define(right, description: description) ? right : nil
         })
     }
 
@@ -41,7 +40,7 @@ final class SystemAuthorizationChecker: AuthorizationChecking {
     }
 
     /// Always overwrites: `config.add.` allows any user, so an existing definition may have been planted as `allow`.
-    private static func define(_ right: String, description: String, log: Logger) -> Bool {
+    private static func define(_ right: String, description: String) -> Bool {
         var authRef: AuthorizationRef?
         var status = AuthorizationCreate(nil, nil, [], &authRef)
         if status == errAuthorizationSuccess, let authRef {
@@ -50,7 +49,7 @@ final class SystemAuthorizationChecker: AuthorizationChecking {
             AuthorizationFree(authRef, [])
         }
         guard status == errAuthorizationSuccess else {
-            log.fault("could not define authorization right \(right, privacy: .public): \(status); denying it")
+            daemonLog.fault("could not define authorization right \(right, privacy: .public): \(status); denying it")
             return false
         }
         return true

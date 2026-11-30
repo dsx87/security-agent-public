@@ -47,6 +47,7 @@ public final class FilterEngine: Sendable {
         /// Flows waiting for their tokens to resolve; one resolution runs per key.
         var pending: [FlowTokens: [FlowRequest]] = [:]
         var pendingCount = 0
+        var cache = IdentityCache()
     }
 
     private enum Admission {
@@ -62,8 +63,6 @@ public final class FilterEngine: Sendable {
     private let pendingLimit: Int
     /// `resolve` makes blocking code-signing calls, which would starve the Swift cooperative pool.
     private let resolutionQueue = DispatchQueue(label: "FilterEngine.resolve", qos: .utility, attributes: .concurrent)
-    /// Only touched inside `state`'s lock, so a cache check and a pending registration are one atomic step.
-    private let cache = IdentityCache()
     private let state: Mutex<State> = Mutex(State())
 
     public init(
@@ -98,7 +97,7 @@ public final class FilterEngine: Sendable {
     public func newFlow(_ request: FlowRequest) -> NewFlowResult {
         let at = now()
         let admission = state.withLock { s -> Admission in
-            if let origin = cache.get(request.tokens) {
+            if let origin = s.cache.get(request.tokens) {
                 let (verdict, blocked) = Self.decide(request, origin: origin, at: at, in: &s)
                 return .decided(verdict, blocked: blocked)
             }
@@ -145,7 +144,7 @@ public final class FilterEngine: Sendable {
         let at = now()
         let effective = origin ?? Self.unknownOrigin(tokens)
         let (verdicts, blocked) = state.withLock { s -> ([(UUID, EngineVerdict)], [FlowDelta]) in
-            if let origin { cache.put(tokens, origin) }
+            if let origin { s.cache.put(tokens, origin) }
             var verdicts: [(UUID, EngineVerdict)] = []
             var blocked: [FlowDelta] = []
             let waiting = s.pending.removeValue(forKey: tokens) ?? []

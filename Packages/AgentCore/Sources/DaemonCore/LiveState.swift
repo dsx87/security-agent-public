@@ -21,17 +21,12 @@ public final class LiveState: Sendable {
     public func merge(_ deltas: [FlowDelta]) {
         guard !deltas.isEmpty else { return }
         state.withLock { state in
-            let before = state.aggregator.entries
-            state.aggregator.merge(deltas)
+            let keys = state.aggregator.merge(deltas)
             let after = state.aggregator.entries
             if state.sequence < .max { state.sequence += 1 }
-            // The aggregator may fold a delta into another key, so a changed row identifies it; a delta that
-            // changes nothing still counts as touching its own key when that key is in the table.
-            for (key, stats) in after where before[key] != stats {
+            // A later delta in the batch can evict a slot an earlier one touched.
+            for key in keys where after[key] != nil {
                 state.touched[key] = state.sequence
-            }
-            for delta in deltas where after[delta.key] != nil {
-                state.touched[delta.key] = state.sequence
             }
             if state.touched.count > after.count {
                 state.touched = state.touched.filter { after[$0.key] != nil }

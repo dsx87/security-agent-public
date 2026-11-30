@@ -1,25 +1,22 @@
-import AgentIPC
 import FilterCore
 import Foundation
 import Network
 import NetworkExtension
 import os
 import PolicyEngine
+import PolicyModel
 import Synchronization
-
-let filterLog = Logger(subsystem: AgentIdentifiers.fromMainBundle()?.prefix ?? "SecurityAgentFilter", category: "ne")
 
 final class FilterDataProvider: NEFilterDataProvider {
     // NetworkExtension creates the provider, and the daemon can connect before it does, so these are process-wide.
-    static let link = DaemonLink(log: filterLog)
+    static let link = DaemonLink()
     static let paused = PausedFlows()
     static let engine = FilterEngine(
         resolve: IdentityResolver.resolve,
         resume: { paused.resume($0, with: $1) },
         sendBlockNow: { link.send($0) })
     /// Inside the extension's sandbox container.
-    static let snapshotURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-        .appendingPathComponent("snapshot.json")
+    static let snapshotURL = URL.applicationSupportDirectory.appending(path: "snapshot.json")
 
     private var drainTimer: DispatchSourceTimer?
 

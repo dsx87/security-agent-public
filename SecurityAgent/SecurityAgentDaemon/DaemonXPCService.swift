@@ -39,7 +39,6 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
     private let live: LiveState
     private let link: ExtensionLink
     private let version: String
-    private let log: Logger
     private let queue: DispatchQueue
 
     private var timer: DispatchSourceTimer?
@@ -60,7 +59,6 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         self.live = live
         self.link = link
         self.version = version
-        log = Logger(subsystem: ids.prefix, category: "daemon")
         queue = DispatchQueue(label: ids.prefix + ".live-push")
     }
 
@@ -128,12 +126,11 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         let update = live.changes(since: isFull ? 0 : sequence, for: viewer)
         sequence = update.latest
         guard isFull || !update.rows.isEmpty else { return }
-        let log = log
         let proxy = connection.remoteObjectProxyWithErrorHandler { error in
-            log.error("live update failed: \(error.localizedDescription, privacy: .public)")
+            daemonLog.error("live update failed: \(error.localizedDescription, privacy: .public)")
         }
         guard let app = proxy as? HostAppCallbackProtocol else {
-            log.error("host app proxy does not conform to HostAppCallbackProtocol")
+            daemonLog.error("host app proxy does not conform to HostAppCallbackProtocol")
             return
         }
         app.liveUpdate(XPCCodec.encode(LiveUpdate(rows: update.rows, isFullSnapshot: isFull)))

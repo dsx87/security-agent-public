@@ -562,6 +562,39 @@ private func opened(
     #expect(daemon.entries[k1]?.allowedFlows == 2)
 }
 
+@Test func mergeReturnsTheDeltaKeysInOrderWhenNothingFolds() {
+    var daemon = FlowAggregator()
+    let k1 = key("a.example"), k2 = key("b.example")
+    #expect(daemon.merge([delta(k2, stats(in: 1)), delta(k1, stats(in: 1)), delta(k2, stats(in: 1))]) == [k2, k1, k2])
+}
+
+@Test func mergeReturnsTheFoldKeyForADeltaFoldedByThePerOriginCap() {
+    var daemon = FlowAggregator(perOriginLimit: 1)
+    let named = key("a.example"), over = key("b.example", port: 8080)
+    let returned = daemon.merge([delta(named, stats(in: 1)), delta(over, stats(in: 2))])
+    #expect(returned == [named, foldedKey(of: over)])
+    #expect(daemon.entries[foldedKey(of: over)]?.bytesIn == 2)
+    #expect(daemon.entries[over] == nil)
+}
+
+@Test func mergeReturnsTheFoldKeyForADeltaThatArrivesAlreadyFolded() {
+    var daemon = FlowAggregator()
+    let folded = foldedKey(of: key("a.example"))
+    #expect(daemon.merge([delta(folded, stats(in: 1))]) == [folded])
+}
+
+@Test func mergeReturnsTheDeltaKeyForAnExistingKeyEvenWhenItsOriginIsAtTheCap() {
+    var daemon = FlowAggregator(perOriginLimit: 1)
+    let named = key("a.example")
+    daemon.merge([delta(named, stats(in: 1))])
+    #expect(daemon.merge([delta(named, stats(in: 1))]) == [named])
+}
+
+@Test func mergeOfAnEmptyListReturnsNoKeys() {
+    var daemon = FlowAggregator()
+    #expect(daemon.merge([]).isEmpty)
+}
+
 @Test func mergeOfAnEmptyListChangesNothing() {
     var daemon = FlowAggregator()
     daemon.merge([delta(k1, stats(in: 10))])
