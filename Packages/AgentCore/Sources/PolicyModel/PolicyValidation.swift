@@ -8,6 +8,7 @@ public enum PolicyValidationError: Error, Equatable {
     case askSettingsMissing(rule: String), askTimeoutOutOfRange(rule: String, Int)
     case invalidCIDR(rule: String, String), invalidPort(rule: String, Int), invalidHostPattern(rule: String, String)
     case emptyException(rule: String)
+    case invalidCDHash(String)
 }
 
 extension PolicyDocument {
@@ -18,6 +19,10 @@ extension PolicyDocument {
         if policy.target.match.isEmpty && !hasFenceEntry { errors.append(.emptyTarget) }
         let hasPlatformEntry = policy.target.match.contains { if case .platform = $0 { true } else { false } }
         if hasPlatformEntry && !policy.acknowledgePlatform { errors.append(.platformNotAcknowledged) }
+        for case .path(_, let cdhash?) in policy.target.match
+        where cdhash.utf8.count != 40 || !cdhash.allSatisfy({ $0.isASCII && $0.isHexDigit }) {
+            errors.append(.invalidCDHash(cdhash))
+        }
         if locked { errors.append(.unsupported("locked")) }
         if hasFenceEntry { errors.append(.unsupported("fence target")) }
 
@@ -91,8 +96,10 @@ private func isValidCIDR(_ cidr: String) -> Bool {
     guard (1...2).contains(parts.count), let address = parts.first else { return false }
     let maxPrefix: Int
     if address.contains(":") {
-        // IPv6Address also accepts a "%interface" zone, which has no place in a rule.
-        guard !address.contains("%"), IPv6Address(String(address)) != nil else { return false }
+        // IPv6Address also accepts a "%interface" zone and stops at NUL; the allowlist rejects both, as the engine does.
+        guard address.allSatisfy({ $0.isASCII && ($0.isHexDigit || $0 == ":" || $0 == ".") }),
+              IPv6Address(String(address)) != nil
+        else { return false }
         maxPrefix = 128
     } else {
         // IPv4Address accepts inet_aton shorthands ("10.0.0", "1", "0x7f.0.0.1"); require four decimal parts.

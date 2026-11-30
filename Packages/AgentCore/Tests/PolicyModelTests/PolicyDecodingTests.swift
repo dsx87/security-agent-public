@@ -465,7 +465,7 @@ private func policyWithManyPaths(_ count: Int) -> Data {
 
 @Test func encodeWritesSlashesUnescaped() throws {
     let data = PolicyJSON.policy(
-        matches: [#"{"path":"/Users/x/bin/tool","cdhash":"abcd"}"#],
+        matches: [#"{"path":"/Users/x/bin/tool","cdhash":"0123456789abcdef0123456789abcdef01234567"}"#],
         fileRules: [PolicyJSON.fileRule(paths: ["/Users/x/**"], except: ["~/Library/a/b"])])
     let policy = try PolicyCodec.decode(data)
     let text = try #require(String(data: PolicyCodec.encode(policy), encoding: .utf8))
