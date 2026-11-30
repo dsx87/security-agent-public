@@ -21,6 +21,7 @@ let package = Package(
         .target(name: "FilterCore", dependencies: ["AgentIPC", "PolicyEngine", "PolicyModel", "FlowAggregation"]),
         .testTarget(name: "PolicyModelTests", dependencies: ["PolicyModel"], resources: [.copy("Fixtures")]),
         .testTarget(name: "PolicyEngineTests", dependencies: ["PolicyEngine", "PolicyModel"]),
+        .testTarget(name: "FlowAggregationTests", dependencies: ["FlowAggregation", "PolicyEngine"]),
     ],
     swiftLanguageModes: [.v6]
 )
