@@ -107,16 +107,21 @@ After editing `project.xcproj` by hand, run `xcrun xcprojformatter --update Secu
    sudo rm -rf /Applications/SecurityAgent.app
    sudo ditto "/Volumes/My Shared Files/build/Build/Products/Debug/SecurityAgent.app" /Applications/SecurityAgent.app
    ```
-5. **Activate** in the VM: open the app and press, in order:
-   - **Register daemon** — approve in System Settings → General → Login Items & Extensions (the app opens it).
-   - **Activate extension** — approve in System Settings → General → Login Items & Extensions → Network Extensions.
-   - **Enable filter** — allow the content filter in the system prompt.
+5. **Activate** in the VM: open the app from `/Applications`. It is a menu-bar agent and opens **Setup** at launch if any step is not ok. Setup has four steps, each with an action shown only while it is not ok:
+   - **1. Location:** **Move to Applications**.
+   - **2. Daemon:** **Register**. Approve in System Settings → General → Login Items & Extensions.
+   - **3. Network extension:** **Activate**. Approve in the same place.
+   - **4. Filter:** **Enable**. Allow the content filter in the system prompt.
+
+   Steps 2–4 are disabled outside `/Applications`. Launch also registers the daemon and submits the extension activation when the app runs from `/Applications`.
+
+   The menu has Open Monitor, Setup…, Protection Status, Import Policy… and Quit.
 
    The daemon's launchd plist sets `RunAtLoad` and `KeepAlive`, so launchd starts it as soon as it is registered and approved, and restarts it if it exits.
 
    Check: `systemextensionsctl list` shows `P.filter` as `[activated enabled]`; `sudo launchctl print system/P.daemon` shows the daemon running.
 
-On the next **Activate extension** the app answers `.replace` when the system asks whether to replace the active extension. Expected (not yet checked): the system compares bundle versions, so bump `CURRENT_PROJECT_VERSION` when the extension changes.
+When an activation replaces an installed extension, the app answers `.replace`. Expected (not yet checked): the system compares bundle versions, so bump `CURRENT_PROJECT_VERSION` when the extension changes.
 
 ## Removing the extension
 
@@ -159,3 +164,52 @@ Checked on a macOS 15 VM with the walking skeleton. Nothing below is verified ye
 | 4 | Token identities for Safari, Chrome, one Electron app (e.g. VS Code) and `curl` to an IP: what the process token and the app token resolve to; which apps need Task 8's `AppBundle.outermost` fallback | pending — author runs on VM |
 | 5 | `bytesInboundCount` for `curl -o /dev/null` of a known 10 MB file: cumulative per flow or per interval | pending — author runs on VM |
 | 6 | `remoteHostname` is set for Safari / `nscurl` flows and nil for `curl` flows | pending — author runs on VM |
+
+## M1 end-to-end check
+
+Run in the VM after step 5 (the app is in `/Applications`, the daemon and filter are active).
+
+1. In the app menu, choose **Import Policy…** and import the three files in `Examples/policies`: `block-curl-1.1.1.1.json`, `block-example-com.json` and `ask-default-block.json`. Record the Touch ID and admin prompt behaviour below.
+2. Run the script from the directory that contains `Scripts/`:
+   ```sh
+   sudo Scripts/vm/m1-check.sh --yes
+   ```
+   Without `--yes` it prints the import steps and exits 64. It prints `PASS`/`FAIL` per check and exits 1 on any `FAIL`.
+   - **1:** curl to 8.8.8.8 succeeds; curl to 1.1.1.1 is blocked (CIDR rule).
+   - **2:** nscurl to example.com is blocked (host rule); curl to example.com succeeds, so the host rule does not match curl.
+   - **3:** curl to 1.0.0.1 fails at once, not by timeout (ask rule default).
+   - **4:** the daemon is disabled and SIGKILLed; it stays down, and blocking continues.
+   - **5:** the filter extension process is killed with `-9`; it must restart and stay `[activated enabled]`, and blocking continues with the daemon down. The script sends a flow to 8.8.8.8 while waiting, because the system may restart the filter only on a new flow.
+   - **6:** the daemon is re-enabled and kickstarted; it must run, and the filter must be `[activated enabled]`. The script then prints `MANUAL:`: open Protection Status and confirm all green.
+
+   The script re-enables and kickstarts the daemon on exit, including after Ctrl-C or TERM, if check 4 disabled it.
+3. Byte totals: with the Monitor open, download a file of known size with curl and compare the Monitor's ↓ for curl with the size:
+   ```sh
+   curl -o "$TMPDIR/10mb.bin" <URL of a 10 MB file>
+   stat -f %z "$TMPDIR/10mb.bin"
+   ```
+   The ↓ value must be within 1 % of the byte count from `stat`.
+
+### Results (author fills in after the VM run)
+
+- `m1-check` output: `<paste>`
+- Byte total: file size `<bytes>`, Monitor ↓ `<value>`, within 1 %: `<yes/no>`
+- Import Policy: Touch ID offered `<yes/no>`; behaviour `<describe>`
+- Admin prompts per import: `<count>`
+
+## VM checklist
+
+Items only a VM can confirm. The results of platform checks 1–6 are in the table above.
+
+- Does notarization accept the Debug build, which embeds `SecurityAgent.debug.dylib`? If not, use a Release build.
+- After activating over an installed extension, does `.replace` upgrade it, with `CURRENT_PROJECT_VERSION` bumped (now 2)?
+- Pre-create the authorization right as `allow`, start the daemon, and check that the right is reset to `authenticate-admin`.
+- Does a flow resumed before its pause verdict is recorded still complete? The paused-map entry is registered before `newFlow` is called.
+- Does a burst of 20+ flows from an uncached app all complete when the extension starts from an older `snapshot.json`? Count flows with a nil endpoint.
+- For a bundled app, does `SecCodeCopyPath` return the bundle directory, so path targets match `/Applications/Foo.app`? Does a sandboxed app under `/Users` resolve?
+- Where does the admin prompt come from? Is it one prompt per import, and is Touch ID offered?
+- At launch, does the menu-bar label's `onChange` open Setup once? Does quarantine removal stop re-translocation after Move to Applications?
+- If `propertiesRequest` never replies, does `needsSetup` stay nil and Setup stay on "Checking…"?
+- Does a helper process fold into its app's row in the Monitor (exact `origin.app` identity)?
+- Does ticking **All users** prompt for admin, and does a denial revert the view to own traffic?
+- Does closing and reopening the Monitor show own traffic only, without a prompt?
