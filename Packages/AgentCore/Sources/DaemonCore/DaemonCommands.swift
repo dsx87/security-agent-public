@@ -37,23 +37,28 @@ public final class DaemonCommands: Sendable {
             return .failure(XPCError(code: .invalidInput, message: error.message))
         }
         return mutations.withLock { _ in
+            var policies: [Policy]
             do {
-                if let stored = try store.all().first(where: { $0.id == policy.id }) {
-                    policy.revision = stored.revision == .max ? .max : stored.revision + 1
-                } else {
-                    policy.revision = max(policy.revision, 1)
-                }
+                policies = try store.all()
             } catch {
                 return .failure(storageFailed("read the policies", error))
             }
+            if let index = policies.firstIndex(where: { $0.id == policy.id }) {
+                let stored = policies[index]
+                policy.revision = stored.revision == .max ? .max : stored.revision + 1
+                policies.remove(at: index)
+            } else {
+                policy.revision = max(policy.revision, 1)
+            }
             do {
                 try store.put(policy)
-                try republish()
             } catch PolicyEncodeError.tooLarge {
                 return .failure(XPCError(code: .invalidInput, message: "The policy is too large to store."))
             } catch {
                 return .failure(storageFailed("store the policy", error))
             }
+            policies.append(policy)
+            publish(snapshots.next(policies: PolicyStore.sorted(policies)))
             return .ok(policy)
         }
     }
@@ -65,11 +70,12 @@ public final class DaemonCommands: Sendable {
         }
         return mutations.withLock { _ in
             do {
-                guard try store.all().contains(where: { $0.id == uuid }) else {
+                let policies = try store.all()
+                guard policies.contains(where: { $0.id == uuid }) else {
                     return .failure(XPCError(code: .invalidInput, message: "No policy has this id."))
                 }
                 try store.delete(id: uuid)
-                try republish()
+                publish(snapshots.next(policies: policies.filter { $0.id != uuid }))
             } catch {
                 return .failure(storageFailed("delete the policy", error))
             }
@@ -89,11 +95,6 @@ public final class DaemonCommands: Sendable {
         guard allUsers else { return .success(.user(callerUID)) }
         guard auth.isAuthorized(externalForm: authorization, right: ids.readAllRight) else { return .failure(Self.notAuthorized) }
         return .success(.admin)
-    }
-
-    /// Called with `mutations` held. If reading the store fails, the next successful mutation publishes the change.
-    private func republish() throws {
-        publish(snapshots.next(policies: try store.all()))
     }
 
     private func storageFailed(_ action: String, _ error: any Error) -> XPCError {

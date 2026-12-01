@@ -129,7 +129,7 @@ else
     if wait_until 30 filter_restarted "$old_pid"; then
         pass "5: filter extension restarted (pid $old_pid -> $(filter_pid))"
     else
-        fail "5: filter extension not running again within 30 s of killing pid $old_pid"
+        fail "5: filter extension not running again within 30 polls (~90 s) of killing pid $old_pid"
     fi
 fi
 check_cidr_block "5"

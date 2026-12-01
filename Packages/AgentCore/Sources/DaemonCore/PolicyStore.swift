@@ -38,7 +38,12 @@ public final class PolicyStore: Sendable {
                 daemonLog.debug("unreadable policy file \(url.path, privacy: .private): \(String(describing: error), privacy: .private)")
             }
         }
-        return result.sorted { ($0.name, $0.id.uuidString) < ($1.name, $1.id.uuidString) }
+        return Self.sorted(result)
+    }
+
+    /// The order `all()` returns: by name, then id.
+    public static func sorted(_ policies: [Policy]) -> [Policy] {
+        policies.sorted { ($0.name, $0.id.uuidString) < ($1.name, $1.id.uuidString) }
     }
 
     public func put(_ policy: Policy) throws {
