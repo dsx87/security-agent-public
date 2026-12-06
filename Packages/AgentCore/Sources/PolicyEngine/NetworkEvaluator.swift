@@ -108,8 +108,11 @@ private struct AddressPortMatcher: Sendable {
     }
 
     func matches(_ flow: FlowFacts) -> Bool {
+        // A DNS lookup carries the queried name, but the flow's destination is the resolver: treat the host as unknown,
+        // or a host rule would block the resolver lookup (mDNSResponder's, attributed to the app) instead of the connection.
+        let hostname = flow.port == 53 ? nil : flow.hostname
         let addressMatches = (hosts.isEmpty && cidrs.isEmpty)
-            || hosts.contains { $0.matches(optional: flow.hostname) }
+            || hosts.contains { $0.matches(optional: hostname) }
             || cidrs.contains { $0.contains(flow.ip) }
         return addressMatches && (ports.isEmpty || ports.contains(flow.port))
     }

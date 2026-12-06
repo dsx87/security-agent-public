@@ -230,7 +230,9 @@ extension InstallSteps: @preconcurrency OSSystemExtensionRequestDelegate {
         actionForReplacingExtension existing: OSSystemExtensionProperties,
         withExtension ext: OSSystemExtensionProperties
     ) -> OSSystemExtensionRequest.ReplacementAction {
-        .replace
+        // sysextd replaces even an identical version, which restarts the filter and drops every filtered connection.
+        existing.bundleVersion == ext.bundleVersion && existing.bundleShortVersion == ext.bundleShortVersion
+            ? .cancel : .replace
     }
 
     func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
@@ -252,6 +254,12 @@ extension InstallSteps: @preconcurrency OSSystemExtensionRequestDelegate {
     func request(_ request: OSSystemExtensionRequest, didFailWithError error: any Error) {
         if request === activation {
             activation = nil
+            // The replacement delegate cancels when this version is already installed.
+            if (error as? OSSystemExtensionError)?.code == .requestCanceled {
+                extensionError = nil
+                refreshExtension()
+                return
+            }
             log.error("extension activation failed: \(error.localizedDescription, privacy: .public)")
             extensionError = "Activation failed: \(error.localizedDescription)"
             systemExtension = StepState(isOK: false, detail: "Not active").noting(extensionError)

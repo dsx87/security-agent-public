@@ -97,6 +97,27 @@
           "name": "Embed LaunchDaemon",
           "bundle-base-path": "contents-directory",
           "relative-path": "Library/LaunchDaemons",
+        }, {
+          "kind": "script",
+          "name": "Stamp Debug Build Version",
+          "input-paths": [
+            "$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
+          ],
+          "output-paths": [
+            "$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
+            "$(DERIVED_FILE_DIR)/stamped-build-version",
+          ],
+          "run-on-every-build": true,
+          "shell": "/bin/bash",
+          "script": [
+            "# Debug builds get a new, increasing CFBundleVersion, so installing one replaces the running system extension.",
+            "[[ $CONFIGURATION == Debug ]] || exit 0",
+            "set -e",
+            "now=$(date +%Y%m%d.%H%M%S)",
+            "version=$CURRENT_PROJECT_VERSION.${now%.*}.$((10#${now#*.}))",
+            "/usr/libexec/PlistBuddy -c \"Set :CFBundleVersion $version\" \"$TARGET_BUILD_DIR/$INFOPLIST_PATH\"",
+            "echo \"$version\" > \"$DERIVED_FILE_DIR/stamped-build-version\"",
+          ],
         },
       ],
       "package-product-members": [
@@ -167,6 +188,28 @@
         "compile-sources",
         "frameworks",
         "resources",
+        {
+          "kind": "script",
+          "name": "Stamp Debug Build Version",
+          "input-paths": [
+            "$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
+          ],
+          "output-paths": [
+            "$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
+            "$(DERIVED_FILE_DIR)/stamped-build-version",
+          ],
+          "run-on-every-build": true,
+          "shell": "/bin/bash",
+          "script": [
+            "# Debug builds get a new, increasing CFBundleVersion, so installing one replaces the running system extension.",
+            "[[ $CONFIGURATION == Debug ]] || exit 0",
+            "set -e",
+            "now=$(date +%Y%m%d.%H%M%S)",
+            "version=$CURRENT_PROJECT_VERSION.${now%.*}.$((10#${now#*.}))",
+            "/usr/libexec/PlistBuddy -c \"Set :CFBundleVersion $version\" \"$TARGET_BUILD_DIR/$INFOPLIST_PATH\"",
+            "echo \"$version\" > \"$DERIVED_FILE_DIR/stamped-build-version\"",
+          ],
+        },
       ],
       "package-product-members": [
         {
