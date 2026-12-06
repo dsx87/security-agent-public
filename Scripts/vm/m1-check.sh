@@ -1,6 +1,9 @@
 #!/bin/bash
-# Usage: sudo Scripts/vm/m1-check.sh --yes
+# Usage: sudo Scripts/vm/m1-check.sh --yes --phase pre|post
 # M1 end-to-end check, run inside the VM. Prints PASS/FAIL per check; exits 1 on any FAIL.
+# pre: checks 1-5. It boots the daemon out, and only a reboot brings it back.
+# post: run after that reboot; checks that the daemon, the filter and the CIDR block are back.
+# Scripts/vm/m1-run.sh runs both phases and the reboot from the host.
 set -u
 
 PREFIX="com.igorpivnyk.SecurityAgent"
@@ -8,20 +11,22 @@ DAEMON="system/$PREFIX.daemon"
 FILTER_ID="$PREFIX.filter"
 
 if [[ $EUID -ne 0 ]]; then
-    echo "error: run as root: sudo $0 --yes" >&2
+    echo "error: run as root: sudo $0 --yes --phase pre|post" >&2
     exit 1
 fi
 
-if [[ $# -ne 1 || "$1" != "--yes" ]]; then
+if [[ $# -ne 3 || "$1" != "--yes" || "$2" != "--phase" || ! "$3" =~ ^(pre|post)$ ]]; then
     cat >&2 <<EOF
 Before running, import these policies with the SecurityAgent menu "Import Policy…":
   Examples/policies/block-curl-1.1.1.1.json
   Examples/policies/block-example-com.json
   Examples/policies/ask-default-block.json
-Then run: sudo $0 --yes
+Then run: sudo $0 --yes --phase pre, reboot, and run: sudo $0 --yes --phase post
+Or run Scripts/vm/m1-run.sh on the host: it seeds these policies and runs both phases and the reboot.
 EOF
     exit 64
 fi
+PHASE=$3
 
 failures=0
 pass() { echo "PASS: $*"; }
@@ -51,15 +56,6 @@ wait_until() {
     done
 }
 
-daemon_disabled=0
-restore_daemon() {
-    if [[ $daemon_disabled -eq 1 ]]; then
-        launchctl enable "$DAEMON"
-        launchctl kickstart "$DAEMON"
-        daemon_disabled=0
-    fi
-}
-trap restore_daemon EXIT
 trap 'exit 130' INT TERM
 
 check_cidr_block() {
@@ -80,23 +76,52 @@ check_daemon_still_down() {
     if daemon_stopped; then
         pass "$1: daemon still down"
     else
-        fail "$1: launchd restarted the daemon despite disable"
+        fail "$1: launchd restarted the daemon after bootout"
     fi
 }
+
+finish() {
+    echo
+    if [[ $failures -eq 0 ]]; then
+        echo "All $PHASE checks passed."
+        exit 0
+    fi
+    echo "$failures check(s) failed."
+    exit 1
+}
+
+if [[ $PHASE == post ]]; then
+    echo "== 6. After the reboot: daemon and filter are back, blocking works"
+    if wait_until 30 daemon_running; then
+        pass "6: daemon running"
+    else
+        fail "6: daemon not running within 30 s"
+    fi
+    if filter_enabled; then
+        pass "6: filter extension activated and enabled"
+    else
+        fail "6: systemextensionsctl does not list the filter extension as [activated enabled]"
+    fi
+    check_cidr_block "6"
+    echo "MANUAL: open SecurityAgent > Protection Status and confirm all green within 30 s."
+    finish
+fi
 
 echo "== 1. CIDR rule blocks curl"
 check_cidr_block "1"
 
-echo "== 2. Host rule matches nscurl, not IP-only curl"
+# The filter gets a flow's hostname from the system resolver, curl's flows too, so a host rule blocks
+# curl as well. A connection without its own lookup is still labelled once any app resolved the name.
+echo "== 2. Host rule blocks resolved names"
 if nscurl -m 5 -o /dev/null https://example.com 2>&1 | grep -q "Load failed"; then
     pass "2: nscurl to example.com blocked"
 else
     fail "2: nscurl to example.com succeeded"
 fi
 if curl -m 5 -s -o /dev/null https://example.com; then
-    pass "2: curl to example.com succeeds"
+    fail "2: curl to example.com succeeded"
 else
-    fail "2: curl to example.com failed"
+    pass "2: curl to example.com blocked"
 fi
 
 echo "== 3. Ask rule applies its default (block) immediately"
@@ -109,13 +134,12 @@ case $rc in
 esac
 
 echo "== 4. Daemon down: blocking continues"
-daemon_disabled=1
-launchctl disable "$DAEMON"
-launchctl kill SIGKILL "$DAEMON"
+# launchd respawns an SMAppService daemon despite `launchctl disable`; bootout keeps it down until a reboot.
+launchctl bootout "$DAEMON"
 if wait_until 10 daemon_stopped; then
     pass "4: daemon stopped"
 else
-    fail "4: daemon still running 10 s after SIGKILL"
+    fail "4: daemon still running 10 s after bootout"
 fi
 check_cidr_block "4"
 check_daemon_still_down "4"
@@ -135,24 +159,5 @@ fi
 check_cidr_block "5"
 check_daemon_still_down "5"
 
-echo "== 6. Restore the daemon"
-restore_daemon
-if wait_until 30 daemon_running; then
-    pass "6: daemon running"
-else
-    fail "6: daemon not running within 30 s of kickstart"
-fi
-if filter_enabled; then
-    pass "6: filter extension activated and enabled"
-else
-    fail "6: systemextensionsctl does not list the filter extension as [activated enabled]"
-fi
-echo "MANUAL: open SecurityAgent > Protection Status and confirm all green within 30 s."
-
-echo
-if [[ $failures -eq 0 ]]; then
-    echo "All checks passed."
-    exit 0
-fi
-echo "$failures check(s) failed."
-exit 1
+echo "Reboot the VM, then run: sudo $0 --yes --phase post"
+finish
