@@ -27,7 +27,7 @@ Either tool works; both use Apple's Virtualization framework.
 **Tart** (CLI):
 
 ```sh
-brew install cirruslabs/cli/tart
+brew tap openai/tools && brew install tart
 tart clone ghcr.io/cirruslabs/macos-sequoia-vanilla:latest sa-dev
 tart run --dir=build:"$PWD/build" sa-dev
 ```
