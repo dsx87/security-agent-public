@@ -6,6 +6,8 @@
 	<string>$(DEVELOPMENT_TEAM)</string>
 	<key>SABundlePrefix</key>
 	<string>$(BUNDLE_ID_PREFIX)</string>
+	<key>NSSystemExtensionUsageDescription</key>
+	<string>SecurityAgent filters network connections to enforce your network policies.</string>
 	<key>NetworkExtension</key>
 	<dict>
 		<key>NEMachServiceName</key>
