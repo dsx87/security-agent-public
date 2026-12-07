@@ -1,3 +1,4 @@
+import AgentIPC
 import FilterCore
 import Foundation
 import Network
@@ -14,7 +15,14 @@ final class FilterDataProvider: NEFilterDataProvider {
     static let engine = FilterEngine(
         resolve: IdentityResolver.resolve,
         resume: { paused.resume($0, with: $1) },
-        sendNow: { link.send($0) })
+        sendNow: { link.send($0) },
+        prompt: { filterLog.info("ask prompt \($0.id.uuidString, privacy: .public) opened, no host app relay yet") },
+        promptClosed: { filterLog.info("ask prompt \($0.uuidString, privacy: .public) closed") },
+        schedule: { delay, action in
+            let (seconds, attoseconds) = delay.components
+            DispatchQueue.global(qos: .utility).asyncAfter(
+                deadline: .now() + Double(seconds) + Double(attoseconds) / 1e18, execute: action)
+        })
     /// Inside the extension's sandbox container.
     static let snapshotURL = URL.applicationSupportDirectory.appending(path: "snapshot.json")
 
@@ -52,7 +60,8 @@ final class FilterDataProvider: NEFilterDataProvider {
         let tokens = FlowTokens(
             processToken: flow.sourceProcessAuditToken ?? Data(), appToken: flow.sourceAppAuditToken)
         Self.paused.register(flow, facts: facts, provider: self)
-        switch Self.engine.newFlow(FlowRequest(id: flow.identifier, tokens: tokens, facts: facts)) {
+        let request = FlowRequest(id: flow.identifier, tokens: tokens, facts: facts, hostnameFinal: true)
+        switch Self.engine.newFlow(request) {
         case .decided(let verdict):
             Self.paused.remove(flow.identifier)
             return decided(verdict, facts)
@@ -139,7 +148,7 @@ final class PausedFlows: Sendable {
         var earlyVerdict: EngineVerdict?
     }
 
-    /// Bounded by the engine's pending limit: undecided entries are pending in the engine, the rest are removed.
+    /// Bounded by the engine's pending and ask limits: undecided entries wait in the engine, the rest are removed.
     private let entries: Mutex<[UUID: Entry]> = Mutex([:])
 
     func register(_ flow: NEFilterFlow, facts: FlowFacts, provider: FilterDataProvider) {
