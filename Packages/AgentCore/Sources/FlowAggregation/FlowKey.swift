@@ -21,7 +21,7 @@ public struct FlowKey: Codable, Hashable, Sendable {
 
     var isFolded: Bool { endpoint == Self.otherEndpoint }
 
-    var folded: FlowKey {
+    public var folded: FlowKey {
         FlowKey(origin: origin, endpoint: Self.otherEndpoint, port: 0, transport: transport, direction: direction)
     }
 }
