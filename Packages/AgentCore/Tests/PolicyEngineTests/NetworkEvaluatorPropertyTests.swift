@@ -100,3 +100,81 @@ private func isStrictlyAscending(_ hits: [RuleRef]) -> Bool {
     }
     #expect(nonTrivial > 0, "seed \(seed): every decision was an empty allow, so the property was never exercised")
 }
+
+// MARK: - hostnameMatters
+
+private enum HostnamePools {
+    static let probes = ["example.com", "a.example.com", "ok.example", "x.slack.com", "slack.com", "A.Example.COM", "other.org"]
+}
+
+private func randomLabelHostname(using rng: inout SeededGenerator) -> String {
+    let letters = Array("abcdefghijklmnopqrstuvwxyz0123456789")
+    let labels = (0..<Int.random(in: 1...3, using: &rng)).map { _ in
+        String((0..<Int.random(in: 1...8, using: &rng)).map { _ in rng.pick(letters) })
+    }
+    return (labels + [rng.pick(["com", "org", "example"])]).joined(separator: ".")
+}
+
+private func kind(_ v: NetworkVerdict) -> String {
+    switch v {
+    case .allow: "allow"
+    case .block: "block"
+    case .ask: "ask"
+    }
+}
+
+@Test func hostnameMattersFalseMeansNoHostnameChangesVerdict() throws {
+    let seed: UInt64 = 0x4057
+    var rng = SeededGenerator(seed: seed)
+    var decidedWithoutHost = 0
+    var decidedNonTrivially = 0
+    var matterCases = 0
+    var hostnameChangedVerdict = 0
+    for i in 0..<iterations {
+        let specs = randomPolicySpecs(using: &rng)
+        let policies = try specs.map { try $0.render() }
+        let origin = rng.pick(Pools.origins)
+        let set = CompiledPolicySet(policies: policies)
+        // Only outbound TCP can be peeked, so only there does `false` promise that no hostname could matter. A UDP or
+        // inbound flow with an unknown host legitimately differs from the same flow with a known one.
+        let base = FlowFacts(
+            hostname: rng.pick([nil, ""]), ip: try ip(rng.pick(Pools.addresses)), port: rng.pick(Pools.ports),
+            transport: .tcp, direction: .outbound)
+        let baseline = set.evaluate(origin: origin, flow: base)
+        let probes = HostnamePools.probes + [randomLabelHostname(using: &rng), randomLabelHostname(using: &rng)]
+        let context = "seed \(seed) iteration \(i): \(describe(base)) specs \(specs.map(\.name))"
+
+        var changed = false
+        for host in probes {
+            var known = base
+            known.hostname = host
+            let withHost = set.evaluate(origin: origin, flow: known)
+            if baseline.hostnameMatters {
+                if kind(withHost.verdict) != kind(baseline.verdict)
+                    || (baseline.verdict != withHost.verdict && kind(baseline.verdict) == "ask") {
+                    changed = true
+                }
+                continue
+            }
+            #expect(
+                kind(withHost.verdict) == kind(baseline.verdict),
+                "\(context): hostname \(host) changed \(baseline.verdict) to \(withHost.verdict)")
+            if case .ask = baseline.verdict {
+                #expect(
+                    withHost.verdict == baseline.verdict,
+                    "\(context): hostname \(host) changed the ask rule or settings: \(baseline.verdict) to \(withHost.verdict)")
+            }
+        }
+        if baseline.hostnameMatters {
+            matterCases += 1
+            if changed { hostnameChangedVerdict += 1 }
+        } else {
+            decidedWithoutHost += 1
+            if baseline.verdict != .allow { decidedNonTrivially += 1 }
+        }
+    }
+    #expect(decidedNonTrivially > 0, "seed \(seed): no block or ask among hostnameMatters == false cases, so the property was never exercised")
+    #expect(decidedWithoutHost > 0, "seed \(seed): hostnameMatters was always true")
+    #expect(matterCases > 0, "seed \(seed): hostnameMatters was never true")
+    #expect(hostnameChangedVerdict > 0, "seed \(seed): no hostname ever changed a verdict, so the generator cannot show a bypass")
+}
