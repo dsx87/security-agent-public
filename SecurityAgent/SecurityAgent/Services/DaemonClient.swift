@@ -113,7 +113,7 @@ import PolicyModel
         connection.remoteObjectInterface = XPCInterfaces.daemonService()
         connection.exportedInterface = XPCInterfaces.hostAppCallback()
         let log = log
-        connection.exportedObject = HostAppCallback { [weak self] data in
+        connection.exportedObject = HostAppCallback(log: log) { [weak self] data in
             do throws(XPCError) {
                 let update = try XPCCodec.decode(LiveUpdate.self, from: data)
                 // A serial main-queue hop keeps pushed updates in order; separate Tasks would not.
@@ -144,13 +144,23 @@ import PolicyModel
 }
 
 private final class HostAppCallback: NSObject, HostAppCallbackProtocol, Sendable {
+    private let log: Logger
     private let deliver: @Sendable (Data) -> Void
 
-    init(deliver: @escaping @Sendable (Data) -> Void) {
+    init(log: Logger, deliver: @escaping @Sendable (Data) -> Void) {
+        self.log = log
         self.deliver = deliver
     }
 
     func liveUpdate(_ data: Data) {
         deliver(data)
+    }
+
+    func askOpened(_ data: Data) {
+        log.info("daemon opened an ask prompt, which is not supported yet")
+    }
+
+    func askClosed(_ id: String) {
+        log.info("daemon closed an ask prompt, which is not supported yet")
     }
 }

@@ -13,12 +13,23 @@ import Foundation
     /// Replies `XPCResponse<LiveUpdate>`. `authorization` is empty unless `allUsers`.
     func subscribeLive(allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
     func unsubscribeLive()
+    /// Replies `XPCResponse<[AskPrompt]>`: the prompts open for the caller.
+    func subscribePrompts(_ reply: @escaping @Sendable (Data) -> Void)
+    /// `data` is an `AskReply`; replies `XPCResponse<Empty>`.
+    func answerAsk(_ data: Data, reply: @escaping @Sendable (Data) -> Void)
+    /// `range` is a `HistoryRange` raw value; replies `XPCResponse<[LiveRow]>`. `authorization` is empty unless
+    /// `allUsers`.
+    func history(_ range: String, allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
 }
 
 /// Daemon → host app, exported by the app on the same connection.
 @objc public protocol HostAppCallbackProtocol {
     /// `data` is a `LiveUpdate`.
     func liveUpdate(_ data: Data)
+    /// `data` is an `AskPrompt`.
+    func askOpened(_ data: Data)
+    /// `id` is the prompt's UUID string.
+    func askClosed(_ id: String)
 }
 
 /// Daemon → extension, exported by the extension on its Mach service.
@@ -27,12 +38,18 @@ import Foundation
     func register(_ reply: @escaping @Sendable (Data) -> Void)
     /// `data` is a `PolicySnapshot`; replies `XPCResponse<Empty>`.
     func applySnapshot(_ data: Data, reply: @escaping @Sendable (Data) -> Void)
+    /// `data` is an `AskReply`; replies `XPCResponse<Empty>`, or `.invalidInput` when the prompt is no longer open.
+    func answerAsk(_ data: Data, reply: @escaping @Sendable (Data) -> Void)
 }
 
 /// Extension → daemon, exported by the daemon on the extension's connection.
 @objc public protocol FilterEventsProtocol {
-    /// `data` is a `[FlowDelta]`.
-    func flowDeltas(_ data: Data)
+    /// `data` is a `FilterReport`.
+    func report(_ data: Data)
+    /// `data` is an `AskPrompt`.
+    func askOpened(_ data: Data)
+    /// `id` is the prompt's UUID string.
+    func askClosed(_ id: String)
     func filterStopping(_ reason: String)
 }
 

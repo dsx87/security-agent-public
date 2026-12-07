@@ -98,6 +98,23 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         queue.async { self.stopPush() }
     }
 
+    func subscribePrompts(_ reply: @escaping @Sendable (Data) -> Void) {
+        daemonLog.info("subscribePrompts called, which is not supported yet")
+        reply(XPCCodec.encode(XPCResponse<[AskPrompt]>.failure(Self.notSupported)))
+    }
+
+    func answerAsk(_ data: Data, reply: @escaping @Sendable (Data) -> Void) {
+        daemonLog.info("answerAsk called, which is not supported yet")
+        reply(XPCCodec.encode(XPCResponse<Empty>.failure(Self.notSupported)))
+    }
+
+    func history(_ range: String, allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        daemonLog.info("history called, which is not supported yet")
+        reply(XPCCodec.encode(XPCResponse<[LiveRow]>.failure(Self.notSupported)))
+    }
+
+    private static let notSupported = XPCError(code: .unavailable, message: "This daemon does not support it yet.")
+
     func connectionInvalidated() {
         queue.async { self.stopPush() }
     }

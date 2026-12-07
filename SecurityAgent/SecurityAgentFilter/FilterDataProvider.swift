@@ -14,7 +14,7 @@ final class FilterDataProvider: NEFilterDataProvider {
     static let engine = FilterEngine(
         resolve: IdentityResolver.resolve,
         resume: { paused.resume($0, with: $1) },
-        sendBlockNow: { link.send($0) })
+        sendNow: { link.send($0) })
     /// Inside the extension's sandbox container.
     static let snapshotURL = URL.applicationSupportDirectory.appending(path: "snapshot.json")
 
@@ -31,7 +31,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         filterLog.notice("content filter started")
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
-        timer.setEventHandler { Self.link.send(Self.engine.drainDeltas()) }
+        timer.setEventHandler { Self.link.send(Self.engine.drainReport()) }
         timer.activate()
         drainTimer?.cancel()
         drainTimer = timer
@@ -41,7 +41,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         filterLog.info("filter stopping, reason \(reason.rawValue)")
         drainTimer?.cancel()
         drainTimer = nil
-        Self.link.stopping("\(reason)", deltas: Self.engine.drainDeltas())
+        Self.link.stopping("\(reason)", report: Self.engine.drainReport())
         completionHandler()
     }
 
