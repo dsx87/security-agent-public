@@ -8,8 +8,8 @@ import Testing
 import FilterCore
 
 // Assumed public FilterCore shapes (the brief lists them without labels): FlowTokens(processToken:appToken:),
-// FlowRequest(id:tokens:facts:), DeltaBuffer(capacity:), IdentityCache(limit:), AppBundle.outermost, and
-// FilterEngine(resolve:resume:sendBlockNow:now:pendingPerTokenLimit:pendingLimit:).
+// FlowRequest(id:tokens:facts:), ReportBuffer(capacity:deltaLimit:deltaTotalLimit:decisionLimit:), IdentityCache(limit:), AppBundle.outermost, and
+// FilterEngine(resolve:resume:sendNow:now:pendingPerTokenLimit:pendingLimit:), with `FilterReport(at:deltas:decisions:auditCounts:)`.
 // IdentityCacheTests and AppBundleTests still use `@testable` for the initialiser and static members the brief does
 // not spell out as public.
 
@@ -142,7 +142,10 @@ final class EngineRig: Sendable {
     let resolver: FakeResolver
     let clock: TestClock
     let resumes = EventLog<Resume>()
+    /// The deltas of every report sent at once, one batch per call.
     let blocks = EventLog<[FlowDelta]>()
+    /// Every report sent at once, whole.
+    let reports = EventLog<FilterReport>()
 
     init(
         resolver: FakeResolver, clock: TestClock = TestClock(), pendingPerTokenLimit: Int = 256,
@@ -150,12 +153,16 @@ final class EngineRig: Sendable {
     ) {
         let resumes = resumes
         let blocks = blocks
+        let reports = reports
         self.resolver = resolver
         self.clock = clock
         engine = FilterEngine(
             resolve: { resolver.resolve($0) },
             resume: { resumes.record(Resume(id: $0, verdict: $1)) },
-            sendBlockNow: { blocks.record($0) },
+            sendNow: { report in
+                blocks.record(report.deltas)
+                reports.record(report)
+            },
             now: { clock.now }, pendingPerTokenLimit: pendingPerTokenLimit, pendingLimit: pendingLimit)
     }
 
@@ -315,7 +322,7 @@ extension EngineRig {
 
     /// Pending deltas without the ones the barrier flows added.
     func drain() -> [FlowDelta] {
-        engine.drainDeltas().filter { $0.key.origin.process.signingID != Self.barrierSigningID }
+        engine.drainReport().deltas.filter { $0.key.origin.process.signingID != Self.barrierSigningID }
     }
 }
 

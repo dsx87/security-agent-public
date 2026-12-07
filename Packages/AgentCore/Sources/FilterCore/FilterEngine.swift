@@ -57,7 +57,7 @@ public final class FilterEngine: Sendable {
 
     private let resolve: @Sendable (FlowTokens) -> FlowOrigin?
     private let resume: @Sendable (UUID, EngineVerdict) -> Void
-    private let sendBlockNow: @Sendable ([FlowDelta]) -> Void
+    private let sendNow: @Sendable (FilterReport) -> Void
     private let now: @Sendable () -> Date
     private let pendingPerTokenLimit: Int
     private let pendingLimit: Int
@@ -68,14 +68,14 @@ public final class FilterEngine: Sendable {
     public init(
         resolve: @escaping @Sendable (FlowTokens) -> FlowOrigin?,
         resume: @escaping @Sendable (UUID, EngineVerdict) -> Void,
-        sendBlockNow: @escaping @Sendable ([FlowDelta]) -> Void,
+        sendNow: @escaping @Sendable (FilterReport) -> Void,
         now: @escaping @Sendable () -> Date = Date.init,
         pendingPerTokenLimit: Int = 256,
         pendingLimit: Int = 4096
     ) {
         self.resolve = resolve
         self.resume = resume
-        self.sendBlockNow = sendBlockNow
+        self.sendNow = sendNow
         self.now = now
         self.pendingPerTokenLimit = pendingPerTokenLimit
         self.pendingLimit = pendingLimit
@@ -113,7 +113,7 @@ public final class FilterEngine: Sendable {
         }
         switch admission {
         case .decided(let verdict, let blocked):
-            if let blocked { sendBlockNow([blocked]) }
+            if let blocked { sendNow(FilterReport(at: at, deltas: [blocked], decisions: [], auditCounts: [])) }
             return .decided(verdict)
         case .pending(let startResolution):
             if startResolution {
@@ -134,8 +134,11 @@ public final class FilterEngine: Sendable {
         state.withLock { $0.aggregator.flowClosed(id: id, totalIn: totalIn, totalOut: totalOut, at: at) }
     }
 
-    public func drainDeltas() -> [FlowDelta] {
-        state.withLock { $0.aggregator.drain() }
+    /// Carries no decisions; those go out at once through `sendNow`.
+    public func drainReport() -> FilterReport {
+        let at = now()
+        let deltas = state.withLock { $0.aggregator.drain() }
+        return FilterReport(at: at, deltas: deltas, decisions: [], auditCounts: [])
     }
 
     /// Decides every flow paused on `tokens` against the current policy. A failed resolution is not cached and
@@ -156,12 +159,12 @@ public final class FilterEngine: Sendable {
             }
             return (verdicts, blocked)
         }
-        if !blocked.isEmpty { sendBlockNow(blocked) }
+        if !blocked.isEmpty { sendNow(FilterReport(at: at, deltas: blocked, decisions: [], auditCounts: [])) }
         for (id, verdict) in verdicts { resume(id, verdict) }
     }
 
     /// Records an allowed or would-block flow in the aggregator; a dropped flow only yields its delta for
-    /// `sendBlockNow`, so it never drains twice and takes no open-flow slot.
+    /// `sendNow`, so it never drains twice and takes no open-flow slot.
     private static func decide(
         _ request: FlowRequest, origin: FlowOrigin, at: Date, in s: inout State
     ) -> (EngineVerdict, FlowDelta?) {

@@ -56,12 +56,18 @@ final class FilterXPCListener: NSObject, NSXPCListenerDelegate, FilterServicePro
         filterLog.info("applied policy snapshot revision \(snapshot.revision)")
         reply(XPCCodec.encode(XPCResponse.ok(Empty())))
     }
+
+    func answerAsk(_ data: Data, reply: @escaping @Sendable (Data) -> Void) {
+        filterLog.info("ask answer received before ask is supported")
+        reply(XPCCodec.encode(XPCResponse<Empty>.failure(
+            XPCError(code: .unavailable, message: "Ask prompts are not supported yet."))))
+    }
 }
 
-/// The daemon's latest connection, used for flow events back to it. Deltas wait in a capped buffer while no daemon
-/// is connected and go out ahead of the next batch once one is. All mutable state is confined to `queue`.
+/// The daemon's latest connection, used for flow events back to it. Reports wait in a capped buffer while no daemon
+/// is connected and go out ahead of the next report once one is. All mutable state is confined to `queue`.
 final class DaemonLink: @unchecked Sendable {
-    private var buffer = DeltaBuffer()
+    private var buffer = ReportBuffer()
     private let queue = DispatchQueue(label: "DaemonLink")
     private var connection: NSXPCConnection?
 
@@ -79,27 +85,27 @@ final class DaemonLink: @unchecked Sendable {
         }
     }
 
-    func send(_ batch: [FlowDelta]) {
-        queue.async { self.flush(batch) }
+    func send(_ report: FilterReport) {
+        queue.async { self.flush(report) }
     }
 
     /// Returns once the messages are queued on the connection.
-    func stopping(_ reason: String, deltas: [FlowDelta]) {
+    func stopping(_ reason: String, report: FilterReport) {
         queue.sync {
             daemon()?.filterStopping(reason)
-            flush(deltas)
+            flush(report)
         }
     }
 
     // MARK: Queue-confined
 
-    private func flush(_ batch: [FlowDelta]) {
+    private func flush(_ report: FilterReport) {
         guard let daemon = daemon() else {
-            if !batch.isEmpty { buffer.append(batch) }
+            buffer.append(report)
             return
         }
-        for buffered in buffer.takeAll() { daemon.flowDeltas(XPCCodec.encode(buffered)) }
-        if !batch.isEmpty { daemon.flowDeltas(XPCCodec.encode(batch)) }
+        for buffered in buffer.takeAll() { daemon.report(XPCCodec.encode(buffered)) }
+        if !report.isEmpty { daemon.report(XPCCodec.encode(report)) }
     }
 
     private func daemon() -> FilterEventsProtocol? {

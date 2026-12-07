@@ -10,7 +10,10 @@ import Testing
 // `XPCError(code:message:)`, `PolicySnapshot(revision:policies:)`,
 // `FilterHello(appliedRevision:pid:lastStopReason:)`,
 // `DaemonStatus(version:snapshotRevision:extensionConnected:extensionAppliedRevision:lastExtensionContact:lastFilterStopReason:)`,
-// `LiveRow(key:stats:)`, `LiveUpdate(rows:isFullSnapshot:)` and `Empty()`.
+// `LiveRow(key:stats:)`, `LiveUpdate(rows:isFullSnapshot:)` and `Empty()`, and for the M2A messages
+// `AuditCount(rule:count:)`, `DecisionEvent(at:key:kind:rule:)`, `FilterReport(at:deltas:decisions:auditCounts:)`,
+// `AskPrompt(id:origin:destination:port:rule:timeoutSeconds:defaultAnswer:openedAt:)` and `AskReply(promptID:answer:)`
+// (all Codable, Sendable and Equatable).
 // `XPCCodec.decode(_:from:)` is `throws(XPCError)`. `DaemonStatus`, `FilterHello`, `LiveUpdate`, `Empty` and
 // `XPCResponse` are not assumed to be Equatable, so the tests compare fields.
 
@@ -90,6 +93,40 @@ func expectSame(
         #expect(x.key == y.key, "key \(note())", sourceLocation: sourceLocation)
         #expect(x.stats == y.stats, "stats \(note())", sourceLocation: sourceLocation)
     }
+}
+
+let allDecisionKinds: [DecisionKind] = [.blocked, .askAllowed, .askBlocked, .askTimedOutAllowed, .askTimedOutBlocked]
+
+func ruleRef(
+    _ n: UInt8 = 1, name: String = "Policy One", rule: String = "r1"
+) -> RuleRef {
+    RuleRef(policyID: UUID(uuid: (n, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)), policyName: name, ruleID: rule)
+}
+
+func decisionEvent(
+    _ endpoint: String = "a.example", kind: DecisionKind = .blocked, at: Date = ts(1_700_000_000.5),
+    rule: RuleRef = ruleRef()
+) -> DecisionEvent {
+    DecisionEvent(at: at, key: flowKey(endpoint), kind: kind, rule: rule)
+}
+
+func filterReport(
+    at: Date = ts(1_700_000_000.25), deltas: [FlowDelta] = [], decisions: [DecisionEvent] = [],
+    audits: [AuditCount] = []
+) -> FilterReport {
+    FilterReport(at: at, deltas: deltas, decisions: decisions, auditCounts: audits)
+}
+
+let samplePromptID = UUID(uuidString: "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D")!
+
+func askPrompt(
+    id: UUID = samplePromptID, destination: String = "example.com", port: Int = 443, rule: RuleRef = ruleRef(),
+    timeoutSeconds: Int = 30, defaultAnswer: AskAnswer = .block, openedAt: Date = ts(1_700_000_000.75),
+    process: ProcessIdentity = processIdentity("curl"), app: ProcessIdentity? = nil
+) -> AskPrompt {
+    AskPrompt(
+        id: id, origin: FlowOrigin(process: process, app: app), destination: destination, port: port, rule: rule,
+        timeoutSeconds: timeoutSeconds, defaultAnswer: defaultAnswer, openedAt: openedAt)
 }
 
 struct UnwrapFailure: Error {}
@@ -242,6 +279,27 @@ extension SeededGenerator {
 
     mutating func deltas() -> [FlowDelta] {
         (0..<Int.random(in: 0...6, using: &self)).map { _ in FlowDelta(key: key(), stats: stats()) }
+    }
+
+    mutating func ruleRef() -> RuleRef {
+        RuleRef(policyID: UUID(), policyName: string(), ruleID: string())
+    }
+
+    mutating func decisionEvent() -> DecisionEvent {
+        DecisionEvent(at: date(), key: key(), kind: pick(allDecisionKinds), rule: ruleRef())
+    }
+
+    mutating func filterReport() -> FilterReport {
+        FilterReport(
+            at: date(), deltas: deltas(), decisions: (0..<Int.random(in: 0...4, using: &self)).map { _ in decisionEvent() },
+            auditCounts: (0..<Int.random(in: 0...4, using: &self)).map { _ in AuditCount(rule: ruleRef(), count: counter()) })
+    }
+
+    mutating func askPrompt() -> AskPrompt {
+        AskPrompt(
+            id: UUID(), origin: FlowOrigin(process: process(), app: chance(50) ? process() : nil), destination: string(),
+            port: pick([0, 1, 443, 65535]), rule: ruleRef(), timeoutSeconds: pick([5, 30, 60, Int.max, 0, -1]),
+            defaultAnswer: pick([.block, .allow]), openedAt: date())
     }
 
     mutating func status() -> DaemonStatus {

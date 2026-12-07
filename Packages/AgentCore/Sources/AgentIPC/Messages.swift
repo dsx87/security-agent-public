@@ -1,5 +1,6 @@
 import FlowAggregation
 import Foundation
+import PolicyEngine
 import PolicyModel
 
 public struct PolicySnapshot: Codable, Sendable, Equatable {
@@ -54,6 +55,99 @@ public struct LiveUpdate: Codable, Sendable {
     public init(rows: [LiveRow], isFullSnapshot: Bool) {
         self.rows = rows
         self.isFullSnapshot = isFullSnapshot
+    }
+}
+
+public enum DecisionKind: String, Codable, Sendable {
+    case blocked, askAllowed, askBlocked, askTimedOutAllowed, askTimedOutBlocked
+}
+
+public struct AuditCount: Codable, Sendable, Equatable {
+    public var rule: RuleRef
+    public var count: UInt64
+
+    public init(rule: RuleRef, count: UInt64) {
+        self.rule = rule
+        self.count = count
+    }
+}
+
+/// An enforced decision on one flow (a block or an ask outcome).
+public struct DecisionEvent: Codable, Sendable, Equatable {
+    public var at: Date
+    public var key: FlowKey
+    public var kind: DecisionKind
+    public var rule: RuleRef
+
+    public init(at: Date, key: FlowKey, kind: DecisionKind, rule: RuleRef) {
+        self.at = at
+        self.key = key
+        self.kind = kind
+        self.rule = rule
+    }
+}
+
+public struct FilterReport: Codable, Sendable, Equatable {
+    /// The engine's `now` when the report was built.
+    public var at: Date
+    public var deltas: [FlowDelta]
+    public var decisions: [DecisionEvent]
+    public var auditCounts: [AuditCount]
+
+    public init(at: Date, deltas: [FlowDelta], decisions: [DecisionEvent], auditCounts: [AuditCount]) {
+        self.at = at
+        self.deltas = deltas
+        self.decisions = decisions
+        self.auditCounts = auditCounts
+    }
+
+    public var isEmpty: Bool { deltas.isEmpty && decisions.isEmpty && auditCounts.isEmpty }
+}
+
+public struct AskPrompt: Codable, Sendable, Equatable, Identifiable {
+    public var id: UUID
+    public var origin: FlowOrigin
+    public var destination: String
+    public var port: Int
+    public var rule: RuleRef
+    public var timeoutSeconds: Int
+    public var defaultAnswer: AskAnswer
+    public var openedAt: Date
+
+    public init(
+        id: UUID, origin: FlowOrigin, destination: String, port: Int, rule: RuleRef, timeoutSeconds: Int,
+        defaultAnswer: AskAnswer, openedAt: Date
+    ) {
+        self.id = id
+        self.origin = origin
+        self.destination = destination
+        self.port = port
+        self.rule = rule
+        self.timeoutSeconds = timeoutSeconds
+        self.defaultAnswer = defaultAnswer
+        self.openedAt = openedAt
+    }
+}
+
+public struct AskReply: Codable, Sendable, Equatable {
+    public var promptID: UUID
+    public var answer: AskAnswer
+
+    public init(promptID: UUID, answer: AskAnswer) {
+        self.promptID = promptID
+        self.answer = answer
+    }
+}
+
+public enum HistoryRange: String, Codable, Sendable, CaseIterable {
+    case fiveMinutes = "5m", oneHour = "1h", day = "24h"
+
+    public var seconds: TimeInterval {
+        switch self {
+        case .fiveMinutes: 300
+        case .oneHour: 3_600
+        case .day: 86_400
+        }
     }
 }
 

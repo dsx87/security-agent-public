@@ -50,13 +50,21 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
 
     // MARK: FilterEventsProtocol
 
-    func flowDeltas(_ data: Data) {
+    func report(_ data: Data) {
         do throws(XPCError) {
-            live.merge(try XPCCodec.decode([FlowDelta].self, from: data))
+            live.merge(try XPCCodec.decode(FilterReport.self, from: data).deltas)
         } catch {
-            daemonLog.error("extension sent malformed flow deltas")
+            daemonLog.error("extension sent a malformed filter report")
         }
         queue.async { self.lastContact = Date() }
+    }
+
+    func askOpened(_ data: Data) {
+        daemonLog.info("extension opened an ask prompt, which is not supported yet")
+    }
+
+    func askClosed(_ id: String) {
+        daemonLog.info("extension closed an ask prompt, which is not supported yet")
     }
 
     func filterStopping(_ reason: String) {

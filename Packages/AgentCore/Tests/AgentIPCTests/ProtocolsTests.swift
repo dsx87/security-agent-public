@@ -10,6 +10,8 @@ import Testing
 private final class FilterSide: NSObject, FilterServiceProtocol {
     var hello = FilterHello(appliedRevision: 9, pid: 321, lastStopReason: "crash")
     var snapshots: [Data] = []
+    var openPrompts: Set<UUID> = []
+    var answers: [AskReply] = []
 
     func register(_ reply: @escaping @Sendable (Data) -> Void) {
         reply(XPCCodec.encode(XPCResponse.ok(hello)))
@@ -23,23 +25,43 @@ private final class FilterSide: NSObject, FilterServiceProtocol {
             reply(XPCCodec.encode(XPCResponse.ok(Empty())))
         }
     }
+
+    func answerAsk(_ data: Data, reply: @escaping @Sendable (Data) -> Void) {
+        guard let answer = try? XPCCodec.decode(AskReply.self, from: data), openPrompts.contains(answer.promptID) else {
+            reply(XPCCodec.encode(XPCResponse<Empty>.failure(XPCError(code: .invalidInput, message: "The prompt has already closed."))))
+            return
+        }
+        answers.append(answer)
+        reply(XPCCodec.encode(XPCResponse.ok(Empty())))
+    }
 }
 
 private final class DaemonSide: NSObject, FilterEventsProtocol {
-    var batches: [Data] = []
+    var reports: [Data] = []
+    var opened: [Data] = []
+    var closed: [String] = []
     var stopReasons: [String] = []
-    func flowDeltas(_ data: Data) { batches.append(data) }
+    func report(_ data: Data) { reports.append(data) }
+    func askOpened(_ data: Data) { opened.append(data) }
+    func askClosed(_ id: String) { closed.append(id) }
     func filterStopping(_ reason: String) { stopReasons.append(reason) }
 }
 
 private final class HostApp: NSObject, HostAppCallbackProtocol {
     var updates: [Data] = []
+    var opened: [Data] = []
+    var closed: [String] = []
     func liveUpdate(_ data: Data) { updates.append(data) }
+    func askOpened(_ data: Data) { opened.append(data) }
+    func askClosed(_ id: String) { closed.append(id) }
 }
 
 private final class Daemon: NSObject, DaemonServiceProtocol {
     var live: [(allUsers: Bool, authorization: Data)] = []
     var unsubscribes = 0
+    var prompts: [AskPrompt] = []
+    var answers: [AskReply] = []
+    var histories: [(range: String, allUsers: Bool, authorization: Data)] = []
 
     func status(_ reply: @escaping @Sendable (Data) -> Void) {
         reply(XPCCodec.encode(XPCResponse.ok(makeStatus())))
@@ -64,6 +86,25 @@ private final class Daemon: NSObject, DaemonServiceProtocol {
         reply(XPCCodec.encode(XPCResponse.ok(LiveUpdate(rows: [], isFullSnapshot: true))))
     }
     func unsubscribeLive() { unsubscribes += 1 }
+    func subscribePrompts(_ reply: @escaping @Sendable (Data) -> Void) {
+        reply(XPCCodec.encode(XPCResponse.ok(prompts)))
+    }
+    func answerAsk(_ data: Data, reply: @escaping @Sendable (Data) -> Void) {
+        if let answer = try? XPCCodec.decode(AskReply.self, from: data) {
+            answers.append(answer)
+            reply(XPCCodec.encode(XPCResponse.ok(Empty())))
+        } else {
+            reply(XPCCodec.encode(XPCResponse<Empty>.failure(XPCError(code: .invalidInput, message: "bad reply"))))
+        }
+    }
+    func history(_ range: String, allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        histories.append((range, allUsers, authorization))
+        if HistoryRange(rawValue: range) == nil {
+            reply(XPCCodec.encode(XPCResponse<[LiveRow]>.failure(XPCError(code: .invalidInput, message: "bad range"))))
+        } else {
+            reply(XPCCodec.encode(XPCResponse.ok([LiveRow(key: flowKey("h.example"), stats: flowStats(out: 1))])))
+        }
+    }
 }
 
 /// Collects replies that the stubs deliver synchronously.
@@ -101,15 +142,49 @@ private final class Reply: Sendable {
     #expect(failureValue(response)?.code == .invalidInput)
 }
 
-@Test func filterEventsCarryFlowDeltasAndAStopReason() throws {
+@Test func filterEventsCarryAFilterReportAndAStopReason() throws {
     let side = DaemonSide()
     let events: any FilterEventsProtocol = side
-    let deltas = [FlowDelta(key: flowKey("a"), stats: flowStats(out: 1))]
-    events.flowDeltas(XPCCodec.encode(deltas))
+    let report = filterReport(
+        deltas: [FlowDelta(key: flowKey("a"), stats: flowStats(out: 1))], decisions: [decisionEvent()],
+        audits: [AuditCount(rule: ruleRef(), count: 2)])
+    events.report(XPCCodec.encode(report))
     events.filterStopping("system sleep")
     events.filterStopping("")
-    expectSame(try #require(decoded([FlowDelta].self, try unwrap(side.batches.first))), deltas)
+    #expect(try #require(decoded(FilterReport.self, try unwrap(side.reports.first))) == report)
     #expect(side.stopReasons == ["system sleep", ""])
+}
+
+@Test func filterEventsCarryAskPromptsAndTheirClosing() throws {
+    let side = DaemonSide()
+    let events: any FilterEventsProtocol = side
+    let prompt = askPrompt()
+    events.askOpened(XPCCodec.encode(prompt))
+    events.askClosed(prompt.id.uuidString)
+    #expect(try #require(decoded(AskPrompt.self, try unwrap(side.opened.first))) == prompt)
+    #expect(side.closed == [prompt.id.uuidString])
+    #expect(UUID(uuidString: try unwrap(side.closed.first)) == prompt.id)
+}
+
+@Test func filterServiceAnswerAskCarriesAnAskReplyAndRepliesEmpty() throws {
+    let side = FilterSide()
+    side.openPrompts = [samplePromptID]
+    let service: any FilterServiceProtocol = side
+    let reply = Reply()
+    service.answerAsk(XPCCodec.encode(AskReply(promptID: samplePromptID, answer: .allow)), reply: reply.handler)
+    #expect(side.answers == [AskReply(promptID: samplePromptID, answer: .allow)])
+    #expect(okValue(try #require(decoded(XPCResponse<Empty>.self, try unwrap(reply.received.first)))) != nil)
+}
+
+@Test func filterServiceAnswerAskForAClosedPromptRepliesInvalidInput() throws {
+    let side = FilterSide()
+    let service: any FilterServiceProtocol = side
+    let reply = Reply()
+    service.answerAsk(XPCCodec.encode(AskReply(promptID: samplePromptID, answer: .block)), reply: reply.handler)
+    let failure = try #require(failureValue(try unwrap(decoded(XPCResponse<Empty>.self, try unwrap(reply.received.first)))))
+    #expect(failure.code == .invalidInput)
+    #expect(failure.message == "The prompt has already closed.")
+    #expect(side.answers.isEmpty)
 }
 
 @Test func hostAppCallbackCarriesALiveUpdate() throws {
@@ -120,6 +195,17 @@ private final class Reply: Sendable {
     let back = try #require(decoded(LiveUpdate.self, try unwrap(app.updates.first)))
     #expect(back.rows == update.rows)
     #expect(!back.isFullSnapshot)
+}
+
+@Test func hostAppCallbackCarriesAskPromptsAndTheirClosing() throws {
+    let app = HostApp()
+    let callback: any HostAppCallbackProtocol = app
+    let prompt = askPrompt(destination: "cb.example")
+    callback.askOpened(XPCCodec.encode(prompt))
+    callback.askClosed(prompt.id.uuidString)
+    callback.askClosed("")
+    #expect(try #require(decoded(AskPrompt.self, try unwrap(app.opened.first))) == prompt)
+    #expect(app.closed == [prompt.id.uuidString, ""])
 }
 
 @Test func daemonServiceMethodsTakeDataBoolAndStringAndReplyWithData() throws {
@@ -148,6 +234,43 @@ private final class Reply: Sendable {
     #expect(daemon.live.map(\.allUsers) == [true, false])
     #expect(daemon.live.map(\.authorization) == [Data([2, 3]), Data()])
     #expect(daemon.unsubscribes == 1)
+}
+
+@Test func daemonServiceCarriesPromptsAnswersAndHistoryRanges() throws {
+    let daemon = Daemon()
+    daemon.prompts = [askPrompt(), askPrompt(id: UUID(), destination: "b.example")]
+    let service: any DaemonServiceProtocol = daemon
+    let reply = Reply()
+
+    service.subscribePrompts(reply.handler)
+    service.answerAsk(XPCCodec.encode(AskReply(promptID: samplePromptID, answer: .block)), reply: reply.handler)
+    service.answerAsk(Data("garbage".utf8), reply: reply.handler)
+    for range in HistoryRange.allCases {
+        service.history(range.rawValue, allUsers: range == .day, authorization: Data([9]), reply: reply.handler)
+    }
+    service.history("7d", allUsers: false, authorization: Data(), reply: reply.handler)
+
+    let received = reply.received
+    #expect(received.count == 7)
+    #expect(okValue(try #require(decoded(XPCResponse<[AskPrompt]>.self, received[0]))) == daemon.prompts)
+    #expect(okValue(try #require(decoded(XPCResponse<Empty>.self, received[1]))) != nil)
+    #expect(failureValue(try #require(decoded(XPCResponse<Empty>.self, received[2])))?.code == .invalidInput)
+    #expect(daemon.answers == [AskReply(promptID: samplePromptID, answer: .block)])
+    for index in 3...5 {
+        let rows = try #require(okValue(try unwrap(decoded(XPCResponse<[LiveRow]>.self, received[index]))))
+        #expect(rows.map(\.key.endpoint) == ["h.example"])
+    }
+    #expect(failureValue(try #require(decoded(XPCResponse<[LiveRow]>.self, received[6])))?.code == .invalidInput)
+    #expect(daemon.histories.map(\.range) == ["5m", "1h", "24h", "7d"])
+    #expect(daemon.histories.map(\.allUsers) == [false, false, true, false])
+    #expect(daemon.histories.map(\.authorization) == [Data([9]), Data([9]), Data([9]), Data()])
+}
+
+@Test func daemonServiceSubscribePromptsRepliesWithAnEmptyListWhenNothingIsOpen() throws {
+    let service: any DaemonServiceProtocol = Daemon()
+    let reply = Reply()
+    service.subscribePrompts(reply.handler)
+    #expect(okValue(try #require(decoded(XPCResponse<[AskPrompt]>.self, try unwrap(reply.received.first)))) == [])
 }
 
 // MARK: - XPCInterfaces
@@ -185,6 +308,12 @@ private func agentIPCSources() throws -> [(name: String, text: String)] {
     let files = try FileManager.default.contentsOfDirectory(at: sourceDirectory, includingPropertiesForKeys: nil)
         .filter { $0.pathExtension == "swift" }
     return try files.map { ($0.lastPathComponent, try String(contentsOf: $0, encoding: .utf8)) }
+}
+
+@Test func theOldFlowDeltasMethodIsGone() throws {
+    for source in try agentIPCSources() {
+        #expect(!source.text.contains("flowDeltas"), "\(source.name) still mentions flowDeltas")
+    }
 }
 
 @Test func skeletonProtocolsAreGone() throws {

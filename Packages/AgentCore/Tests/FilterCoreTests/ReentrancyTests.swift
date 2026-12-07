@@ -7,7 +7,7 @@ import Synchronization
 import Testing
 import FilterCore
 
-// `resume` and `sendBlockNow` must run outside the engine's lock. Every engine call that could deadlock runs on a
+// `resume` and `sendNow` must run outside the engine's lock. Every engine call that could deadlock runs on a
 // global queue and is awaited with a timeout, so a regression fails instead of hanging the run.
 
 private final class EngineBox: Sendable {
@@ -30,7 +30,7 @@ private final class Once: Sendable {
 
 private let timeout: TimeInterval = 5
 
-@Test func resumeCallbackMayCallNewFlowAndDrainDeltas() async throws {
+@Test func resumeCallbackMayCallNewFlowAndDrainReport() async throws {
     let box = EngineBox()
     let once = Once()
     let observed = EventLog<Observation>()
@@ -41,12 +41,12 @@ private let timeout: TimeInterval = 5
         resume: { _, _ in
             guard once.claim(), let engine = box.engine else { return }
             let result = engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts))
-            let drained = engine.drainDeltas()
+            let drained = engine.drainReport().deltas
             observed.record(Observation(
                 result: result, allowedInDrain: total(drained, \.allowedFlows),
                 blockedInDrain: total(drained, \.blockedFlows)))
         },
-        sendBlockNow: { _ in })
+        sendNow: { _ in })
     box.set(engine)
     engine.apply(PolicySnapshot(revision: 1, policies: []))
     #expect(engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts)) == .pending)
@@ -57,7 +57,7 @@ private let timeout: TimeInterval = 5
     #expect(observation.allowedInDrain == 2)
 }
 
-@Test func sendBlockNowCallbackMayCallNewFlowAndDrainDeltasAfterResolution() async throws {
+@Test func sendNowCallbackMayCallNewFlowAndDrainReportAfterResolution() async throws {
     let box = EngineBox()
     let once = Once()
     let observed = EventLog<Observation>()
@@ -67,11 +67,11 @@ private let timeout: TimeInterval = 5
     let engine = FilterEngine(
         resolve: { _ in Fixtures.chromeOrigin },
         resume: { _, _ in },
-        sendBlockNow: { deltas in
-            blocks.record(deltas)
+        sendNow: { report in
+            blocks.record(report.deltas)
             guard once.claim(), let engine = box.engine else { return }
             let result = engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts))
-            let drained = engine.drainDeltas()
+            let drained = engine.drainReport().deltas
             observed.record(Observation(
                 result: result, allowedInDrain: total(drained, \.allowedFlows),
                 blockedInDrain: total(drained, \.blockedFlows)))
@@ -86,7 +86,7 @@ private let timeout: TimeInterval = 5
     #expect(total(blocks.events.flatMap { $0 }, \.blockedFlows) == 2)
 }
 
-@Test func sendBlockNowCallbackFromAnInlineDecisionMayCallBackIntoTheEngine() async throws {
+@Test func sendNowCallbackFromAnInlineDecisionMayCallBackIntoTheEngine() async throws {
     let box = EngineBox()
     let armed = Once()
     let resumes = EventLog<UUID>()
@@ -98,11 +98,11 @@ private let timeout: TimeInterval = 5
     let engine = FilterEngine(
         resolve: { _ in Fixtures.chromeOrigin },
         resume: { id, _ in resumes.record(id) },
-        sendBlockNow: { _ in
+        sendNow: { _ in
             guard armedFlag.withLock({ $0 }), armed.claim(), let engine = box.engine else { return }
             let result = engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts))
             observed.record(Observation(
-                result: result, allowedInDrain: 0, blockedInDrain: total(engine.drainDeltas(), \.blockedFlows)))
+                result: result, allowedInDrain: 0, blockedInDrain: total(engine.drainReport().deltas, \.blockedFlows)))
         })
     box.set(engine)
     engine.apply(PolicySnapshot(revision: 1, policies: [try Fixtures.blockAll()]))
@@ -119,7 +119,7 @@ private let timeout: TimeInterval = 5
     #expect(observed.events.first?.result == .decided(.drop))
 }
 
-@Test func drainDeltasAndStatisticsFromInsideResumeDoNotDeadlockWithConcurrentNewFlows() async throws {
+@Test func drainReportAndStatisticsFromInsideResumeDoNotDeadlockWithConcurrentNewFlows() async throws {
     let box = EngineBox()
     let reentered = EventLog<UUID>()
     let facts = try Fixtures.facts()
@@ -128,11 +128,11 @@ private let timeout: TimeInterval = 5
         resume: { id, _ in
             guard let engine = box.engine else { return }
             engine.statistics(id: id, totalIn: 1, totalOut: 1)
-            _ = engine.drainDeltas()
+            _ = engine.drainReport().deltas
             engine.flowClosed(id: id, totalIn: 2, totalOut: 2)
             reentered.record(id)
         },
-        sendBlockNow: { _ in })
+        sendNow: { _ in })
     box.set(engine)
     engine.apply(PolicySnapshot(revision: 1, policies: []))
     let ids = (0..<50).map { _ in UUID() }
