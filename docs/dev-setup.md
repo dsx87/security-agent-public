@@ -165,6 +165,25 @@ Checked on a macOS 15 VM with the walking skeleton. Nothing below is verified ye
 | 5 | `bytesInboundCount` for `curl -o /dev/null` of a known 10 MB file: cumulative per flow or per interval | pending — author runs on VM |
 | 6 | `remoteHostname` is set for Safari / `nscurl` flows and nil for `curl` flows | pending — author runs on VM |
 
+## NE data path (verified 2026-12-07, sa-dbg, macOS 15 guest)
+
+Measured with a throwaway build. Outbound TCP to 443 with no `remoteHostname`: the new flow is paused in `handleNewFlow`, then resumed with `filterDataVerdict(withFilterInbound: false, peekInboundBytes: 0, filterOutbound: true, peekOutboundBytes: 16389)`, `shouldReport = true`, `statisticsReportFrequency = .medium`.
+
+- Resuming a paused new flow into a data verdict works. `handleOutboundData` gets the first TLS record at offset 0 (301–306 bytes for curl and openssl), not 16389 bytes: NE delivers what is available.
+- Returning `NEFilterDataVerdict(passBytes: 0, peekBytes: n)` with `n` at or below the bytes already delivered does not call again with the same bytes. NE waits for more client data. The client then waits for the server, and the flow stalls until the client times out (curl exit 28 after 10 s).
+- A data-phase pause resumed with `.allow()` completes normally (curl 302 in 1.2 s). `handle(_:report:)` still delivers statistics and `flowClosed` with byte totals (in 5250, out 563).
+- A data-phase pause resumed with `.drop()` fails fast: curl exits 35 (SSL connect error, about 1.6 s including a 1 s pause). `openssl s_client` shows CONNECTED but no "Server certificate".
+- A data-phase pause holds only while the server waits for the ClientHello. Quad9 and Google closed the connection about 10 s after connect (curl exit 35 at 12.9 s). `resumeFlow` on a closed flow is harmless: no crash, no error.
+- A new-flow pause held for 60 s survives (nc connected after 60.5 s).
+- A peeked flow that closes without sending gets `handleOutboundDataComplete(for:)`, followed by `flowClosed` with 0/0 bytes.
+- With `withFilterInbound: true` and `peekInboundBytes: 1`, `handleInboundData` fires with the server's first byte when the server speaks first (SMTP on 587), before any client data.
+
+Consequences:
+
+- The adapter asks for more data only when the ClientHello record is incomplete (`n` = record total > bytes delivered); otherwise it decides. SNI peeking needs no fallback.
+- An ask prompt raised in the data phase has about 10 s before the server drops the handshake. The answer is still cached, so the app's next attempt gets it. Known limit.
+- Peeking 1 inbound byte with the decision in `handleOutboundDataComplete(for:)` covers a peeked flow that never sends. Use no SNI in `handleInboundData`, since a TLS client always speaks first.
+
 ## M1 end-to-end check
 
 Run in the VM after step 5 (the app is in `/Applications`, the daemon and filter are active).
