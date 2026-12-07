@@ -72,6 +72,25 @@ check_cidr_block() {
     fi
 }
 
+# check_ask_wait <label> <expected exit code, or "nonzero"> <command...>
+check_ask_wait() {
+    local label=$1 expected=$2 start rc elapsed
+    shift 2
+    start=$SECONDS
+    "$@" > /dev/null 2>&1
+    rc=$?
+    elapsed=$((SECONDS - start))
+    if [[ $rc -eq 0 ]]; then
+        fail "$label succeeded after $elapsed s"
+    elif [[ $expected != nonzero && $rc -ne $expected ]]; then
+        fail "$label failed with exit $rc after $elapsed s, expected exit $expected"
+    elif [[ $elapsed -lt 4 || $elapsed -ge 15 ]]; then
+        fail "$label failed after $elapsed s (exit $rc), expected 4-14 s"
+    else
+        pass "$label blocked after $elapsed s (exit $rc)"
+    fi
+}
+
 check_daemon_still_down() {
     if daemon_stopped; then
         pass "$1: daemon still down"
@@ -124,14 +143,12 @@ else
     pass "2: curl to example.com blocked"
 fi
 
-echo "== 3. Ask rule applies its default (block) immediately"
-curl -m 5 -s -o /dev/null https://1.0.0.1
-rc=$?
-case $rc in
-    0) fail "3: curl to 1.0.0.1 succeeded" ;;
-    28) fail "3: curl to 1.0.0.1 timed out instead of failing immediately" ;;
-    *) pass "3: curl to 1.0.0.1 blocked (curl exit $rc)" ;;
-esac
+# Root gets no prompt, so each flow waits for the 5 s timeout and takes the default, block.
+# curl peeks for the SNI (the example.com host rule applies to it) and is paused in the data phase; a drop there
+# ends the TLS handshake with curl exit 35. nc has no host rule and is paused as a new flow.
+echo "== 3. Ask rule waits for its timeout, then applies its default (block)"
+check_ask_wait "3a: curl to 1.0.0.1 (data-phase pause)" 35 curl -m 20 -s -o /dev/null https://1.0.0.1
+check_ask_wait "3b: nc to 1.0.0.1:443 (new-flow pause)" nonzero nc -z -w 20 1.0.0.1 443
 
 echo "== 4. Daemon down: blocking continues"
 # launchd respawns an SMAppService daemon despite `launchctl disable`; bootout keeps it down until a reboot.

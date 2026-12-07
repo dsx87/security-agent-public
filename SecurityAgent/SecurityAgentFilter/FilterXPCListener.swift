@@ -32,6 +32,8 @@ final class FilterXPCListener: NSObject, NSXPCListenerDelegate, FilterServicePro
     func register(_ reply: @escaping @Sendable (Data) -> Void) {
         let hello = FilterHello(appliedRevision: engine.appliedRevision, pid: getpid(), lastStopReason: nil)
         reply(XPCCodec.encode(XPCResponse.ok(hello)))
+        // A restarted daemon has lost the prompts that are still open here.
+        link.resendPrompts { [engine] in engine.openPrompts() }
     }
 
     /// Enforces the snapshot even when it cannot be saved; a restart then falls back to the older file.
@@ -58,9 +60,20 @@ final class FilterXPCListener: NSObject, NSXPCListenerDelegate, FilterServicePro
     }
 
     func answerAsk(_ data: Data, reply: @escaping @Sendable (Data) -> Void) {
-        filterLog.info("ask answer received before ask is supported")
-        reply(XPCCodec.encode(XPCResponse<Empty>.failure(
-            XPCError(code: .unavailable, message: "Ask prompts are not supported yet."))))
+        let answer: AskReply
+        do throws(XPCError) {
+            answer = try XPCCodec.decode(AskReply.self, from: data)
+        } catch {
+            filterLog.error("daemon sent a malformed ask answer")
+            reply(XPCCodec.encode(XPCResponse<Empty>.failure(error)))
+            return
+        }
+        guard engine.answer(answer) else {
+            reply(XPCCodec.encode(XPCResponse<Empty>.failure(
+                XPCError(code: .invalidInput, message: "The prompt has already closed."))))
+            return
+        }
+        reply(XPCCodec.encode(XPCResponse.ok(Empty())))
     }
 }
 
@@ -87,6 +100,24 @@ final class DaemonLink: @unchecked Sendable {
 
     func send(_ report: FilterReport) {
         queue.async { self.flush(report) }
+    }
+
+    /// Dropped while no daemon is connected; the prompt still times out to its default.
+    func askOpened(_ prompt: AskPrompt) {
+        queue.async { self.daemon()?.askOpened(XPCCodec.encode(prompt)) }
+    }
+
+    func askClosed(_ id: UUID) {
+        queue.async { self.daemon()?.askClosed(id.uuidString) }
+    }
+
+    /// Reads the prompts on the queue, so one that closes meanwhile reaches the daemon as opened and then closed,
+    /// never the other way round.
+    func resendPrompts(_ prompts: @escaping @Sendable () -> [AskPrompt]) {
+        queue.async {
+            guard let daemon = self.daemon() else { return }
+            for prompt in prompts() { daemon.askOpened(XPCCodec.encode(prompt)) }
+        }
     }
 
     /// Returns once the messages are queued on the connection.
