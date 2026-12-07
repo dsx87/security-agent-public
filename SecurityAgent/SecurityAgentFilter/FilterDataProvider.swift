@@ -27,6 +27,8 @@ final class FilterDataProvider: NEFilterDataProvider {
             filterLog.error("applying filter settings failed: \(error.localizedDescription, privacy: .public)")
             throw error
         }
+        // Flows before this point pass unfiltered; the VM check waits for this line after a reboot.
+        filterLog.notice("content filter started")
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
         timer.setEventHandler { Self.link.send(Self.engine.drainDeltas()) }

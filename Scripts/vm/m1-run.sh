@@ -35,7 +35,8 @@ g() { ssh -n "${SSH_OPTS[@]}" "$guest" "$@"; }
 daemon_running() { g "sudo launchctl print $DAEMON 2>/dev/null | grep -q '^[[:space:]]state = running\$'"; }
 # Right after boot the guest network lags the filter by a few seconds.
 network_up() { g "curl -m 5 -s -o /dev/null https://8.8.8.8"; }
-filter_running() { g "pgrep -f 'MacOS/com.igorpivnyk.SecurityAgent.filter\$' > /dev/null"; }
+# The filter process starts seconds before the system attaches the filter; flows in between pass.
+filter_started() { g "/usr/bin/log show --last boot --style compact --predicate 'subsystem == \"com.igorpivnyk.SecurityAgent\" AND eventMessage == \"content filter started\"' | grep -q 'content filter started'"; }
 ssh_up() { g true; }
 ssh_down() { ! ssh_up; }
 phase_done() { g "test -f m1/$1.rc"; }
@@ -99,7 +100,7 @@ g 'sudo nohup sh -c "sleep 1; shutdown -r now" > /dev/null 2>&1 < /dev/null &'
 wait_for 60 "ssh to go down" ssh_down
 wait_for 300 "ssh to come back" ssh_up
 wait_for 120 "daemon running" daemon_running
-wait_for 120 "filter process running" filter_running
+wait_for 120 "content filter started" filter_started
 wait_for 120 "guest network up" network_up
 
 run_phase post
