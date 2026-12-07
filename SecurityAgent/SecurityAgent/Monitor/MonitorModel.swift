@@ -14,17 +14,27 @@ struct AppSummary: Identifiable {
     let wouldBlock: UInt64
 }
 
-/// Live per-app network activity from the daemon, for the Monitor window.
+enum MonitorRange: Hashable {
+    case live, history(HistoryRange)
+
+    static let all: [MonitorRange] = [.live] + HistoryRange.allCases.map(MonitorRange.history)
+}
+
+/// Per-app network activity from the daemon, live or from history, for the Monitor window.
 @MainActor @Observable final class MonitorModel {
     var allUsers = false {
         didSet {
-            // Skips the resets in `subscribe()` and `stop()`, which handle the subscription themselves.
+            // Skips the resets in `load()` and `stop()`, which handle the subscription themselves.
             guard allUsers != oldValue, isActive, !isSubscribing else { return }
-            Task { await subscribe() }
+            Task { await load() }
         }
     }
+    /// The view restarts `start()` when this changes.
+    var range = MonitorRange.live
+    var outcome = OutcomeFilter.all
     var filter = ""
     var selection: AppSummary.ID?
+    /// Also set while a history fetch runs.
     private(set) var isSubscribing = false
     private(set) var errorMessage: String?
 
@@ -34,6 +44,7 @@ struct AppSummary: Identifiable {
     @ObservationIgnored private var isActive = false
     /// Bumped by `start()` and `stop()`, so a subscribe that outlives its window session is detected.
     @ObservationIgnored private var session = 0
+    /// In Live, the last update from the daemon; in a history range, the last fetch.
     @ObservationIgnored private var lastActivity: SuspendingClock.Instant?
 
     /// The daemon pushes a full snapshot every 30 s, so a longer silence means the subscription was lost.
@@ -45,7 +56,7 @@ struct AppSummary: Identifiable {
 
     var apps: [AppSummary] {
         let needle = filter.trimmingCharacters(in: .whitespaces)
-        return Dictionary(grouping: rows.values, by: Self.appIdentity)
+        return Dictionary(grouping: outcomeRows, by: Self.appIdentity)
             .compactMap { identity, rows -> AppSummary? in
                 let name = DisplayName.forIdentity(identity)
                 if !needle.isEmpty, !name.localizedCaseInsensitiveContains(needle),
@@ -70,7 +81,7 @@ struct AppSummary: Identifiable {
 
     var networkRows: [LiveRow] {
         guard let selection = visibleSelection else { return [] }
-        return rows.values
+        return outcomeRows
             .filter { Self.appIdentity($0) == selection }
             .sorted {
                 $0.stats.lastSeen != $1.stats.lastSeen
@@ -90,22 +101,37 @@ struct AppSummary: Identifiable {
         return identities
     }
 
+    private var outcomeRows: [LiveRow] {
+        let now = Date.now
+        return rows.values.filter { outcome.matches($0.stats, now: now) }
+    }
+
     /// The selection, unless the filter hides it.
     private var visibleSelection: AppSummary.ID? {
         guard let selection, apps.contains(where: { $0.id == selection }) else { return nil }
         return selection
     }
 
-    /// Subscribes, then resubscribes whenever the daemon has been silent for `staleAfter`. Runs until cancelled.
+    /// Live: subscribes, then resubscribes whenever the daemon has been silent for `staleAfter`. A history range:
+    /// fetches at once, then every `refreshInterval`. Runs until cancelled.
     func start() async {
         isActive = true
         session += 1
         lastActivity = nil
+        rows.removeAll()
+        let interval: Duration
+        switch range {
+        case .live:
+            interval = Self.staleAfter
+        case .history(let history):
+            interval = Self.refreshInterval(history)
+            client.unsubscribeLive()
+        }
         while !Task.isCancelled {
-            if !isSubscribing, lastActivity.map({ .now - $0 >= Self.staleAfter }) ?? true {
-                await subscribe()
+            if !isSubscribing, lastActivity.map({ .now - $0 >= interval }) ?? true {
+                await load()
             }
-            let deadline = (lastActivity ?? .now) + Self.staleAfter
+            let deadline = (lastActivity ?? .now) + interval
             try? await Task.sleep(until: max(deadline, .now + .seconds(1)), clock: .suspending)
         }
     }
@@ -120,8 +146,8 @@ struct AppSummary: Identifiable {
         client.unsubscribeLive()
     }
 
-    /// Runs one subscribe at a time and repeats it until it matches the current session and scope.
-    private func subscribe() async {
+    /// Runs one subscribe or history fetch at a time and repeats it until it matches the current session and scope.
+    private func load() async {
         guard !isSubscribing else { return }
         isSubscribing = true
         defer {
@@ -135,8 +161,22 @@ struct AppSummary: Identifiable {
             lastActivity = .now
             again = false
             do {
-                try await client.subscribeLive(allUsers: allUsers) { [weak self] update in
-                    self?.apply(update, session: started)
+                switch range {
+                case .live:
+                    try await client.subscribeLive(allUsers: allUsers) { [weak self] update in
+                        self?.apply(update, session: started)
+                    }
+                    // The range left Live while subscribing.
+                    if range != .live { client.unsubscribeLive() }
+                case .history(let history):
+                    let fetched = try await client.history(history, allUsers: allUsers)
+                    if started == session {
+                        rows = Dictionary(fetched.map { ($0.key, $0) }) { first, other in
+                            var merged = first
+                            merged.stats.merge(other.stats)
+                            return merged
+                        }
+                    }
                 }
                 if !keepError { errorMessage = nil }
             } catch {
@@ -162,6 +202,14 @@ struct AppSummary: Identifiable {
         lastActivity = .now
         if update.isFullSnapshot { rows.removeAll(keepingCapacity: true) }
         for row in update.rows { rows[row.key] = row }
+    }
+
+    private static func refreshInterval(_ range: HistoryRange) -> Duration {
+        switch range {
+        case .fiveMinutes: .seconds(5)
+        case .oneHour: .seconds(30)
+        case .day: .seconds(60)
+        }
     }
 
     private static func appIdentity(_ row: LiveRow) -> ProcessIdentity {
