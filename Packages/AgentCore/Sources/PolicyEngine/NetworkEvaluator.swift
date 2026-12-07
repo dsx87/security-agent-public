@@ -22,6 +22,8 @@ public enum NetworkVerdict: Equatable, Sendable {
 public struct NetworkDecision: Equatable, Sendable {
     public var verdict: NetworkVerdict
     public var auditHits: [RuleRef]
+    /// The flow's hostname is unknown and learning it (from the TLS SNI) could change the verdict.
+    public var hostnameMatters: Bool
 }
 
 public struct CompiledPolicySet: Sendable {
@@ -54,11 +56,19 @@ public struct CompiledPolicySet: Sendable {
 
     /// Default allow; among matching enforcing rules `block` beats `ask`, ties go to the smallest policy name, then
     /// rule id. Matching audit rules are only reported, in that same order.
+    ///
+    /// `hostnameMatters` is true for an outbound TCP flow without a hostname when some applicable rule has a named host
+    /// pattern, unless a matching enforcing block cannot be lifted by any hostname.
     public func evaluate(origin: FlowOrigin, flow: FlowFacts) -> NetworkDecision {
         var block: RuleRef?
         var ask: (RuleRef, AskSettings)?
         var auditHits: [RuleRef] = []
-        for entry in entries where entry.rule.matches(flow) && entry.targets.contains(where: { $0.matches(origin) }) {
+        let peekable = (flow.hostname?.isEmpty ?? true) && flow.transport == .tcp && flow.direction == .outbound
+        var hostSensitive = false
+        var unliftableBlock = false
+        for entry in entries where entry.targets.contains(where: { $0.matches(origin) }) {
+            if peekable, entry.rule.hostSensitive(flow) { hostSensitive = true }
+            guard entry.rule.matches(flow) else { continue }
             if entry.rule.audit {
                 auditHits.append(entry.ref)
                 continue
@@ -66,13 +76,15 @@ public struct CompiledPolicySet: Sendable {
             switch entry.rule.action {
             case .block:
                 if block == nil { block = entry.ref }
+                if entry.rule.except?.hostSensitive(flow) != true { unliftableBlock = true }
             case .ask(let settings):
                 if ask == nil { ask = (entry.ref, settings) }
             }
         }
         let verdict: NetworkVerdict =
             if let block { .block(block) } else if let ask { .ask(ask.0, ask.1) } else { .allow }
-        return NetworkDecision(verdict: verdict, auditHits: auditHits)
+        return NetworkDecision(
+            verdict: verdict, auditHits: auditHits, hostnameMatters: hostSensitive && !unliftableBlock)
     }
 }
 
@@ -97,6 +109,7 @@ private struct AddressPortMatcher: Sendable {
     let hosts: [HostPattern]
     let cidrs: [CIDR]
     let ports: [Int]
+    let hasNamedHost: Bool
 
     init?(hosts: [String], cidrs: [String], ports: [Int]) {
         let parsedHosts = hosts.compactMap(HostPattern.init)
@@ -105,6 +118,16 @@ private struct AddressPortMatcher: Sendable {
         self.hosts = parsedHosts
         self.cidrs = parsedCIDRs
         self.ports = ports
+        hasNamedHost = hosts.contains { $0 != "*" }
+    }
+
+    /// Whether a hostname could change `matches` for this flow: on port 53 the hostname is ignored.
+    func hostSensitive(_ flow: FlowFacts) -> Bool {
+        hasNamedHost && flow.port != 53 && portMatches(flow)
+    }
+
+    func portMatches(_ flow: FlowFacts) -> Bool {
+        ports.isEmpty || ports.contains(flow.port)
     }
 
     func matches(_ flow: FlowFacts) -> Bool {
@@ -114,7 +137,7 @@ private struct AddressPortMatcher: Sendable {
         let addressMatches = (hosts.isEmpty && cidrs.isEmpty)
             || hosts.contains { $0.matches(optional: hostname) }
             || cidrs.contains { $0.contains(flow.ip) }
-        return addressMatches && (ports.isEmpty || ports.contains(flow.port))
+        return addressMatches && portMatches(flow)
     }
 }
 
@@ -157,6 +180,17 @@ private struct CompiledRule: Sendable {
     }
 
     func matches(_ flow: FlowFacts) -> Bool {
+        appliesTo(flow) && dest.matches(flow) && except?.matches(flow) != true
+    }
+
+    /// Whether some hostname could change `matches` for this flow, ignoring the flow's current hostname.
+    func hostSensitive(_ flow: FlowFacts) -> Bool {
+        guard appliesTo(flow) else { return false }
+        return dest.hostSensitive(flow)
+            || (dest.portMatches(flow) && except?.hostSensitive(flow) == true)
+    }
+
+    private func appliesTo(_ flow: FlowFacts) -> Bool {
         let transportMatches = switch (transport, flow.transport) {
         case (.any, _), (.tcp, .tcp), (.udp, .udp): true
         default: false
@@ -165,6 +199,6 @@ private struct CompiledRule: Sendable {
         case (.any, _), (.outbound, .outbound), (.inbound, .inbound): true
         default: false
         }
-        return transportMatches && directionMatches && dest.matches(flow) && except?.matches(flow) != true
+        return transportMatches && directionMatches
     }
 }
