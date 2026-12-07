@@ -45,7 +45,8 @@ do {
 let pruneTimer = history.map { history in
     let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
     timer.schedule(deadline: .now(), repeating: .seconds(600))
-    timer.setEventHandler {
+    // @Sendable: top-level code is main-actor isolated, but this runs on a utility queue.
+    timer.setEventHandler { @Sendable in
         do {
             try history.prune(now: Date())
         } catch {

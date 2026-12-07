@@ -98,3 +98,15 @@ private func decodeExample(_ name: String) throws -> Policy {
     #expect(n.ask == AskSettings(timeoutSeconds: 5, defaultAnswer: .block))
     #expect(n.dest.cidrs == ["1.0.0.1/32"])
 }
+
+@Test func sniBlockOpensslPolicyBlocksOpensslBySniHostOnly() throws {
+    let p = try decodeExample("sni-block-openssl.json")
+
+    #expect(p.target.match == [.path("/usr/bin/openssl", cdhash: nil)])
+    #expect(p.networkRules.count == 1)
+    let n = try #require(p.networkRules.first)
+    #expect(n.id == "block-sni-check")
+    #expect(n.action == .block)
+    #expect(n.dest.hosts == ["sni-check.example"])
+    #expect(n.dest.cidrs.isEmpty)
+}

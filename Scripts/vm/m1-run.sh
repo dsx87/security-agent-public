@@ -1,6 +1,6 @@
 #!/bin/bash
 # Usage: Scripts/vm/m1-run.sh [--vm NAME]
-# Run on the host. Seeds the M1 example policies into a running Tart VM with the app installed, runs
+# Run on the host. Seeds the M1 + M2A example policies into a running Tart VM with the app installed, runs
 # m1-check.sh --phase pre, reboots the VM, runs --phase post and prints both results. Exits 1 if a phase failed.
 set -euo pipefail
 
