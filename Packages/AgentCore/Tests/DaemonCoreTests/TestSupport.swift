@@ -258,3 +258,32 @@ func sqlExec(_ url: URL, _ script: String) throws {
         throw SQLiteTestError(description: "exec \(script): \(sqliteMessage(db))")
     }
 }
+
+/// Holds an exclusive lock on `url` from a second connection until `release()` (or deinit): exclusive locking mode,
+/// then one write, which makes the connection keep the lock after the write commits.
+final class SQLiteLock {
+    private var db: OpaquePointer?
+
+    init(url: URL, write: String) throws {
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
+            let message = sqliteMessage(db)
+            sqlite3_close(db)
+            db = nil
+            throw SQLiteTestError(description: "open \(url.lastPathComponent): \(message)")
+        }
+        guard sqlite3_exec(db, "PRAGMA locking_mode = EXCLUSIVE;", nil, nil, nil) == SQLITE_OK,
+              sqlite3_exec(db, write, nil, nil, nil) == SQLITE_OK
+        else {
+            let message = sqliteMessage(db)
+            release()
+            throw SQLiteTestError(description: "lock \(write): \(message)")
+        }
+    }
+
+    func release() {
+        sqlite3_close(db)
+        db = nil
+    }
+
+    deinit { sqlite3_close(db) }
+}

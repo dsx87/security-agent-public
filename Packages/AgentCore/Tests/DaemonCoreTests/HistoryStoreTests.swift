@@ -1060,3 +1060,118 @@ func nonsenseTimesNeverCrashAndNeverHalfCommit(time: Double) throws {
         if step % 10 == 0 { try check(step) }
     }
 }
+
+// MARK: - Rollback and open failures
+
+@Test func rolledBackReportRestoresTheBucketCountForTheCap() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let url = historyURL(dir)
+    let store = try HistoryStore(url: url, bucketRowLimit: 3)
+    let bad = FlowStats(
+        bytesOut: 1, bytesIn: 0, allowedFlows: 0, blockedFlows: 0, wouldBlockFlows: 0,
+        firstSeen: ts(hour0), lastSeen: Date(timeIntervalSince1970: .nan))
+    #expect(throws: (any Error).self) {
+        try store.record(
+            makeReport(hour0, deltas: [
+                delta(flowKey("g1"), flowStats(out: 1, first: hour0, last: hour0)),
+                delta(flowKey("g2"), flowStats(out: 1, first: hour0, last: hour0)),
+                delta(flowKey("nan"), bad),
+            ]), now: ts(hour0))
+    }
+    #expect(try counts(url, "flow_buckets") == 0)
+    // If the failed report left its two inserts in the in-memory count, the cap would see 5 rows here and delete good ones.
+    for minute in 0..<3 {
+        let at = hour0 + Double(minute) * 60 + 5
+        try store.record(
+            makeReport(at, deltas: [delta(flowKey("ok\(minute)"), flowStats(out: 1, first: at, last: at))]), now: ts(at))
+    }
+    #expect(try counts(url, "flow_buckets") == 3)
+}
+
+@Test func rolledBackReportRestoresTheDecisionCountForTheCap() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let url = historyURL(dir)
+    let store = try HistoryStore(url: url, decisionLimit: 3)
+    #expect(throws: (any Error).self) {
+        try store.record(
+            makeReport(hour0, decisions: [
+                decision(hour0 + 1), decision(hour0 + 2), decision(.nan),
+            ]), now: ts(hour0))
+    }
+    #expect(try counts(url, "decisions") == 0)
+    for step in 1...3 {
+        let at = hour0 + 100 + Double(step)
+        try store.record(makeReport(at, decisions: [decision(at)]), now: ts(at))
+    }
+    #expect(try counts(url, "decisions") == 3, "a stale in-memory count would have evicted valid decisions")
+}
+
+@Test func transientLockOnOpenDoesNotMoveTheFileAside() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let url = historyURL(dir)
+    let key = flowKey()
+    let stats = flowStats(out: 7, allowed: 1, first: hour0 + 5, last: hour0 + 5)
+    do {
+        let first = try HistoryStore(url: url)
+        try first.record(makeReport(hour0 + 5, deltas: [delta(key, stats)]), now: ts(hour0 + 5))
+    }
+    let lock = try SQLiteLock(url: url, write: "INSERT INTO origins(origin, uid) VALUES ('lock-marker', 1);")
+    defer { lock.release() }
+    do {
+        _ = try sqlRows(url, "SELECT count(*) FROM flow_buckets")
+        Issue.record("the exclusive lock does not block a second reader, so this test would prove nothing")
+        return
+    } catch {}
+
+    #expect(throws: (any Error).self) { _ = try HistoryStore(url: url) }
+    #expect(!exists(sibling(url, ".old")), "a locked database is not a damaged one")
+    #expect(!exists(sibling(url, ".old-wal")) && !exists(sibling(url, ".old-shm")))
+
+    lock.release()
+    let store = try HistoryStore(url: url)
+    #expect(try store.rows(.day, now: ts(hour0 + 60), for: .admin) == [LiveRow(key: key, stats: stats)])
+    #expect(!exists(sibling(url, ".old")))
+}
+
+@Test(arguments: ["origins", "flow_buckets", "decisions", "rule_hits"])
+func versionOneFileWithADamagedTablePageIsMovedAside(table: String) throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let url = historyURL(dir)
+    var rootPage: Int64 = 0
+    var pageSize: Int64 = 0
+    do {
+        let store = try HistoryStore(url: url, keysPerOriginMinute: 1_000)
+        let origins = (0..<5).map { flowKey("x", uid: 501, name: "app\($0)").origin }
+        let deltas = (0..<300).map { index in
+            delta(
+                FlowKey(origin: origins[index % 5], endpoint: "host-\(index).example", port: 443, transport: .tcp, direction: .outbound),
+                flowStats(out: 1, first: hour0, last: hour0))
+        }
+        let decisions = (0..<60).map { decision(hour0 + Double($0), flowKey("d\($0)"), rule: ruleRef(1, rule: "r\($0)")) }
+        let audit = (0..<60).map { AuditCount(rule: ruleRef(2, rule: "a\($0)"), count: 1) }
+        try store.record(makeReport(hour0 + 100, deltas: deltas, decisions: decisions, audit: audit), now: ts(hour0 + 100))
+        rootPage = try sqlInt(url, "SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = '\(table)'")
+        pageSize = try sqlInt(url, "PRAGMA page_size")
+    }
+    // The store is closed, so everything is in the main file; make sure of it before editing that file.
+    try sqlExec(url, "PRAGMA wal_checkpoint(TRUNCATE);")
+    #expect(rootPage >= 2 && pageSize >= 512)
+    let handle = try FileHandle(forUpdating: url)
+    try handle.seek(toOffset: UInt64((rootPage - 1) * pageSize))
+    try handle.write(contentsOf: Data(repeating: 0xFF, count: Int(pageSize)))
+    try handle.close()
+    let damaged = try #require(FileManager.default.contents(atPath: url.path))
+    #expect(damaged.prefix(16) == Data("SQLite format 3\0".utf8), "the header must stay intact")
+
+    let store = try HistoryStore(url: url)
+    #expect(FileManager.default.contents(atPath: sibling(url, ".old").path) == damaged)
+    try store.record(
+        makeReport(hour0, deltas: [delta(flowKey(), flowStats(out: 3, first: hour0, last: hour0))]), now: ts(hour0))
+    #expect(try store.rows(.day, now: ts(hour0 + 60), for: .admin).map(\.stats.bytesOut) == [3])
+    #expect(try sqlInt(url, "PRAGMA user_version") == 1)
+    #expect(mode(url) == 0o600)
+}
