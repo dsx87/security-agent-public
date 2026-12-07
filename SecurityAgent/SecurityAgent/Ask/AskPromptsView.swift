@@ -1,4 +1,5 @@
 import AgentIPC
+import AppKit
 import FlowAggregation
 import PolicyEngine
 import PolicyModel
@@ -8,15 +9,24 @@ struct AskPromptsView: View {
     let panel: AskPanel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(panel.rows) { row in
-                if row.id != panel.rows.first?.id { Divider() }
-                AskRowView(row: row) { answer in
-                    Task { await panel.answer(row.id, answer) }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(panel.rows) { row in
+                    if row.id != panel.rows.first?.id { Divider() }
+                    AskRowView(row: row) { answer in
+                        Task { await panel.answer(row.id, answer) }
+                    }
                 }
             }
         }
+        // Fits the rows up to the cap, then scrolls, so every row's buttons stay on screen.
+        .frame(maxHeight: maxHeight)
+        .fixedSize(horizontal: false, vertical: true)
         .frame(width: 380)
+    }
+
+    private var maxHeight: CGFloat {
+        (NSScreen.main?.visibleFrame.height ?? 600) * 0.8
     }
 }
 
