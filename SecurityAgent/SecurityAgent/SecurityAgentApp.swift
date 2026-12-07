@@ -9,6 +9,7 @@ import SwiftUI
     private let client: DaemonClient
     private let protection: ProtectionStatus
     private let monitor: MonitorModel
+    private let askPanel: AskPanel
 
     init() {
         guard let ids = AgentIdentifiers.fromMainBundle() else {
@@ -20,9 +21,11 @@ import SwiftUI
         client = DaemonClient(ids: ids)
         protection = ProtectionStatus(steps: steps, client: client)
         monitor = MonitorModel(client: client)
+        askPanel = AskPanel(client: client)
         // Runs at launch, not when a window or the menu is first shown.
         steps.performLaunchMaintenance()
         protection.startMonitoring()
+        askPanel.start()
     }
 
     var body: some Scene {

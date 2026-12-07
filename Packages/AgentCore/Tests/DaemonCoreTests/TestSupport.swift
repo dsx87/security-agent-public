@@ -184,3 +184,19 @@ extension SeededGenerator {
     mutating func int(_ range: Range<Int>) -> Int { Int.random(in: range, using: &self) }
     mutating func pick<T>(_ items: [T]) -> T { items[int(0..<items.count)] }
 }
+
+// MARK: - Ask prompts
+
+func promptID(_ n: Int) -> UUID {
+    UUID(uuidString: String(format: "%08x-0000-4000-8000-000000000000", n)) ?? UUID()
+}
+
+/// The prompt's flow belongs to `uid` (the process); `appUID` sets a different responsible-app identity.
+func askPrompt(_ n: Int, uid: UInt32 = 501, appUID: UInt32? = nil) -> AskPrompt {
+    AskPrompt(
+        id: promptID(n),
+        origin: FlowOrigin(process: processIdentity("curl", uid: uid), app: appUID.map { processIdentity("app", uid: $0) }),
+        destination: "example.com", port: 443,
+        rule: RuleRef(policyID: UUID(uuidString: testID(1)) ?? UUID(), policyName: "Alpha", ruleID: "r2"),
+        timeoutSeconds: 30, defaultAnswer: .block, openedAt: ts(1_000))
+}
