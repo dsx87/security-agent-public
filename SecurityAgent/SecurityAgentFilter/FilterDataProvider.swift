@@ -18,10 +18,13 @@ final class FilterDataProvider: NEFilterDataProvider {
         sendNow: { link.send($0) },
         prompt: { link.askOpened($0) },
         promptClosed: { link.askClosed($0) },
+        // ContinuousClock: monotonic (immune to wall-clock steps) and keeps counting through sleep, like the
+        // engine's own deadlines.
         schedule: { delay, action in
-            let (seconds, attoseconds) = delay.components
-            DispatchQueue.global(qos: .utility).asyncAfter(
-                wallDeadline: .now() + Double(seconds) + Double(attoseconds) / 1e18, execute: action)
+            Task.detached {
+                try? await Task.sleep(for: delay, clock: .continuous)
+                action()
+            }
         })
     /// Inside the extension's sandbox container.
     static let snapshotURL = URL.applicationSupportDirectory.appending(path: "snapshot.json")

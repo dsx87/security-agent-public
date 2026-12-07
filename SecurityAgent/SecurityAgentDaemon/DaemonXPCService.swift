@@ -53,6 +53,9 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
     private let version: String
     private let queue: DispatchQueue
     private let promptQueue: DispatchQueue
+    /// Import and delete wait here on the admin dialog, so they don't hold the connection's delivery queue and
+    /// block `answerAsk` from the same app.
+    private let adminQueue: DispatchQueue
 
     private var access: ConnectionAccess
 
@@ -79,6 +82,7 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         self.version = version
         queue = DispatchQueue(label: ids.prefix + ".live-push")
         promptQueue = DispatchQueue(label: ids.prefix + ".prompt-push")
+        adminQueue = DispatchQueue(label: ids.prefix + ".admin")
         access = ConnectionAccess(callerUID: callerUID)
     }
 
@@ -91,11 +95,11 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
     }
 
     func importPolicy(_ json: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
-        reply(XPCCodec.encode(commands.importPolicy(json: json, authorization: authorization)))
+        adminQueue.async { reply(XPCCodec.encode(self.commands.importPolicy(json: json, authorization: authorization))) }
     }
 
     func deletePolicy(_ id: String, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
-        reply(XPCCodec.encode(commands.deletePolicy(id: id, authorization: authorization)))
+        adminQueue.async { reply(XPCCodec.encode(self.commands.deletePolicy(id: id, authorization: authorization))) }
     }
 
     func subscribeLive(allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
@@ -127,7 +131,7 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         }
     }
 
-    /// On `promptQueue`: the XPC delivery queue can be held by an admin dialog in `importPolicy`/`deletePolicy`.
+    /// On `promptQueue`, apart from the admin dialogs on `adminQueue`.
     func answerAsk(_ data: Data, reply: @escaping @Sendable (Data) -> Void) {
         promptQueue.async {
             let answer: AskReply
