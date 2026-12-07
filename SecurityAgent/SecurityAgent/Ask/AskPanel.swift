@@ -92,6 +92,8 @@ struct AskRow: Identifiable {
         rows.sort { $0.prompt.openedAt > $1.prompt.openedAt }
         let panel = panel ?? makePanel()
         if !panel.isVisible {
+            // Sized before centring: the window takes the content's size only on its next layout pass.
+            if let size = panel.contentView?.fittingSize { panel.setContentSize(size) }
             panel.center()
             panel.orderFrontRegardless()
         }
@@ -126,8 +128,13 @@ struct AskRow: Identifiable {
         panel.isReleasedWhenClosed = false
         // A hosting view (not a controller) constrains the window to the content's min and max size, so the panel
         // resizes as rows come and go.
-        panel.contentView = NSHostingView(rootView: AskPromptsView(panel: self))
+        panel.contentView = FirstMouseHostingView(rootView: AskPromptsView(panel: self))
         self.panel = panel
         return panel
     }
+}
+
+/// The panel never activates the app, so without this the first click on an inactive app's panel only focuses it.
+private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
