@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "id": "3c9a1f42-7d0e-4b6a-a1c5-1e1e1e1e0004",
+  "name": "M2A check: block openssl to sni-check.example by SNI",
+  "target": { "match": [ { "path": "/usr/bin/openssl" } ] },
+  "network_rules": [
+    { "id": "block-sni-check", "dest": { "hosts": ["sni-check.example"] }, "action": "block" }
+  ]
+}
