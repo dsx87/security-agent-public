@@ -3,6 +3,7 @@ import AgentIPC
 import FlowAggregation
 import PolicyEngine
 import PolicyModel
+import SQLite3
 import Testing
 
 // Nothing in this file refers to a DaemonCore symbol, so a compile error here is a test bug.
@@ -183,4 +184,77 @@ struct SeededGenerator: RandomNumberGenerator {
 extension SeededGenerator {
     mutating func int(_ range: Range<Int>) -> Int { Int.random(in: range, using: &self) }
     mutating func pick<T>(_ items: [T]) -> T { items[int(0..<items.count)] }
+}
+
+// MARK: - Raw SQLite access (reads and seeds the history database without HistoryStore)
+
+enum Cell: Hashable {
+    case int(Int64)
+    case real(Double)
+    case text(String)
+    case null
+}
+
+struct SQLiteTestError: Error, CustomStringConvertible {
+    let description: String
+}
+
+private func sqliteMessage(_ db: OpaquePointer?) -> String {
+    db.flatMap { sqlite3_errmsg($0) }.map { String(cString: $0) } ?? "no handle"
+}
+
+/// Opens `url` read-only, runs the literal `query` (no bound parameters) and returns every row.
+func sqlRows(_ url: URL, _ query: String) throws -> [[Cell]] {
+    var db: OpaquePointer?
+    guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+        let message = sqliteMessage(db)
+        sqlite3_close(db)
+        throw SQLiteTestError(description: "open \(url.lastPathComponent): \(message)")
+    }
+    defer { sqlite3_close(db) }
+    var statement: OpaquePointer?
+    guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else {
+        let message = sqliteMessage(db)
+        sqlite3_finalize(statement)
+        throw SQLiteTestError(description: "prepare \(query): \(message)")
+    }
+    defer { sqlite3_finalize(statement) }
+    var result: [[Cell]] = []
+    while true {
+        let step = sqlite3_step(statement)
+        if step == SQLITE_DONE { break }
+        guard step == SQLITE_ROW else { throw SQLiteTestError(description: "step \(query): \(sqliteMessage(db))") }
+        result.append((0..<sqlite3_column_count(statement)).map { column in
+            switch sqlite3_column_type(statement, column) {
+            case SQLITE_INTEGER: .int(sqlite3_column_int64(statement, column))
+            case SQLITE_FLOAT: .real(sqlite3_column_double(statement, column))
+            case SQLITE_TEXT: .text(sqlite3_column_text(statement, column).map { String(cString: $0) } ?? "")
+            default: .null
+            }
+        })
+    }
+    return result
+}
+
+/// First column of the only row.
+func sqlInt(_ url: URL, _ query: String) throws -> Int64 {
+    let rows = try sqlRows(url, query)
+    guard rows.count == 1, case .int(let value)? = rows[0].first else {
+        throw SQLiteTestError(description: "expected one integer from \(query), got \(rows)")
+    }
+    return value
+}
+
+/// Creates the database if needed and runs a literal script, closing the connection before returning.
+func sqlExec(_ url: URL, _ script: String) throws {
+    var db: OpaquePointer?
+    guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK else {
+        let message = sqliteMessage(db)
+        sqlite3_close(db)
+        throw SQLiteTestError(description: "open \(url.lastPathComponent): \(message)")
+    }
+    defer { sqlite3_close(db) }
+    guard sqlite3_exec(db, script, nil, nil, nil) == SQLITE_OK else {
+        throw SQLiteTestError(description: "exec \(script): \(sqliteMessage(db))")
+    }
 }
