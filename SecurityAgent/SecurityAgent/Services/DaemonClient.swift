@@ -78,14 +78,9 @@ import PolicyModel
         onSnapshot: @escaping @MainActor ([AskPrompt]) -> Void,
         onOpened: @escaping @MainActor (AskPrompt) -> Void,
         onClosed: @escaping @MainActor (UUID) -> Void
-    ) async throws(XPCError) {
+    ) {
         promptHandlers = PromptHandlers(onSnapshot: onSnapshot, onOpened: onOpened, onClosed: onClosed)
-        do throws(XPCError) {
-            try await requestPrompts()
-        } catch {
-            retryPrompts()
-            throw error
-        }
+        retryPrompts()
     }
 
     func answerAsk(_ id: UUID, _ answer: AskAnswer) async throws(XPCError) {

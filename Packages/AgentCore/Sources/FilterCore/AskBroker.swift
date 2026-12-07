@@ -48,11 +48,7 @@ public struct AskBroker: Sendable {
     private var openOrder: [UUID] = []
     private var promptByKey: [AskKey: UUID] = [:]
 
-    private var cache: [AskKey: (answer: AskAnswer, expires: ContinuousClock.Instant, sequence: UInt64)] = [:]
-    /// Answer order by sequence; `oldestSequence` only moves forward, so eviction is amortised O(1).
-    private var cacheOrder: [UInt64: AskKey] = [:]
-    private var nextSequence: UInt64 = 0
-    private var oldestSequence: UInt64 = 0
+    private var cache: [AskKey: (answer: AskAnswer, expires: ContinuousClock.Instant)] = [:]
 
     public init(
         promptLimit: Int = 32, perAppPromptLimit: Int = 8, flowsPerPromptLimit: Int = 256, cacheLimit: Int = 1024,
@@ -76,7 +72,6 @@ public struct AskBroker: Sendable {
         if let hit = cache[key] {
             if now < hit.expires { return .cached(hit.answer) }
             cache[key] = nil
-            cacheOrder[hit.sequence] = nil
         }
 
         if let promptID = promptByKey[key], var waiting = pending[promptID] {
@@ -123,8 +118,6 @@ public struct AskBroker: Sendable {
         openOrder = []
         promptByKey = [:]
         cache = [:]
-        cacheOrder = [:]
-        oldestSequence = nextSequence
         return closed
     }
 
@@ -136,13 +129,8 @@ public struct AskBroker: Sendable {
     }
 
     private mutating func remember(_ answer: AskAnswer, for key: AskKey, expires: ContinuousClock.Instant) {
-        if let old = cache[key] { cacheOrder[old.sequence] = nil }
-        cache[key] = (answer, expires, nextSequence)
-        cacheOrder[nextSequence] = key
-        nextSequence += 1
-        while cache.count > cacheLimit {
-            while oldestSequence < nextSequence, cacheOrder[oldestSequence] == nil { oldestSequence += 1 }
-            guard let oldest = cacheOrder.removeValue(forKey: oldestSequence) else { break }
+        cache[key] = (answer, expires)
+        if cache.count > cacheLimit, let oldest = cache.min(by: { $0.value.expires < $1.value.expires })?.key {
             cache[oldest] = nil
         }
     }

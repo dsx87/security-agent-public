@@ -614,12 +614,14 @@ private func flowAnswers(_ result: [(flow: UUID, answer: AskAnswer)]?) -> [Strin
 @Test func defaultCacheLimitIs1024() throws {
     var broker = AskBroker(promptLimit: 4000, perAppPromptLimit: 4000)
     for n in 0...1024 {
-        let prompt = try openedPrompt(try admit(&broker, host: "h\(n).example", at: t0))
-        _ = broker.answer(promptID: prompt.id, .allow, now: t0)
+        // Distinct answer times: an over-limit cache evicts the entry that expires first.
+        let time = t0.advanced(by: .milliseconds(n))
+        let prompt = try openedPrompt(try admit(&broker, host: "h\(n).example", at: time))
+        _ = broker.answer(promptID: prompt.id, .allow, now: time)
     }
-    #expect(try admit(&broker, host: "h0.example", at: at(1)).isOpened)
-    #expect(try admit(&broker, host: "h1.example", at: at(1)) == .cached(.allow))
-    #expect(try admit(&broker, host: "h1024.example", at: at(1)) == .cached(.allow))
+    #expect(try admit(&broker, host: "h0.example", at: at(2)).isOpened)
+    #expect(try admit(&broker, host: "h1.example", at: at(2)) == .cached(.allow))
+    #expect(try admit(&broker, host: "h1024.example", at: at(2)) == .cached(.allow))
 }
 
 // MARK: - Sequences against a reference model

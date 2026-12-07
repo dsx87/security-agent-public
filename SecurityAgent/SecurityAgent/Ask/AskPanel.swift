@@ -28,7 +28,6 @@ struct AskRow: Identifiable {
     @ObservationIgnored private let client: DaemonClient
     @ObservationIgnored private var panel: NSPanel?
     @ObservationIgnored private var sweeper: Task<Void, Never>?
-    @ObservationIgnored private var isStarted = false
 
     /// How long a row outlives its deadline, so a lost close cannot leave it forever.
     private static let grace = Duration.seconds(2)
@@ -38,15 +37,10 @@ struct AskRow: Identifiable {
     }
 
     func start() {
-        guard !isStarted else { return }
-        isStarted = true
-        Task { [weak self, client] in
-            // On failure `DaemonClient` keeps resubscribing.
-            try? await client.subscribePrompts(
-                onSnapshot: { self?.replace($0) },
-                onOpened: { self?.open($0) },
-                onClosed: { self?.remove($0) })
-        }
+        client.subscribePrompts(
+            onSnapshot: { [weak self] in self?.replace($0) },
+            onOpened: { [weak self] in self?.open($0) },
+            onClosed: { [weak self] in self?.remove($0) })
     }
 
     func answer(_ id: UUID, _ answer: AskAnswer) async {

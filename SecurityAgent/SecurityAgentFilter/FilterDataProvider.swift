@@ -67,7 +67,7 @@ final class FilterDataProvider: NEFilterDataProvider {
             id: flow.identifier, tokens: Self.tokens(of: flow), facts: facts, hostnameFinal: facts.hostname != nil)
         switch Self.engine.newFlow(request) {
         case .decided(let verdict):
-            Self.paused.remove(flow.identifier, decided: verdict)
+            Self.paused.remove(flow.identifier)
             return newFlowVerdict(verdict, facts, flow.identifier)
         case .pending:
             if let verdict = Self.paused.returnedPaused(flow.identifier) {
@@ -144,7 +144,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         let request = FlowRequest(id: flow.identifier, tokens: Self.tokens(of: flow), facts: facts, hostnameFinal: true)
         switch Self.engine.newFlow(request) {
         case .decided(let verdict):
-            Self.paused.remove(flow.identifier, decided: verdict)
+            Self.paused.remove(flow.identifier)
             return dataVerdict(verdict, facts)
         case .pending:
             if let verdict = Self.paused.returnedPaused(flow.identifier) { return dataVerdict(verdict, facts) }
@@ -254,6 +254,7 @@ final class PausedFlows: Sendable {
         case notPaused
         case decided(EngineVerdict, FlowFacts)
         /// The flow waits for its verdict, which then reaches this callback too through `resumeFlow`.
+        /// NE serializes a flow's callbacks, so no second callback can pause while the first is still deciding.
         case pause
     }
 
@@ -272,8 +273,6 @@ final class PausedFlows: Sendable {
         var earlyVerdict: EngineVerdict?
         /// The verdict a data-phase flow was resumed with.
         var resolved: EngineVerdict?
-        /// A second data callback returned `.pause()` while the first was still deciding.
-        var held = false
     }
 
     /// Bounded by the engine's pending and ask limits, plus resolved data-phase flows until their close report.
@@ -284,10 +283,8 @@ final class PausedFlows: Sendable {
         entries.withLock { $0[flow.identifier] = entry }
     }
 
-    /// The flow's callback is returning `verdict` itself.
-    func remove(_ id: UUID, decided verdict: EngineVerdict) {
-        let entry = entries.withLock { $0.removeValue(forKey: id) }
-        if let entry, entry.held { resumeHeld(entry, with: verdict) }
+    func remove(_ id: UUID) {
+        _ = entries.withLock { $0.removeValue(forKey: id) }
     }
 
     func closed(_ id: UUID) {
@@ -296,25 +293,20 @@ final class PausedFlows: Sendable {
 
     /// The verdict if `resume` already ran; otherwise marks the flow as paused and returns nil.
     func returnedPaused(_ id: UUID) -> EngineVerdict? {
-        let early = entries.withLock { entries -> (EngineVerdict, Entry)? in
-            guard let entry = entries[id] else { return nil }
-            if let verdict = entry.earlyVerdict {
+        entries.withLock { entries in
+            if let verdict = entries[id]?.earlyVerdict {
                 entries[id] = nil
-                return (verdict, entry)
+                return verdict
             }
             entries[id]?.returned = true
             return nil
         }
-        guard let (verdict, entry) = early else { return nil }
-        if entry.held { resumeHeld(entry, with: verdict) }
-        return verdict
     }
 
     func dataCallback(_ id: UUID) -> DataCallback {
         entries.withLock { entries in
             guard let entry = entries[id], entry.phase == .data else { return .notPaused }
             if let verdict = entry.resolved ?? entry.earlyVerdict { return .decided(verdict, entry.facts) }
-            entries[id]?.held = true
             return .pause
         }
     }
@@ -332,16 +324,6 @@ final class PausedFlows: Sendable {
         }
         if let paused {
             paused.target.provider.resume(paused.target.flow, facts: paused.facts, phase: paused.phase, with: verdict)
-        }
-    }
-
-    /// The paused second callback needs `resumeFlow`, which must not run on the callback thread.
-    private func resumeHeld(_ entry: Entry, with verdict: EngineVerdict) {
-        let target = entry.target
-        let facts = entry.facts
-        let phase = entry.phase
-        DispatchQueue.global(qos: .utility).async {
-            target.provider.resume(target.flow, facts: facts, phase: phase, with: verdict)
         }
     }
 }

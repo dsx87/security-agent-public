@@ -3,6 +3,7 @@ import DaemonCore
 import FlowAggregation
 import Foundation
 import os
+import Synchronization
 
 /// The daemon's connection to the filter extension: pushes policy snapshots, receives filter reports and ask prompts,
 /// forwards ask answers, and reconnects with backoff. All mutable state is confined to `queue`.
@@ -14,6 +15,8 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
     private let prompts: PromptHub
     private let queue: DispatchQueue
     private let historyQueue: DispatchQueue
+    /// Reports waiting on `historyQueue`.
+    private let queuedHistory = Mutex(0)
 
     private var connection: NSXPCConnection?
     private var generation: UInt64 = 0
@@ -24,6 +27,7 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
     private var lastStopReason: String?
 
     private static let maxBackoffSeconds = 30
+    private static let historyQueueLimit = 1_000
 
     init(ids: AgentIdentifiers, snapshots: SnapshotState, live: LiveState, history: HistoryStore?, prompts: PromptHub) {
         self.ids = ids
@@ -90,8 +94,17 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
         do throws(XPCError) {
             let report = try XPCCodec.decode(FilterReport.self, from: data)
             live.merge(report.deltas)
-            if let history {
+            let queued = history == nil ? nil : queuedHistory.withLock { count -> Int? in
+                guard count < Self.historyQueueLimit else { return nil }
+                count += 1
+                return count
+            }
+            if let history, let queued {
+                if queued == Self.historyQueueLimit {
+                    daemonLog.error("history writes are behind; filter reports are not recorded until they catch up")
+                }
                 historyQueue.async {
+                    defer { self.queuedHistory.withLock { $0 -= 1 } }
                     do {
                         try history.record(report, now: Date())
                     } catch {

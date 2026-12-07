@@ -80,12 +80,6 @@ public final class FilterEngine: Sendable {
         var opened: [AskPrompt] = []
     }
 
-    private enum Admission {
-        case decided(EngineVerdict)
-        case waiting
-        case pending(startResolution: Bool)
-    }
-
     private let resolve: @Sendable (FlowTokens) -> FlowOrigin?
     private let resume: @Sendable (UUID, EngineVerdict) -> Void
     private let sendNow: @Sendable (FilterReport) -> Void
@@ -161,37 +155,31 @@ public final class FilterEngine: Sendable {
     public func newFlow(_ request: FlowRequest) -> NewFlowResult {
         let at = now()
         let instant = clock()
-        let (admission, effects) = state.withLock { s -> (Admission, Effects) in
+        let (result, startResolution, effects) = state.withLock {
+            s -> (NewFlowResult, startResolution: Bool, Effects) in
             var effects = Effects()
             if let origin = s.cache.get(request.tokens) {
                 let result = Self.decide(request, origin: origin, at: at, instant: instant, in: &s, effects: &effects)
-                return (Self.admission(result), effects)
+                return (result, false, effects)
             }
             let waiting = s.pending[request.tokens]?.count ?? 0
             if waiting >= pendingPerTokenLimit || s.pendingCount >= pendingLimit {
                 let result = Self.decide(
                     request, origin: Self.unknownOrigin(request.tokens), at: at, instant: instant, in: &s,
                     effects: &effects)
-                return (Self.admission(result), effects)
+                return (result, false, effects)
             }
             let isFirst = waiting == 0
             s.pendingCount += 1
             s.pending[request.tokens, default: []].append(request)
-            return (.pending(startResolution: isFirst), effects)
+            return (.pending, isFirst, effects)
         }
         perform(effects, at: at)
-        switch admission {
-        case .decided(let verdict):
-            return .decided(verdict)
-        case .waiting:
-            return .pending
-        case .pending(let startResolution):
-            if startResolution {
-                let tokens = request.tokens
-                resolutionQueue.async { self.complete(tokens, origin: self.resolve(tokens)) }
-            }
-            return .pending
+        if startResolution {
+            let tokens = request.tokens
+            resolutionQueue.async { self.complete(tokens, origin: self.resolve(tokens)) }
         }
+        return result
     }
 
     /// Prompts not yet answered or timed out, oldest first.
@@ -289,13 +277,6 @@ public final class FilterEngine: Sendable {
             prompt(opened)
             let id = opened.id
             schedule(.seconds(opened.timeoutSeconds)) { [weak self] in self?.timeOut(id) }
-        }
-    }
-
-    private static func admission(_ result: NewFlowResult) -> Admission {
-        switch result {
-        case .decided(let verdict): .decided(verdict)
-        case .pending: .waiting
         }
     }
 
