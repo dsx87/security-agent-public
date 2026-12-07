@@ -211,13 +211,30 @@ private func ids(_ prompts: [AskPrompt]) -> Set<UUID> { Set(prompts.map(\.id)) }
     #expect(relay.closed(promptID(1)) == [1])
 }
 
-@Test func promptReopenedAfterCloseIsPushedAgain() {
+@Test func promptOpenedAfterCloseIsIgnored() {
     let relay = AskRelay()
     _ = relay.subscribe(1, uid: 501)
     _ = relay.opened(askPrompt(1))
     _ = relay.closed(promptID(1))
+    #expect(relay.opened(askPrompt(1)) == [])
+    #expect(!relay.isOpen(promptID(1)))
+}
+
+@Test func closeBeforeOpenIsIgnored() {
+    let relay = AskRelay()
+    _ = relay.subscribe(1, uid: 501)
+    #expect(relay.closed(promptID(1)) == [])
+    #expect(relay.opened(askPrompt(1)) == [])
+    #expect(!relay.isOpen(promptID(1)))
+    #expect(!relay.mayAnswer(promptID(1), uid: 501))
+}
+
+@Test func closedLimitEvictsOldest() {
+    let relay = AskRelay(closedLimit: 2)
+    _ = relay.subscribe(1, uid: 501)
+    for n in 1...3 { _ = relay.closed(promptID(n)) }
     #expect(relay.opened(askPrompt(1)) == [1])
-    #expect(relay.isOpen(promptID(1)))
+    #expect(relay.opened(askPrompt(3)) == [])
 }
 
 @Test func reopeningAnOpenPromptDoesNotConsumeALimitSlot() {
@@ -342,19 +359,25 @@ private func ids(_ prompts: [AskPrompt]) -> Set<UUID> { Set(prompts.map(\.id)) }
 
 private struct RelayModel {
     let limit: Int
+    let closedLimit: Int
     var subscribers: [UInt64: UInt32] = [:]
     var open: [(id: UUID, uid: UInt32)] = []
+    var recentlyClosed: [UUID] = []
 
     func targets(_ uid: UInt32) -> Set<UInt64> { Set(subscribers.filter { $0.value == uid }.keys) }
 
     mutating func opened(_ id: UUID, _ uid: UInt32) -> Set<UInt64> {
-        guard !open.contains(where: { $0.id == id }) else { return [] }
+        guard !open.contains(where: { $0.id == id }), !recentlyClosed.contains(id) else { return [] }
         open.append((id, uid))
         while open.count > limit { open.removeFirst() }
         return targets(uid)
     }
 
     mutating func closed(_ id: UUID) -> Set<UInt64> {
+        if !recentlyClosed.contains(id) {
+            recentlyClosed.append(id)
+            if recentlyClosed.count > closedLimit { recentlyClosed.removeFirst() }
+        }
         guard let index = open.firstIndex(where: { $0.id == id }) else { return [] }
         let uid = open[index].uid
         open.remove(at: index)
@@ -368,14 +391,15 @@ private struct RelayModel {
     for run in 0..<40 {
         var rng = SeededGenerator(seed: seed &+ UInt64(run))
         let limit = rng.int(1..<6)
-        let relay = AskRelay(openLimit: limit)
-        var model = RelayModel(limit: limit)
+        let closedLimit = rng.int(1..<6)
+        let relay = AskRelay(openLimit: limit, closedLimit: closedLimit)
+        var model = RelayModel(limit: limit, closedLimit: closedLimit)
         // Subscriber n always has uid `subscriberUIDs[n]`, prompt n always belongs to `promptUIDs[n]`.
         let subscriberUIDs: [UInt32] = (0..<6).map { _ in rng.pick(uids.filter { $0 != 0 }) }
         let promptUIDs: [UInt32] = (0..<10).map { _ in rng.pick(uids.filter { $0 != 0 }) }
         var trace: [String] = []
         for step in 0..<120 {
-            let context = "seed \(seed &+ UInt64(run)) limit \(limit) step \(step) trace \(trace.suffix(8))"
+            let context = "seed \(seed &+ UInt64(run)) limit \(limit) closedLimit \(closedLimit) step \(step) trace \(trace.suffix(8))"
             switch rng.int(0..<7) {
             case 0:
                 let s = rng.int(0..<6)

@@ -33,13 +33,39 @@ do {
     exit(EXIT_FAILURE)
 }
 
+let history: HistoryStore?
+do {
+    history = try HistoryStore(url: stateDirectory.appendingPathComponent("history.sqlite"))
+} catch {
+    daemonLog.error("could not open the history database; running without history")
+    daemonLog.debug("history open failure: \(String(describing: error), privacy: .private)")
+    history = nil
+}
+
+let pruneTimer = history.map { history in
+    let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+    timer.schedule(deadline: .now(), repeating: .seconds(600))
+    timer.setEventHandler {
+        do {
+            try history.prune(now: Date())
+        } catch {
+            daemonLog.error("could not prune history")
+            daemonLog.debug("history prune failure: \(String(describing: error), privacy: .private)")
+        }
+    }
+    timer.activate()
+    return timer
+}
+
 let live = LiveState()
+let prompts = PromptHub()
 let auth = SystemAuthorizationChecker(ids: ids)
-let link = ExtensionLink(ids: ids, snapshots: snapshots, live: live)
+let link = ExtensionLink(ids: ids, snapshots: snapshots, live: live, history: history, prompts: prompts)
 let commands = DaemonCommands(
     store: store, snapshots: snapshots, live: live, auth: auth, ids: ids,
     publish: { [link] _ in link.snapshotPublished() })
-let listenerDelegate = DaemonListenerDelegate(commands: commands, live: live, link: link, ids: ids, version: version)
+let listenerDelegate = DaemonListenerDelegate(
+    commands: commands, live: live, link: link, prompts: prompts, history: history, ids: ids, version: version)
 let listener = NSXPCListener(machServiceName: ids.daemonMachService)
 listener.setConnectionCodeSigningRequirement(ids.requirement(forSigningID: ids.app))
 listener.delegate = listenerDelegate
