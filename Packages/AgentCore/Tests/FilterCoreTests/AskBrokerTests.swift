@@ -91,6 +91,36 @@ private func flowAnswers(_ result: [(flow: UUID, answer: AskAnswer)]?) -> [Strin
     #expect(try key(host: nil, ip: "2001:db8::1").destination == address.description)
 }
 
+@Test func askKeyDropsOneTrailingDotFromTheHostname() throws {
+    #expect(try key(host: "Example.COM.").destination == "example.com")
+    #expect(try key(host: "Example.COM.") == key(host: "example.com"))
+}
+
+@Test func askKeyDropsOnlyOneTrailingDot() throws {
+    #expect(try key(host: "example.com..").destination == "example.com.")
+    #expect(try key(host: "example.com..") != key(host: "example.com"))
+}
+
+@Test func askKeyForAHostnameOfOnlyADotFallsBackToTheIP() throws {
+    #expect(try key(host: ".", ip: "93.184.215.14").destination == "93.184.215.14")
+}
+
+@Test func askKeyScopesByTheProcessUIDNotTheAppUID() throws {
+    let app = Fixtures.identity(signingID: "com.test.app", teamID: "T", uid: 501)
+    let userProcess = Fixtures.identity(signingID: "com.test.helper", teamID: "T", uid: 501)
+    let rootProcess = Fixtures.identity(signingID: "com.test.helper", teamID: "T", uid: 0)
+    let viaRoot = try key(FlowOrigin(process: rootProcess, app: app))
+    let viaUser = try key(FlowOrigin(process: userProcess, app: app))
+    #expect(viaRoot != viaUser)
+}
+
+@Test func askKeyForTheSameAppAndProcessUIDIsEqual() throws {
+    let app = Fixtures.identity(signingID: "com.test.app", teamID: "T", uid: 501)
+    let helperA = Fixtures.identity(signingID: "com.test.helperA", teamID: "T", uid: 501)
+    let helperB = Fixtures.identity(signingID: "com.test.helperB", teamID: "T", uid: 501)
+    #expect(try key(FlowOrigin(process: helperA, app: app)) == key(FlowOrigin(process: helperB, app: app)))
+}
+
 // MARK: - Opening and joining
 
 @Test func firstFlowOpensPrompt() throws {
@@ -166,6 +196,46 @@ private func flowAnswers(_ result: [(flow: UUID, answer: AskAnswer)]?) -> [Strin
     _ = try openedPrompt(try admit(&broker, origin: origin("chrome", uid: 501)))
     _ = try openedPrompt(try admit(&broker, origin: origin("chrome", uid: 502)))
     #expect(broker.openPrompts.count == 2)
+}
+
+@Test func trailingDotHostnameJoinsThePromptOfTheBareName() throws {
+    var broker = AskBroker()
+    let first = try openedPrompt(try admit(&broker, host: "example.com"))
+    #expect(try admit(&broker, host: "Example.COM.") == .joined(promptID: first.id))
+    let dotted = try openedPrompt(try admit(&broker, host: "Other.Example."))
+    #expect(dotted.destination == "other.example")
+}
+
+@Test func trailingDotHostnameUsesTheCachedAnswerOfTheBareName() throws {
+    var broker = AskBroker()
+    let prompt = try openedPrompt(try admit(&broker, host: "example.com"))
+    _ = broker.answer(promptID: prompt.id, .allow, now: t0)
+    #expect(try admit(&broker, host: "example.com.", at: at(1)) == .cached(.allow))
+}
+
+@Test func flowWithARootProcessDoesNotJoinThePromptOfTheUsersProcess() throws {
+    var broker = AskBroker()
+    let app = Fixtures.identity(signingID: "com.test.app", teamID: "T", uid: 501)
+    let userFlow = FlowOrigin(process: Fixtures.identity(signingID: "com.test.helper", teamID: "T", uid: 501), app: app)
+    let rootFlow = FlowOrigin(process: Fixtures.identity(signingID: "com.test.helper", teamID: "T", uid: 0), app: app)
+
+    let first = try openedPrompt(try admit(&broker, origin: userFlow))
+    let second = try openedPrompt(try admit(&broker, origin: rootFlow))
+    #expect(second.id != first.id)
+    #expect(second.origin == rootFlow)
+    #expect(broker.openPrompts.count == 2)
+}
+
+@Test func rootProcessFlowDoesNotReuseTheUsersCachedAnswer() throws {
+    var broker = AskBroker()
+    let app = Fixtures.identity(signingID: "com.test.app", teamID: "T", uid: 501)
+    let userFlow = FlowOrigin(process: Fixtures.identity(signingID: "com.test.helper", teamID: "T", uid: 501), app: app)
+    let rootFlow = FlowOrigin(process: Fixtures.identity(signingID: "com.test.helper", teamID: "T", uid: 0), app: app)
+
+    let prompt = try openedPrompt(try admit(&broker, origin: userFlow))
+    _ = broker.answer(promptID: prompt.id, .allow, now: t0)
+    #expect(try admit(&broker, origin: userFlow, at: at(1)) == .cached(.allow))
+    #expect(try admit(&broker, origin: rootFlow, at: at(1)).isOpened)
 }
 
 @Test func hostCaseNormalizes() throws {

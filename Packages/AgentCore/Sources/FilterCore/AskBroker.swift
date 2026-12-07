@@ -3,16 +3,20 @@ import Foundation
 import PolicyEngine
 import PolicyModel
 
-/// What one answer settles: the responsible app (else the process) and the destination host (IP when the host is unknown).
+/// What one answer settles: the responsible app (else the process), the destination host (IP when the host is unknown)
+/// and the flow's process uid, which prompts are routed by; the app identity's uid can differ from it.
 public struct AskKey: Hashable, Sendable {
     public var app: ProcessIdentity
+    public var uid: UInt32
     public var destination: String
 }
 
 extension AskKey {
     public init(origin: FlowOrigin, facts: FlowFacts) {
-        let host = facts.hostname?.lowercased() ?? ""
+        var host = facts.hostname?.lowercased() ?? ""
+        if host.hasSuffix(".") { host.removeLast() }
         app = origin.app ?? origin.process
+        uid = origin.process.uid
         destination = host.isEmpty ? facts.ip.description : host
     }
 }
