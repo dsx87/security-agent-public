@@ -127,23 +127,26 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         }
     }
 
+    /// On `promptQueue`: the XPC delivery queue can be held by an admin dialog in `importPolicy`/`deletePolicy`.
     func answerAsk(_ data: Data, reply: @escaping @Sendable (Data) -> Void) {
-        let answer: AskReply
-        do throws(XPCError) {
-            answer = try XPCCodec.decode(AskReply.self, from: data)
-        } catch {
-            reply(XPCCodec.encode(XPCResponse<Empty>.failure(error)))
-            return
+        promptQueue.async {
+            let answer: AskReply
+            do throws(XPCError) {
+                answer = try XPCCodec.decode(AskReply.self, from: data)
+            } catch {
+                reply(XPCCodec.encode(XPCResponse<Empty>.failure(error)))
+                return
+            }
+            // `mayAnswer` first: a prompt closing between the two checks must read as closed, not as someone else's.
+            guard self.prompts.relay.mayAnswer(answer.promptID, uid: self.callerUID) else {
+                let error = self.prompts.relay.isOpen(answer.promptID)
+                    ? XPCError(code: .notAuthorized, message: "Not authorized.")
+                    : XPCError(code: .invalidInput, message: "The prompt has already closed.")
+                reply(XPCCodec.encode(XPCResponse<Empty>.failure(error)))
+                return
+            }
+            self.link.answer(answer) { response in reply(XPCCodec.encode(response)) }
         }
-        // `mayAnswer` first: a prompt closing between the two checks must read as closed, not as someone else's.
-        guard prompts.relay.mayAnswer(answer.promptID, uid: callerUID) else {
-            let error = prompts.relay.isOpen(answer.promptID)
-                ? XPCError(code: .notAuthorized, message: "Not authorized.")
-                : XPCError(code: .invalidInput, message: "The prompt has already closed.")
-            reply(XPCCodec.encode(XPCResponse<Empty>.failure(error)))
-            return
-        }
-        link.answer(answer) { response in reply(XPCCodec.encode(response)) }
     }
 
     func history(_ range: String, allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {

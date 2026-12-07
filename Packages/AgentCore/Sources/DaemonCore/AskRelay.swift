@@ -11,6 +11,8 @@ public final class AskRelay: Sendable {
         var subscribers: [Subscriber: UInt32] = [:]
         /// Oldest first.
         var open: [AskPrompt] = []
+        /// Oldest first. The extension sends its callbacks outside its lock, so a close can arrive before its open.
+        var recentlyClosed: [UUID] = []
 
         func subscribers(of uid: UInt32) -> [Subscriber] {
             subscribers.compactMap { $0.value == uid ? $0.key : nil }
@@ -18,10 +20,12 @@ public final class AskRelay: Sendable {
     }
 
     private let openLimit: Int
+    private let closedLimit: Int
     private let state = Mutex(State())
 
-    public init(openLimit: Int = 64) {
+    public init(openLimit: Int = 64, closedLimit: Int = 256) {
         self.openLimit = max(1, openLimit)
+        self.closedLimit = max(1, closedLimit)
     }
 
     /// Open prompts for `uid`, to show at once.
@@ -36,12 +40,13 @@ public final class AskRelay: Sendable {
         _ = state.withLock { $0.subscribers.removeValue(forKey: subscriber) }
     }
 
-    /// Subscribers to notify: those whose uid equals `prompt.origin.process.uid`. Idempotent by id: an already open prompt returns `[]`. Past `openLimit` the oldest open prompt is forgotten.
+    /// Subscribers to notify: those whose uid equals `prompt.origin.process.uid`. Idempotent by id: an already open prompt returns `[]`. Past `openLimit` the oldest open prompt is forgotten. A prompt among the last `closedLimit` closed ids is ignored.
     public func opened(_ prompt: AskPrompt) -> [Subscriber] {
         let uid = prompt.origin.process.uid
         guard uid != 0 else { return [] }
         return state.withLock { state in
-            guard !state.open.contains(where: { $0.id == prompt.id }) else { return [] }
+            guard !state.open.contains(where: { $0.id == prompt.id }), !state.recentlyClosed.contains(prompt.id)
+            else { return [] }
             state.open.append(prompt)
             if state.open.count > openLimit { state.open.removeFirst(state.open.count - openLimit) }
             return state.subscribers(of: uid)
@@ -50,6 +55,10 @@ public final class AskRelay: Sendable {
 
     public func closed(_ id: UUID) -> [Subscriber] {
         state.withLock { state in
+            if !state.recentlyClosed.contains(id) {
+                state.recentlyClosed.append(id)
+                if state.recentlyClosed.count > closedLimit { state.recentlyClosed.removeFirst() }
+            }
             guard let index = state.open.firstIndex(where: { $0.id == id }) else { return [] }
             let prompt = state.open.remove(at: index)
             return state.subscribers(of: prompt.origin.process.uid)
