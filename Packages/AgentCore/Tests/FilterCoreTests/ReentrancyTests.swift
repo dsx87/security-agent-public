@@ -46,7 +46,8 @@ private let timeout: TimeInterval = 5
                 result: result, allowedInDrain: total(drained, \.allowedFlows),
                 blockedInDrain: total(drained, \.blockedFlows)))
         },
-        sendNow: { _ in })
+        sendNow: { _ in },
+        prompt: { _ in }, promptClosed: { _ in }, schedule: { _, _ in })
     box.set(engine)
     engine.apply(PolicySnapshot(revision: 1, policies: []))
     #expect(engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts)) == .pending)
@@ -75,7 +76,8 @@ private let timeout: TimeInterval = 5
             observed.record(Observation(
                 result: result, allowedInDrain: total(drained, \.allowedFlows),
                 blockedInDrain: total(drained, \.blockedFlows)))
-        })
+        },
+        prompt: { _ in }, promptClosed: { _ in }, schedule: { _, _ in })
     box.set(engine)
     engine.apply(PolicySnapshot(revision: 1, policies: [try Fixtures.blockAll()]))
     #expect(engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts)) == .pending)
@@ -103,7 +105,8 @@ private let timeout: TimeInterval = 5
             let result = engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts))
             observed.record(Observation(
                 result: result, allowedInDrain: 0, blockedInDrain: total(engine.drainReport().deltas, \.blockedFlows)))
-        })
+        },
+        prompt: { _ in }, promptClosed: { _ in }, schedule: { _, _ in })
     box.set(engine)
     engine.apply(PolicySnapshot(revision: 1, policies: [try Fixtures.blockAll()]))
     #expect(engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts)) == .pending)
@@ -132,7 +135,8 @@ private let timeout: TimeInterval = 5
             engine.flowClosed(id: id, totalIn: 2, totalOut: 2)
             reentered.record(id)
         },
-        sendNow: { _ in })
+        sendNow: { _ in },
+        prompt: { _ in }, promptClosed: { _ in }, schedule: { _, _ in })
     box.set(engine)
     engine.apply(PolicySnapshot(revision: 1, policies: []))
     let ids = (0..<50).map { _ in UUID() }
@@ -153,4 +157,78 @@ private let timeout: TimeInterval = 5
     let resumed = reentered.events
     #expect(Set(resumed).count == resumed.count)
     #expect(Set(resumed) == Set(pending))
+}
+
+// MARK: - Ask callbacks
+
+private struct AskObservation: Sendable {
+    let openPromptsSeen: Int
+    let joined: NewFlowResult
+    let drainedAllowed: UInt64
+}
+
+@Test func promptCallbackMayCallBackIntoTheEngine() async throws {
+    let box = EngineBox()
+    let once = Once()
+    let observed = EventLog<AskObservation>()
+    let tokens = Fixtures.tokens(1)
+    let facts = try Fixtures.facts()
+    let onPrompt: @Sendable (AskPrompt) -> Void = { _ in
+        guard once.claim(), let engine = box.engine else { return }
+        let seen = engine.openPrompts().count
+        let joined = engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts, hostnameFinal: true))
+        let drained = engine.drainReport().deltas
+        observed.record(AskObservation(
+            openPromptsSeen: seen, joined: joined, drainedAllowed: total(drained, \.allowedFlows)))
+    }
+    let engine = FilterEngine(
+        resolve: { _ in Fixtures.chromeOrigin }, resume: { _, _ in }, sendNow: { _ in },
+        prompt: onPrompt, promptClosed: { _ in }, schedule: { _, _ in })
+    box.set(engine)
+    engine.apply(PolicySnapshot(revision: 1, policies: [
+        try Fixtures.policy(rules: [Fixtures.rule(id: "ask1", hosts: ["*"], action: "ask", askDefault: "block")]),
+    ]))
+    #expect(engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts, hostnameFinal: true)) == .pending)
+    #expect(await observed.waitForCount(1, timeout: timeout))
+    let observation = try #require(observed.events.first)
+    // The prompt is already open when the callback runs, and a second flow to the same host joins it.
+    #expect(observation.openPromptsSeen == 1)
+    #expect(observation.joined == .pending)
+    #expect(observation.drainedAllowed == 0)
+    #expect(engine.openPrompts().count == 1)
+}
+
+@Test func promptClosedCallbackMayCallBackIntoTheEngineAndSeesTheAnswerCached() async throws {
+    let box = EngineBox()
+    let once = Once()
+    let observed = EventLog<AskObservation>()
+    let prompts = EventLog<AskPrompt>()
+    let tokens = Fixtures.tokens(1)
+    let facts = try Fixtures.facts()
+    let onClosed: @Sendable (UUID) -> Void = { _ in
+        guard once.claim(), let engine = box.engine else { return }
+        let seen = engine.openPrompts().count
+        let next = engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts, hostnameFinal: true))
+        observed.record(AskObservation(openPromptsSeen: seen, joined: next, drainedAllowed: 0))
+    }
+    let engine = FilterEngine(
+        resolve: { _ in Fixtures.chromeOrigin }, resume: { _, _ in }, sendNow: { _ in },
+        prompt: { prompts.record($0) }, promptClosed: onClosed, schedule: { _, _ in })
+    box.set(engine)
+    engine.apply(PolicySnapshot(revision: 1, policies: [
+        try Fixtures.policy(rules: [Fixtures.rule(id: "ask1", hosts: ["*"], action: "ask", askDefault: "block")]),
+    ]))
+    #expect(engine.newFlow(FlowRequest(id: UUID(), tokens: tokens, facts: facts, hostnameFinal: true)) == .pending)
+    #expect(await prompts.waitForCount(1, timeout: timeout))
+    let prompt = try #require(prompts.events.first)
+
+    let answered = EventLog<Bool>()
+    DispatchQueue.global().async {
+        answered.record(engine.answer(AskReply(promptID: prompt.id, answer: .allow)))
+    }
+    #expect(await answered.waitForCount(1, timeout: timeout))
+    #expect(answered.events == [true])
+    #expect(await observed.waitForCount(1, timeout: timeout))
+    #expect(observed.events.first?.openPromptsSeen == 0)
+    #expect(observed.events.first?.joined == .decided(.allow))
 }

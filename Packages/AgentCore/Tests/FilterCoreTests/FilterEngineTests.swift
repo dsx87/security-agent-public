@@ -6,8 +6,8 @@ import PolicyModel
 import Testing
 import FilterCore
 
-private func request(_ id: UUID, _ tokens: FlowTokens, _ facts: FlowFacts) -> FlowRequest {
-    FlowRequest(id: id, tokens: tokens, facts: facts)
+private func request(_ id: UUID, _ tokens: FlowTokens, _ facts: FlowFacts, hostnameFinal: Bool = true) -> FlowRequest {
+    FlowRequest(id: id, tokens: tokens, facts: facts, hostnameFinal: hostnameFinal)
 }
 
 private func request(_ id: UUID, _ facts: FlowFacts) -> FlowRequest { request(id, Fixtures.tokens(1), facts) }
@@ -244,19 +244,26 @@ func failedResolutionUsesUIDZeroWhenTheTokenIsNotExactlyAnAuditToken(length: Int
     #expect(try await rig.settle() == .allow)
 }
 
-// MARK: - Ask in M1
+// MARK: - Ask defaults (the answer nobody gave)
 
 @Test(arguments: [("block", EngineVerdict.drop), ("allow", EngineVerdict.allow)])
 func askRuleIsAppliedAsItsDefaultAnswer(answer: String, expected: EngineVerdict) async throws {
     let rig = EngineRig()
-    rig.apply([try Fixtures.policy(rules: [Fixtures.rule(id: "ask1", hosts: ["*"], action: "ask", askDefault: answer)])])
-    #expect(try await rig.settle() == expected)
-    #expect(try await rig.settle() == expected)
+    let policy = try Fixtures.policy(rules: [Fixtures.rule(id: "ask1", hosts: ["*"], action: "ask", askDefault: answer)])
+    rig.apply([policy])
+    #expect(try await rig.settleAsk() == expected)
+    #expect(try await rig.settleAsk() == expected)
+    #expect(await rig.reports.wait { $0.flatMap(\.decisions).count >= 2 })
     try await rig.barrier()
     let blocked = total(rig.blockedDeltas, \.blockedFlows)
     let allowed = total(rig.drain(), \.allowedFlows)
     #expect(blocked == (expected == .drop ? 2 : 0))
     #expect(allowed == (expected == .allow ? 2 : 0))
+    // A default nobody answered is never cached: each TCP flow raised its own prompt, and both are recorded as such.
+    #expect(rig.prompts.events.count == 2)
+    let kind: DecisionKind = expected == .drop ? .askTimedOutBlocked : .askTimedOutAllowed
+    #expect(rig.decisions.map(\.kind) == [kind, kind])
+    #expect(rig.decisions.allSatisfy { $0.rule == Fixtures.ref(policy, "ask1") })
 }
 
 // MARK: - Block, audit and delta routing
@@ -330,7 +337,7 @@ func askRuleIsAppliedAsItsDefaultAnswer(answer: String, expected: EngineVerdict)
         Fixtures.rule(id: "ask1", hosts: ["*"], action: "ask", askDefault: "allow"),
         Fixtures.rule(id: "audit1", hosts: ["example.com"], audit: true),
     ])])
-    #expect(try await rig.settle() == .allow)
+    #expect(try await rig.settleAsk() == .allow)
     let drained = rig.drain()
     #expect(total(drained, \.wouldBlockFlows) == 1)
     #expect(total(drained, \.allowedFlows) == 0)
@@ -556,30 +563,218 @@ func askRuleIsAppliedAsItsDefaultAnswer(answer: String, expected: EngineVerdict)
     var expectedBlocked: UInt64 = 0
     var expectedWould: UInt64 = 0
     var expectedAllowed: UInt64 = 0
+    var expectedKinds: [DecisionKind: Int] = [:]
+    var expectedAudit: [RuleRef: UInt64] = [:]
     for step in 0..<300 {
         let facts = try Fixtures.facts(
             host: rng.pick(hosts), ip: rng.pick(ips), port: rng.pick(ports),
             transport: rng.chance(50) ? .tcp : .udp, direction: rng.chance(50) ? .outbound : .inbound)
         let decision = reference.evaluate(origin: Fixtures.chromeOrigin, flow: facts)
-        let expected: EngineVerdict
+        let dropped: Bool
         switch decision.verdict {
-        case .allow: expected = .allow
-        case .block: expected = .drop
-        case .ask(_, let settings): expected = settings.defaultAnswer == .block ? .drop : .allow
+        case .allow:
+            dropped = false
+        case .block:
+            dropped = true
+            expectedKinds[.blocked, default: 0] += 1
+        case .ask(_, let settings):
+            dropped = settings.defaultAnswer == .block
+            expectedKinds[dropped ? .askTimedOutBlocked : .askTimedOutAllowed, default: 0] += 1
         }
-        switch (expected, decision.auditHits.isEmpty) {
-        case (.drop, _): expectedBlocked += 1
-        case (.allow, false): expectedWould += 1
-        case (.allow, true): expectedAllowed += 1
+        if dropped {
+            expectedBlocked += 1
+        } else if decision.auditHits.isEmpty {
+            expectedAllowed += 1
+        } else {
+            expectedWould += 1
         }
-        let actual = try await rig.settle(facts: facts)
+        for hit in decision.auditHits { expectedAudit[hit, default: 0] += 1 }
+        let actual = try await rig.settleAsk(facts: facts)
+        let expected: EngineVerdict = dropped ? .drop : .allow
         #expect(actual == expected, "seed \(seed) step \(step): \(facts) engine \(actual) reference \(expected)")
     }
     let blockedTarget = expectedBlocked
+    let decisionTarget = expectedKinds.values.reduce(0, +)
     #expect(await rig.blocks.wait { total($0.flatMap { $0 }, \.blockedFlows) >= blockedTarget })
+    #expect(await rig.reports.wait { $0.flatMap(\.decisions).count >= decisionTarget })
     #expect(total(rig.blockedDeltas, \.blockedFlows) == expectedBlocked, "seed \(seed)")
-    let drained = rig.drain()
-    #expect(total(drained, \.wouldBlockFlows) == expectedWould, "seed \(seed)")
-    #expect(total(drained, \.allowedFlows) == expectedAllowed, "seed \(seed)")
-    #expect(total(drained, \.blockedFlows) == 0, "seed \(seed)")
+    let report = rig.engine.drainReport()
+    #expect(total(report.deltas, \.wouldBlockFlows) == expectedWould, "seed \(seed)")
+    #expect(total(report.deltas, \.allowedFlows) == expectedAllowed, "seed \(seed)")
+    #expect(total(report.deltas, \.blockedFlows) == 0, "seed \(seed)")
+    #expect(report.decisions.isEmpty, "seed \(seed)")
+    #expect(auditTotals(report) == expectedAudit, "seed \(seed)")
+    var actualKinds: [DecisionKind: Int] = [:]
+    for decision in rig.decisions { actualKinds[decision.kind, default: 0] += 1 }
+    #expect(actualKinds == expectedKinds, "seed \(seed)")
+}
+
+// MARK: - Peek (hostname not final)
+
+private func hostRulePolicy() throws -> Policy {
+    try Fixtures.policy(rules: [Fixtures.rule(id: "host1", hosts: ["example.com"])])
+}
+
+@Test func hostnameMattersReturnsPeek() async throws {
+    let rig = EngineRig()
+    rig.apply([try hostRulePolicy()])
+    #expect(try await rig.settle(facts: try Fixtures.facts(host: nil), hostnameFinal: false) == .peek)
+    // Once the identity is cached the same answer comes inline.
+    #expect(try rig.send(facts: try Fixtures.facts(host: nil), hostnameFinal: false) == .decided(.peek))
+}
+
+@Test func flowRequestsAreNotFinalUnlessTheAdapterSaysSo() async throws {
+    let rig = EngineRig()
+    try await rig.warmIdentity()
+    rig.apply([try hostRulePolicy()])
+    let unmarked = FlowRequest(id: UUID(), tokens: Fixtures.tokens(1), facts: try Fixtures.facts(host: nil))
+    #expect(rig.engine.newFlow(unmarked) == .decided(.peek))
+}
+
+@Test func hostnameFinalNeverPeeks() async throws {
+    let rig = EngineRig()
+    rig.apply([try hostRulePolicy()])
+    // Unknown hostname, host rule on this app: the verdict is the evaluator's, with the host treated as unknown.
+    #expect(try await rig.settle(facts: try Fixtures.facts(host: nil), hostnameFinal: true) == .allow)
+    #expect(try rig.send(facts: try Fixtures.facts(host: nil), hostnameFinal: true) == .decided(.allow))
+    #expect(try rig.send(facts: try Fixtures.facts(host: "example.com"), hostnameFinal: true) == .decided(.drop))
+}
+
+@Test func aKnownHostnameNeverPeeksEvenWhenNotMarkedFinal() async throws {
+    let rig = EngineRig()
+    rig.apply([try hostRulePolicy()])
+    #expect(try await rig.settle(facts: try Fixtures.facts(host: "example.com"), hostnameFinal: false) == .drop)
+}
+
+@Test func peekedFlowIsNotRecordedUntilDecided() async throws {
+    let rig = EngineRig()
+    let policy = try Fixtures.policy(rules: [Fixtures.rule(id: "audit1", hosts: ["example.com"], audit: true)])
+    rig.apply([policy])
+    let id = UUID()
+    #expect(try await rig.settle(facts: try Fixtures.facts(host: nil), id: id, hostnameFinal: false) == .peek)
+    rig.engine.statistics(id: id, totalIn: 10, totalOut: 10)
+    let early = rig.engine.drainReport()
+    #expect(early.deltas.isEmpty)
+    #expect(early.auditCounts.isEmpty)
+    #expect(rig.reports.events.isEmpty)
+
+    // The adapter decides again with the SNI; only now is the flow counted, once.
+    #expect(try rig.send(facts: try Fixtures.facts(host: "example.com"), id: id) == .decided(.allow))
+    let late = rig.engine.drainReport()
+    #expect(total(late.deltas, \.wouldBlockFlows) == 1)
+    #expect(total(late.deltas, \.allowedFlows) == 0)
+    #expect(auditTotals(late) == [Fixtures.ref(policy, "audit1"): 1])
+}
+
+@Test func peekedFlowWithABlockRuleRecordsNothingBeforeTheFinalVerdict() async throws {
+    let rig = EngineRig()
+    rig.apply([try hostRulePolicy()])
+    #expect(try await rig.settle(facts: try Fixtures.facts(host: nil), hostnameFinal: false) == .peek)
+    try await rig.barrier()
+    #expect(rig.reports.events.isEmpty)
+    #expect(rig.decisions.isEmpty)
+    #expect(rig.drain().isEmpty)
+}
+
+@Test func peekTakesPrecedenceOverAnAskPromptWhileTheHostnameMatters() async throws {
+    let rig = EngineRig()
+    rig.apply([try Fixtures.policy(rules: [
+        Fixtures.rule(id: "ask1", hosts: ["*"], action: "ask", askDefault: "block"),
+        Fixtures.rule(id: "host1", hosts: ["other.example"], audit: true),
+    ])])
+    #expect(try await rig.settle(facts: try Fixtures.facts(host: nil), hostnameFinal: false) == .peek)
+    try await rig.barrier()
+    #expect(rig.prompts.events.isEmpty)
+    #expect(rig.schedule.count == 0)
+    // With the hostname final the same flow asks.
+    #expect(try rig.send(facts: try Fixtures.facts(host: nil), hostnameFinal: true) == .pending)
+    try await rig.waitForPrompts(1)
+}
+
+@Test func udpNeverPeeksEvenWithHostRulesAndNoHostname() async throws {
+    let rig = EngineRig()
+    rig.apply([try hostRulePolicy()])
+    #expect(try await rig.settle(facts: try Fixtures.facts(host: nil, transport: .udp), hostnameFinal: false) == .allow)
+}
+
+// MARK: - Audit counts and enforced records
+
+@Test func auditHitsAreDrainedAsCounts() async throws {
+    let rig = EngineRig()
+    let policy = try Fixtures.policy(rules: [
+        Fixtures.rule(id: "audit-host", hosts: ["example.com"], audit: true),
+        Fixtures.rule(id: "audit-port", ports: [443], audit: true),
+    ])
+    rig.apply([policy])
+    for _ in 0..<3 { #expect(try await rig.settle() == .allow) }
+    try await rig.barrier()
+    let report = rig.engine.drainReport()
+    #expect(auditTotals(report) == [
+        Fixtures.ref(policy, "audit-host"): 3,
+        Fixtures.ref(policy, "audit-port"): 3,
+    ])
+    #expect(report.decisions.isEmpty)
+    #expect(rig.reports.events.isEmpty)
+    #expect(rig.decisions.isEmpty)
+    // Counts are drained, not kept.
+    #expect(rig.engine.drainReport().auditCounts.isEmpty)
+}
+
+@Test func auditHitOnABlockedFlowIsCountedAndSentOnlyWithTheDrain() async throws {
+    let rig = EngineRig()
+    let policy = try Fixtures.policy(rules: [
+        Fixtures.rule(id: "block1", hosts: ["example.com"]),
+        Fixtures.rule(id: "audit1", hosts: ["example.com"], audit: true),
+    ])
+    rig.apply([policy])
+    #expect(try await rig.settle() == .drop)
+    #expect(await rig.reports.waitForCount(1))
+    #expect(rig.reports.events.allSatisfy { $0.auditCounts.isEmpty })
+    #expect(auditTotals(rig.engine.drainReport()) == [Fixtures.ref(policy, "audit1"): 1])
+}
+
+@Test func drainReportNeverCarriesDecisionsAndIsStampedWithTheEngineTime() async throws {
+    let start = Date(timeIntervalSince1970: 1_700_000_000)
+    let rig = EngineRig(resolver: FakeResolver(origin: Fixtures.chromeOrigin), clock: TestClock(start))
+    rig.apply([try Fixtures.blockAll()])
+    #expect(try await rig.settle() == .drop)
+    #expect(await rig.reports.waitForCount(1))
+    let later = start.addingTimeInterval(7)
+    rig.clock.set(later)
+    let report = rig.engine.drainReport()
+    #expect(report.decisions.isEmpty)
+    #expect(report.at == later)
+}
+
+@Test func blockRecordSentImmediately() async throws {
+    let start = Date(timeIntervalSince1970: 1_700_000_000)
+    let rig = EngineRig(resolver: FakeResolver(origin: Fixtures.chromeOrigin), clock: TestClock(start))
+    let policy = try Fixtures.policy(rules: [Fixtures.rule(id: "block1", hosts: ["example.com"])])
+    rig.apply([policy])
+    #expect(try await rig.settle() == .drop)
+    #expect(await rig.reports.waitForCount(1))
+    try await rig.barrier()
+    let reports = rig.reports.events
+    #expect(reports.count == 1)
+    let report = try #require(reports.first)
+    #expect(report.at == start)
+    #expect(report.deltas.map(\.key) == [Fixtures.key()])
+    #expect(report.deltas.first?.stats.blockedFlows == 1)
+    #expect(report.decisions == [
+        DecisionEvent(at: start, key: Fixtures.key(), kind: .blocked, rule: Fixtures.ref(policy, "block1")),
+    ])
+    #expect(report.auditCounts.isEmpty)
+}
+
+@Test func blockRecordNamesTheWinningRuleWhenSeveralRulesMatch() async throws {
+    let rig = EngineRig()
+    let policy = try Fixtures.policy(rules: [
+        Fixtures.rule(id: "b-second", hosts: ["*"]),
+        Fixtures.rule(id: "a-first", hosts: ["example.com"]),
+        Fixtures.rule(id: "ask1", hosts: ["*"], action: "ask", askDefault: "allow"),
+    ])
+    rig.apply([policy])
+    #expect(try await rig.settle() == .drop)
+    #expect(await rig.reports.waitForCount(1))
+    #expect(rig.decisions.map(\.rule) == [Fixtures.ref(policy, "a-first")])
 }
