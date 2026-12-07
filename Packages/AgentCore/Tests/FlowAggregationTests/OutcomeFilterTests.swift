@@ -1,0 +1,129 @@
+import Foundation
+import FlowAggregation
+import Testing
+
+private let now = ts(10_000)
+
+@Test func outcomeFilterCasesIterateInDeclaredOrder() {
+    #expect(OutcomeFilter.allCases == [.all, .active, .blocked, .wouldBlock])
+}
+
+@Test func allMatchesEveryStats() {
+    let samples = [
+        stats(),
+        stats(allowed: 1, last: now),
+        stats(blocked: 3, last: ts(0)),
+        stats(wouldBlock: 2, last: ts(0)),
+        stats(out: .max, in: .max, allowed: .max, blocked: .max, wouldBlock: .max, first: ts(0), last: ts(99_999)),
+    ]
+    for s in samples {
+        #expect(OutcomeFilter.all.matches(s, now: now))
+    }
+}
+
+@Test func activeMatchesLastSeenAtNow() {
+    #expect(OutcomeFilter.active.matches(stats(last: now), now: now))
+}
+
+@Test func activeMatchesLastSeen59SecondsAgo() {
+    #expect(OutcomeFilter.active.matches(stats(last: ts(10_000 - 59)), now: now))
+}
+
+@Test func activeMatchesLastSeenExactly60SecondsAgo() {
+    #expect(OutcomeFilter.active.matches(stats(last: ts(10_000 - 60)), now: now))
+}
+
+@Test func activeRejectsLastSeen61SecondsAgo() {
+    #expect(!OutcomeFilter.active.matches(stats(last: ts(10_000 - 61)), now: now))
+}
+
+@Test func activeRejectsJustPastTheBoundaryBySubSecond() {
+    let s = stats(last: Date(timeIntervalSince1970: 10_000 - 60.001))
+    #expect(!OutcomeFilter.active.matches(s, now: now))
+}
+
+@Test func activeMatchesJustInsideTheBoundaryBySubSecond() {
+    let s = stats(last: Date(timeIntervalSince1970: 10_000 - 59.999))
+    #expect(OutcomeFilter.active.matches(s, now: now))
+}
+
+@Test func activeUsesLastSeenNotFirstSeen() {
+    let recentLast = stats(first: ts(0), last: ts(10_000 - 5))
+    #expect(OutcomeFilter.active.matches(recentLast, now: now))
+    let staleLast = stats(first: ts(10_000 - 5), last: ts(10_000 - 100))
+    #expect(!OutcomeFilter.active.matches(staleLast, now: now))
+}
+
+@Test func activeIgnoresOutcomeCounters() {
+    let old = ts(10_000 - 3600)
+    #expect(!OutcomeFilter.active.matches(stats(allowed: 5, blocked: 5, wouldBlock: 5, last: old), now: now))
+    #expect(OutcomeFilter.active.matches(stats(last: now), now: now))
+}
+
+@Test func activeIsRelativeToTheGivenNow() {
+    let s = stats(last: ts(500))
+    #expect(OutcomeFilter.active.matches(s, now: ts(560)))
+    #expect(!OutcomeFilter.active.matches(s, now: ts(561)))
+}
+
+@Test func blockedMatchesWhenBlockedFlowsIsOne() {
+    #expect(OutcomeFilter.blocked.matches(stats(blocked: 1), now: now))
+}
+
+@Test func blockedMatchesLargeCount() {
+    #expect(OutcomeFilter.blocked.matches(stats(blocked: .max), now: now))
+}
+
+@Test func blockedRejectsZeroBlockedFlows() {
+    #expect(!OutcomeFilter.blocked.matches(stats(allowed: 9, blocked: 0, wouldBlock: 9, last: now), now: now))
+}
+
+@Test func blockedIgnoresRecency() {
+    #expect(OutcomeFilter.blocked.matches(stats(blocked: 1, last: ts(0)), now: now))
+}
+
+@Test func wouldBlockMatchesWhenWouldBlockFlowsIsOne() {
+    #expect(OutcomeFilter.wouldBlock.matches(stats(wouldBlock: 1), now: now))
+}
+
+@Test func wouldBlockMatchesLargeCount() {
+    #expect(OutcomeFilter.wouldBlock.matches(stats(wouldBlock: .max), now: now))
+}
+
+@Test func wouldBlockRejectsZeroWouldBlockFlows() {
+    #expect(!OutcomeFilter.wouldBlock.matches(stats(allowed: 9, blocked: 9, wouldBlock: 0, last: now), now: now))
+}
+
+@Test func wouldBlockIgnoresRecency() {
+    #expect(OutcomeFilter.wouldBlock.matches(stats(wouldBlock: 1, last: ts(0)), now: now))
+}
+
+@Test func blockedAndWouldBlockAreIndependent() {
+    let onlyBlocked = stats(blocked: 1)
+    let onlyWould = stats(wouldBlock: 1)
+    #expect(OutcomeFilter.blocked.matches(onlyBlocked, now: now))
+    #expect(!OutcomeFilter.wouldBlock.matches(onlyBlocked, now: now))
+    #expect(OutcomeFilter.wouldBlock.matches(onlyWould, now: now))
+    #expect(!OutcomeFilter.blocked.matches(onlyWould, now: now))
+}
+
+// Exhaustive grid compared against a hand-written table of the spec.
+@Test func everyFilterAgreesWithTheSpecOverACounterAndAgeGrid() {
+    let counts: [UInt64] = [0, 1, 2, .max]
+    let ages: [Int] = [0, 1, 59, 60, 61, 3600]
+    for blocked in counts {
+        for would in counts {
+            for age in ages {
+                let s = stats(allowed: 1, blocked: blocked, wouldBlock: would, last: ts(10_000 - age))
+                let expected: [OutcomeFilter: Bool] = [
+                    .all: true, .active: age <= 60, .blocked: blocked > 0, .wouldBlock: would > 0,
+                ]
+                for f in OutcomeFilter.allCases {
+                    #expect(
+                        f.matches(s, now: now) == expected[f],
+                        "\(f) blocked=\(blocked) wouldBlock=\(would) ageSeconds=\(age)")
+                }
+            }
+        }
+    }
+}
