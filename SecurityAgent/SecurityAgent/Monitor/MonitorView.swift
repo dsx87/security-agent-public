@@ -34,12 +34,24 @@ struct MonitorView: View {
         .searchable(text: $model.filter, placement: .toolbar, prompt: "App or destination")
         .toolbar {
             ToolbarItem {
+                Picker("Range", selection: $model.range) {
+                    ForEach(MonitorRange.all, id: \.self) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+            }
+            ToolbarItem {
+                Picker("Outcome", selection: $model.outcome) {
+                    ForEach(OutcomeFilter.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+            }
+            ToolbarItem {
                 Toggle("All users", isOn: $model.allUsers)
                     .disabled(model.isSubscribing)
             }
         }
         .frame(minWidth: 720, minHeight: 480)
-        .task { await model.start() }
+        .task(id: model.range) { await model.start() }
         .onDisappear { model.stop() }
     }
 }
@@ -86,6 +98,28 @@ private struct ProcessInfoTab: View {
         }
         .formStyle(.grouped)
         .textSelection(.enabled)
+    }
+}
+
+extension MonitorRange {
+    fileprivate var title: String {
+        switch self {
+        case .live: "Live"
+        case .history(.fiveMinutes): "5 m"
+        case .history(.oneHour): "1 h"
+        case .history(.day): "24 h"
+        }
+    }
+}
+
+extension OutcomeFilter {
+    fileprivate var title: String {
+        switch self {
+        case .all: "All"
+        case .active: "Active"
+        case .blocked: "Blocked"
+        case .wouldBlock: "Would block"
+        }
     }
 }
 
