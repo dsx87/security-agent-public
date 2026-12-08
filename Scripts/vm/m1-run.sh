@@ -1,6 +1,6 @@
 #!/bin/bash
 # Usage: Scripts/vm/m1-run.sh [--vm NAME]
-# Run on the host. Seeds the M1 example policies into a running Tart VM with the app installed, runs
+# Run on the host. Seeds the M1 + M2A example policies into a running Tart VM with the app installed, runs
 # m1-check.sh --phase pre, reboots the VM, runs --phase post and prints both results. Exits 1 if a phase failed.
 set -euo pipefail
 
@@ -71,9 +71,21 @@ for file in ~/m1/*.json; do
 done
 EOF
 
+# After an extension upgrade the old version lingers until reboot, and the daemon can't reach the new one; fail
+# fast instead of timing out below.
+if g "systemextensionsctl list | grep -q 'waiting to uninstall on reboot'"; then
+    echo "error: an old filter extension is waiting to uninstall; reboot $VM, then run this again" >&2
+    exit 1
+fi
+
 echo "== Restart the daemon (it reads the store at start)"
+kicked=$(g "date '+%Y-%m-%d %H:%M:%S'")
 g "sudo launchctl kickstart -k $DAEMON"
 wait_for 30 "daemon running" daemon_running
+# Right after an install the extension may still be replacing its old version; decisions made before the daemon
+# connects stay in the extension's buffer, and check 5's extension restart drops them, so check 8 would fail.
+daemon_linked() { g "/usr/bin/log show --info --start \"$kicked\" --style compact --predicate 'subsystem == \"com.igorpivnyk.SecurityAgent\" AND eventMessage BEGINSWITH \"extension connected\"' | grep -q 'extension connected'"; }
+wait_for 120 "daemon connected to the extension" daemon_linked
 
 results=()
 failed=0

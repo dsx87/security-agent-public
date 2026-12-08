@@ -188,3 +188,351 @@ import Testing
 @Test func emptyRoundTrips() throws {
     #expect(roundTrip(Empty()) != nil)
 }
+
+// MARK: - DecisionKind
+
+@Test func decisionKindRawValuesAreTheWireNames() {
+    #expect(allDecisionKinds.map(\.rawValue) == ["blocked", "askAllowed", "askBlocked", "askTimedOutAllowed", "askTimedOutBlocked"])
+}
+
+@Test func everyDecisionKindRoundTrips() throws {
+    for kind in allDecisionKinds {
+        #expect(try #require(roundTrip([kind])) == [kind])
+    }
+}
+
+@Test func unknownOrMiscasedDecisionKindFailsToDecode() {
+    for raw in ["", "allowed", "Blocked", "ASKALLOWED", "ask_allowed", "askTimedOut"] {
+        #expect(decodeFailure([DecisionKind].self, json(#"["\#(raw)"]"#))?.code == .invalidInput, "raw \(raw)")
+    }
+    #expect(decodeFailure([DecisionKind].self, json("[1]"))?.code == .invalidInput)
+    #expect(decodeFailure([DecisionKind].self, json("[null]"))?.code == .invalidInput)
+}
+
+// MARK: - AuditCount
+
+@Test func auditCountRoundTripsIncludingZeroAndMax() throws {
+    for count: UInt64 in [0, 1, 1 << 53, (1 << 53) + 1, .max] {
+        let original = AuditCount(rule: ruleRef(2, name: "Ünï 日本語 \"q\"", rule: "rule/1"), count: count)
+        #expect(try #require(roundTrip(original)) == original, "count \(count)")
+    }
+}
+
+@Test func auditCountsOfDifferentRulesOrCountsAreNotEqual() {
+    let base = AuditCount(rule: ruleRef(1), count: 1)
+    #expect(base == AuditCount(rule: ruleRef(1), count: 1))
+    #expect(base != AuditCount(rule: ruleRef(1), count: 2))
+    #expect(base != AuditCount(rule: ruleRef(2), count: 1))
+    #expect(base != AuditCount(rule: ruleRef(1, rule: "r2"), count: 1))
+    #expect(base != AuditCount(rule: ruleRef(1, name: "Other"), count: 1))
+}
+
+@Test func malformedAuditCountFailsToDecode() throws {
+    let valid = try #require(String(data: XPCCodec.encode(AuditCount(rule: ruleRef(), count: 3)), encoding: .utf8))
+    #expect(decodeFailure(AuditCount.self, json(valid)) == nil)
+    #expect(decodeFailure(AuditCount.self, json("{}"))?.code == .invalidInput)
+    #expect(decodeFailure(AuditCount.self, json("[]"))?.code == .invalidInput)
+    #expect(decodeFailure(AuditCount.self, json("null"))?.code == .invalidInput)
+    #expect(decodeFailure(AuditCount.self, json(valid.replacingOccurrences(of: #""count":3"#, with: #""count":-1"#)))?.code == .invalidInput)
+    #expect(decodeFailure(AuditCount.self, json(valid.replacingOccurrences(of: #""count":3"#, with: #""count":1.5"#)))?.code == .invalidInput)
+    #expect(decodeFailure(AuditCount.self, json(valid.replacingOccurrences(of: #""count":3"#, with: #""count":"3""#)))?.code == .invalidInput)
+    #expect(decodeFailure(AuditCount.self, json(valid.replacingOccurrences(of: #""count":3"#, with: #""count":18446744073709551616"#)))?.code == .invalidInput)
+}
+
+// MARK: - DecisionEvent
+
+@Test func decisionEventRoundTripsForEveryKind() throws {
+    for kind in allDecisionKinds {
+        let original = decisionEvent("host-\(kind.rawValue).example", kind: kind, at: ts(1_234.125))
+        let back = try #require(roundTrip(original))
+        #expect(back == original)
+        #expect(back.kind == kind)
+        #expect(back.at == ts(1_234.125))
+        #expect(back.rule == ruleRef())
+    }
+}
+
+@Test func decisionEventKeepsTheWholeFlowKey() throws {
+    var key = flowKey("10.1.2.3", port: 53, transport: .udp, direction: .inbound, app: processIdentity("Safari"))
+    key.origin.process.uid = 0
+    let original = DecisionEvent(at: ts(5), key: key, kind: .askTimedOutAllowed, rule: ruleRef(9, rule: "x"))
+    let back = try #require(roundTrip(original))
+    #expect(back.key == key)
+    #expect(back.key.origin.app == processIdentity("Safari"))
+    #expect(back.rule == ruleRef(9, rule: "x"))
+}
+
+@Test func decisionEventsDifferingInAnyFieldAreNotEqual() {
+    let base = decisionEvent()
+    #expect(base == decisionEvent())
+    #expect(base != decisionEvent(kind: .askBlocked))
+    #expect(base != decisionEvent("b.example"))
+    #expect(base != decisionEvent(at: ts(1)))
+    #expect(base != decisionEvent(rule: ruleRef(2)))
+}
+
+@Test func decisionEventWithMissingFieldOrBadKindFailsToDecode() throws {
+    let object = try #require(
+        JSONSerialization.jsonObject(with: XPCCodec.encode(decisionEvent())) as? [String: Any])
+    #expect(Set(object.keys) == ["at", "key", "kind", "rule"])
+    for missing in object.keys {
+        var copy = object
+        copy[missing] = nil
+        let data = try JSONSerialization.data(withJSONObject: copy)
+        #expect(decodeFailure(DecisionEvent.self, data)?.code == .invalidInput, "without \(missing)")
+    }
+    var badKind = object
+    badKind["kind"] = "allowed"
+    #expect(decodeFailure(DecisionEvent.self, try JSONSerialization.data(withJSONObject: badKind))?.code == .invalidInput)
+    var badAt = object
+    badAt["at"] = "yesterday"
+    #expect(decodeFailure(DecisionEvent.self, try JSONSerialization.data(withJSONObject: badAt))?.code == .invalidInput)
+}
+
+// MARK: - FilterReport
+
+@Test func filterReportRoundTripsWithAllPartsAndKeepsOrder() throws {
+    let original = filterReport(
+        at: ts(1_700_000_000.25),
+        deltas: [
+            FlowDelta(key: flowKey("a"), stats: flowStats(out: 1, blocked: 1)),
+            FlowDelta(key: flowKey("b"), stats: flowStats(out: 2)),
+        ],
+        decisions: [decisionEvent("z", kind: .askBlocked), decisionEvent("a", kind: .blocked)],
+        audits: [AuditCount(rule: ruleRef(3), count: 7), AuditCount(rule: ruleRef(1), count: .max)])
+    let back = try #require(roundTrip(original))
+    #expect(back == original)
+    #expect(back.at == ts(1_700_000_000.25))
+    #expect(back.deltas.map(\.key.endpoint) == ["a", "b"])
+    #expect(back.decisions.map(\.key.endpoint) == ["z", "a"])
+    #expect(back.auditCounts.map(\.count) == [7, .max])
+}
+
+@Test func emptyFilterReportRoundTripsAndStaysEmpty() throws {
+    let original = filterReport(at: ts(42))
+    let back = try #require(roundTrip(original))
+    #expect(back == original)
+    #expect(back.isEmpty)
+    #expect(back.at == ts(42))
+}
+
+@Test func filterReportIsEmptyOnlyWhenDeltasDecisionsAndAuditCountsAreAllEmpty() {
+    let delta = FlowDelta(key: flowKey("a"), stats: flowStats())
+    #expect(filterReport().isEmpty)
+    #expect(!filterReport(deltas: [delta]).isEmpty)
+    #expect(!filterReport(decisions: [decisionEvent()]).isEmpty)
+    #expect(!filterReport(audits: [AuditCount(rule: ruleRef(), count: 0)]).isEmpty)
+    #expect(!filterReport(deltas: [delta], decisions: [decisionEvent()], audits: [AuditCount(rule: ruleRef(), count: 1)]).isEmpty)
+    #expect(filterReport(at: ts(0)).isEmpty)
+    #expect(filterReport(at: ts(1_700_000_000)).isEmpty)
+}
+
+@Test func filterReportsDifferingInAnyPartAreNotEqual() {
+    let delta = FlowDelta(key: flowKey("a"), stats: flowStats())
+    let base = filterReport(deltas: [delta], decisions: [decisionEvent()], audits: [AuditCount(rule: ruleRef(), count: 1)])
+    #expect(base == filterReport(deltas: [delta], decisions: [decisionEvent()], audits: [AuditCount(rule: ruleRef(), count: 1)]))
+    #expect(base != filterReport(at: ts(5), deltas: [delta], decisions: [decisionEvent()], audits: [AuditCount(rule: ruleRef(), count: 1)]))
+    #expect(base != filterReport(deltas: [], decisions: [decisionEvent()], audits: [AuditCount(rule: ruleRef(), count: 1)]))
+    #expect(base != filterReport(deltas: [delta], decisions: [], audits: [AuditCount(rule: ruleRef(), count: 1)]))
+    #expect(base != filterReport(deltas: [delta], decisions: [decisionEvent()], audits: []))
+}
+
+@Test func filterReportAsAResponseRoundTrips() throws {
+    let original = filterReport(decisions: [decisionEvent()])
+    let back = try #require(decoded(XPCResponse<FilterReport>.self, XPCCodec.encode(XPCResponse.ok(original))))
+    #expect(okValue(back) == original)
+}
+
+@Test func malformedFilterReportFailsToDecode() throws {
+    #expect(decodeFailure(FilterReport.self, json("{}"))?.code == .invalidInput)
+    #expect(decodeFailure(FilterReport.self, json("[]"))?.code == .invalidInput)
+    #expect(decodeFailure(FilterReport.self, json("null"))?.code == .invalidInput)
+    #expect(decodeFailure(FilterReport.self, Data())?.code == .invalidInput)
+    // A pre-M2A payload was a bare `[FlowDelta]`.
+    let legacy = XPCCodec.encode([FlowDelta(key: flowKey("a"), stats: flowStats(out: 1))])
+    #expect(decodeFailure(FilterReport.self, legacy)?.code == .invalidInput)
+
+    let object = try #require(
+        JSONSerialization.jsonObject(with: XPCCodec.encode(filterReport(decisions: [decisionEvent()]))) as? [String: Any])
+    for key in ["deltas", "decisions", "auditCounts"] {
+        var copy = object
+        copy[key] = "not an array"
+        #expect(decodeFailure(FilterReport.self, try JSONSerialization.data(withJSONObject: copy))?.code == .invalidInput, "\(key)")
+        copy[key] = [["bogus": 1]]
+        #expect(decodeFailure(FilterReport.self, try JSONSerialization.data(withJSONObject: copy))?.code == .invalidInput, "\(key)")
+    }
+    var badAt = object
+    badAt["at"] = "now"
+    #expect(decodeFailure(FilterReport.self, try JSONSerialization.data(withJSONObject: badAt))?.code == .invalidInput)
+}
+
+@Test func filterReportWithAnUnknownDecisionKindFailsAsAWhole() throws {
+    let original = filterReport(decisions: [decisionEvent("a"), decisionEvent("b")])
+    let text = try #require(String(data: XPCCodec.encode(original), encoding: .utf8))
+    let broken = text.replacingOccurrences(of: #""kind":"blocked""#, with: #""kind":"allowed""#)
+    #expect(broken != text)
+    #expect(decodeFailure(FilterReport.self, json(broken))?.code == .invalidInput)
+}
+
+@Test func randomFilterReportsRoundTripExactly() throws {
+    let seed: UInt64 = 0x1BC5_1001
+    var rng = SeededGenerator(seed: seed)
+    for i in 0..<200 {
+        let original = rng.filterReport()
+        let back = try #require(roundTrip(original), "seed \(seed) case \(i)")
+        #expect(back == original, "seed \(seed) case \(i)")
+        #expect(back.isEmpty == original.isEmpty, "seed \(seed) case \(i)")
+    }
+}
+
+@Test func randomlyCorruptedFilterReportsNeverCrashAndReportInvalidInputWhenTheyFail() {
+    let seed: UInt64 = 0x1BC5_1002
+    var rng = SeededGenerator(seed: seed)
+    for i in 0..<300 {
+        var bytes = XPCCodec.encode(rng.filterReport())
+        let index = Int.random(in: 0..<bytes.count, using: &rng)
+        bytes[bytes.startIndex + index] = UInt8.random(in: 0...255, using: &rng)
+        if let error = decodeFailure(FilterReport.self, bytes) {
+            #expect(error.code == .invalidInput, "seed \(seed) case \(i)")
+        }
+    }
+}
+
+// MARK: - AskPrompt
+
+@Test func askPromptRoundTripsWithAndWithoutAnApp() throws {
+    let withoutApp = askPrompt()
+    let withApp = askPrompt(
+        id: UUID(uuidString: "FFFFFFFF-0000-4000-8000-000000000001")!, destination: "93.184.216.34", port: 8443,
+        rule: ruleRef(4, name: "P · Q", rule: "ask-1"), timeoutSeconds: 5, defaultAnswer: .allow, openedAt: ts(99.5),
+        app: processIdentity("Safari"))
+    for original in [withoutApp, withApp] {
+        let back = try #require(roundTrip(original))
+        #expect(back == original)
+        #expect(back.id == original.id)
+        #expect(back.origin == original.origin)
+        #expect(back.destination == original.destination)
+        #expect(back.port == original.port)
+        #expect(back.rule == original.rule)
+        #expect(back.timeoutSeconds == original.timeoutSeconds)
+        #expect(back.defaultAnswer == original.defaultAnswer)
+        #expect(back.openedAt == original.openedAt)
+    }
+    #expect(try #require(roundTrip(withoutApp)).origin.app == nil)
+    #expect(try #require(roundTrip(withApp)).origin.app == processIdentity("Safari"))
+}
+
+@Test func askPromptIdentifiesItselfByItsID() {
+    let a = askPrompt(id: UUID(uuidString: "00000000-0000-4000-8000-00000000000A")!)
+    #expect(a.id == UUID(uuidString: "00000000-0000-4000-8000-00000000000A"))
+    #expect(a != askPrompt(id: UUID(uuidString: "00000000-0000-4000-8000-00000000000B")!))
+}
+
+@Test func askPromptsDifferingInAnyFieldAreNotEqual() {
+    let base = askPrompt()
+    #expect(base == askPrompt())
+    #expect(base != askPrompt(destination: "other.example"))
+    #expect(base != askPrompt(port: 80))
+    #expect(base != askPrompt(rule: ruleRef(2)))
+    #expect(base != askPrompt(timeoutSeconds: 31))
+    #expect(base != askPrompt(defaultAnswer: .allow))
+    #expect(base != askPrompt(openedAt: ts(1)))
+    #expect(base != askPrompt(process: processIdentity("wget")))
+    #expect(base != askPrompt(app: processIdentity("Safari")))
+}
+
+@Test func malformedAskPromptFailsToDecode() throws {
+    let object = try #require(JSONSerialization.jsonObject(with: XPCCodec.encode(askPrompt())) as? [String: Any])
+    for missing in ["id", "origin", "destination", "port", "rule", "timeoutSeconds", "defaultAnswer", "openedAt"] {
+        var copy = object
+        #expect(copy.removeValue(forKey: missing) != nil, "encoded prompt has no key \(missing)")
+        #expect(decodeFailure(AskPrompt.self, try JSONSerialization.data(withJSONObject: copy))?.code == .invalidInput, "without \(missing)")
+    }
+    let corruptions: [(String, Any)] = [
+        ("id", "not-a-uuid"), ("port", "443"), ("timeoutSeconds", "30"), ("timeoutSeconds", 1.5),
+        ("defaultAnswer", "maybe"), ("defaultAnswer", "Allow"), ("openedAt", "now"), ("destination", 5),
+    ]
+    for (key, value) in corruptions {
+        var copy = object
+        copy[key] = value
+        #expect(decodeFailure(AskPrompt.self, try JSONSerialization.data(withJSONObject: copy))?.code == .invalidInput, "\(key) = \(String(describing: value))")
+    }
+    #expect(decodeFailure(AskPrompt.self, json("{}"))?.code == .invalidInput)
+}
+
+@Test func randomAskPromptsRoundTripExactly() throws {
+    let seed: UInt64 = 0x1BC5_1003
+    var rng = SeededGenerator(seed: seed)
+    for i in 0..<200 {
+        let original = rng.askPrompt()
+        #expect(try #require(roundTrip(original), "seed \(seed) case \(i)") == original, "seed \(seed) case \(i)")
+    }
+}
+
+@Test func askPromptListRoundTripsInOrderAndEmpty() throws {
+    let prompts = [askPrompt(id: UUID()), askPrompt(id: UUID(), destination: "b.example"), askPrompt(id: UUID(), port: 1)]
+    #expect(try #require(roundTrip(prompts)) == prompts)
+    #expect(try #require(roundTrip([AskPrompt]())).isEmpty)
+}
+
+// MARK: - AskReply
+
+@Test func askReplyRoundTripsForBothAnswers() throws {
+    for answer in [AskAnswer.allow, .block] {
+        let original = AskReply(promptID: samplePromptID, answer: answer)
+        let back = try #require(roundTrip(original))
+        #expect(back == original)
+        #expect(back.promptID == samplePromptID)
+        #expect(back.answer == answer)
+    }
+    #expect(AskReply(promptID: samplePromptID, answer: .allow) != AskReply(promptID: samplePromptID, answer: .block))
+    #expect(AskReply(promptID: samplePromptID, answer: .allow) != AskReply(promptID: UUID(), answer: .allow))
+}
+
+@Test func malformedAskReplyFailsToDecode() throws {
+    let object = try #require(
+        JSONSerialization.jsonObject(with: XPCCodec.encode(AskReply(promptID: samplePromptID, answer: .allow))) as? [String: Any])
+    #expect(Set(object.keys) == ["promptID", "answer"])
+    for missing in object.keys {
+        var copy = object
+        copy[missing] = nil
+        #expect(decodeFailure(AskReply.self, try JSONSerialization.data(withJSONObject: copy))?.code == .invalidInput, "without \(missing)")
+    }
+    for (key, value) in [("promptID", "nope"), ("promptID", 7), ("answer", "ask"), ("answer", "ALLOW"), ("answer", "")] as [(String, Any)] {
+        var copy = object
+        copy[key] = value
+        #expect(decodeFailure(AskReply.self, try JSONSerialization.data(withJSONObject: copy))?.code == .invalidInput, "\(key) = \(String(describing: value))")
+    }
+    #expect(decodeFailure(AskReply.self, json("{}"))?.code == .invalidInput)
+    #expect(decodeFailure(AskReply.self, json("[]"))?.code == .invalidInput)
+}
+
+// MARK: - HistoryRange
+
+@Test func historyRangeRawValuesAreTheWireNames() {
+    #expect(HistoryRange.fiveMinutes.rawValue == "5m")
+    #expect(HistoryRange.oneHour.rawValue == "1h")
+    #expect(HistoryRange.day.rawValue == "24h")
+    #expect(HistoryRange.allCases == [.fiveMinutes, .oneHour, .day])
+}
+
+@Test func historyRangeSecondsMatchTheirNames() {
+    #expect(HistoryRange.fiveMinutes.seconds == 300)
+    #expect(HistoryRange.oneHour.seconds == 3_600)
+    #expect(HistoryRange.day.seconds == 86_400)
+}
+
+@Test func historyRangeRoundTripsAndInitialisesFromItsRawValue() throws {
+    for range in HistoryRange.allCases {
+        #expect(try #require(roundTrip([range])) == [range])
+        #expect(HistoryRange(rawValue: range.rawValue) == range)
+    }
+}
+
+@Test func unknownHistoryRangeFailsToDecodeAndToInitialise() {
+    for raw in ["7d", "", "24H", "5M", "1d", "60m", "300", "live", " 1h", "1h "] {
+        #expect(HistoryRange(rawValue: raw) == nil, "raw \(raw)")
+        #expect(decodeFailure([HistoryRange].self, json(#"["\#(raw)"]"#))?.code == .invalidInput, "raw \(raw)")
+    }
+    #expect(decodeFailure([HistoryRange].self, json("[300]"))?.code == .invalidInput)
+}

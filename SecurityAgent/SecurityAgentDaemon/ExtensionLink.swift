@@ -3,14 +3,20 @@ import DaemonCore
 import FlowAggregation
 import Foundation
 import os
+import Synchronization
 
-/// The daemon's connection to the filter extension: pushes policy snapshots, receives flow deltas, and reconnects
-/// with backoff. All mutable state is confined to `queue`.
+/// The daemon's connection to the filter extension: pushes policy snapshots, receives filter reports and ask prompts,
+/// forwards ask answers, and reconnects with backoff. All mutable state is confined to `queue`.
 final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
     private let ids: AgentIdentifiers
     private let snapshots: SnapshotState
     private let live: LiveState
+    private let history: HistoryStore?
+    private let prompts: PromptHub
     private let queue: DispatchQueue
+    private let historyQueue: DispatchQueue
+    /// Reports waiting on `historyQueue`.
+    private let queuedHistory = Mutex(0)
 
     private var connection: NSXPCConnection?
     private var generation: UInt64 = 0
@@ -21,12 +27,16 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
     private var lastStopReason: String?
 
     private static let maxBackoffSeconds = 30
+    private static let historyQueueLimit = 1_000
 
-    init(ids: AgentIdentifiers, snapshots: SnapshotState, live: LiveState) {
+    init(ids: AgentIdentifiers, snapshots: SnapshotState, live: LiveState, history: HistoryStore?, prompts: PromptHub) {
         self.ids = ids
         self.snapshots = snapshots
         self.live = live
+        self.history = history
+        self.prompts = prompts
         queue = DispatchQueue(label: ids.prefix + ".extension-link")
+        historyQueue = DispatchQueue(label: ids.prefix + ".history", qos: .utility)
     }
 
     func start() {
@@ -36,6 +46,36 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
     /// Called under DaemonCommands' mutation lock, so it only schedules the send.
     func snapshotPublished() {
         queue.async { self.sendCurrentSnapshot() }
+    }
+
+    /// Forwards a host app's answer to the extension; its failure (such as a prompt that closed) is passed on unchanged.
+    func answer(_ answer: AskReply, reply: @escaping @Sendable (XPCResponse<Empty>) -> Void) {
+        let data = XPCCodec.encode(answer)
+        queue.async {
+            let unavailable = XPCError(code: .unavailable, message: "The network filter is not connected.")
+            guard self.registered, let connection = self.connection else {
+                reply(.failure(unavailable))
+                return
+            }
+            // XPC calls either the reply block or this handler, so the host app always gets one answer.
+            let proxy = connection.remoteObjectProxyWithErrorHandler { error in
+                daemonLog.error("extension answerAsk failed: \(error.localizedDescription, privacy: .public)")
+                reply(.failure(unavailable))
+            }
+            guard let filter = proxy as? FilterServiceProtocol else {
+                daemonLog.error("extension proxy does not conform to FilterServiceProtocol")
+                reply(.failure(unavailable))
+                return
+            }
+            filter.answerAsk(data) { data in
+                do throws(XPCError) {
+                    reply(try XPCCodec.decode(XPCResponse<Empty>.self, from: data))
+                } catch {
+                    daemonLog.error("extension sent a malformed answerAsk reply")
+                    reply(.failure(XPCError(code: .internalError, message: "The network filter sent a malformed reply.")))
+                }
+            }
+        }
     }
 
     func status(version: String) -> DaemonStatus {
@@ -50,13 +90,49 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
 
     // MARK: FilterEventsProtocol
 
-    func flowDeltas(_ data: Data) {
+    func report(_ data: Data) {
         do throws(XPCError) {
-            live.merge(try XPCCodec.decode([FlowDelta].self, from: data))
+            let report = try XPCCodec.decode(FilterReport.self, from: data)
+            live.merge(report.deltas)
+            let queued = history == nil ? nil : queuedHistory.withLock { count -> Int? in
+                guard count < Self.historyQueueLimit else { return nil }
+                count += 1
+                return count
+            }
+            if let history, let queued {
+                if queued == Self.historyQueueLimit {
+                    daemonLog.error("history writes are behind; filter reports are not recorded until they catch up")
+                }
+                historyQueue.async {
+                    defer { self.queuedHistory.withLock { $0 -= 1 } }
+                    do {
+                        try history.record(report, now: Date())
+                    } catch {
+                        daemonLog.error("could not record a filter report in history")
+                        daemonLog.debug("history record failure: \(String(describing: error), privacy: .private)")
+                    }
+                }
+            }
         } catch {
-            daemonLog.error("extension sent malformed flow deltas")
+            daemonLog.error("extension sent a malformed filter report")
         }
         queue.async { self.lastContact = Date() }
+    }
+
+    func askOpened(_ data: Data) {
+        do throws(XPCError) {
+            prompts.opened(try XPCCodec.decode(AskPrompt.self, from: data))
+        } catch {
+            daemonLog.error("extension sent a malformed ask prompt")
+        }
+    }
+
+    func askClosed(_ id: String) {
+        guard let id = UUID(uuidString: id) else {
+            daemonLog.error("extension sent a malformed ask prompt id")
+            return
+        }
+        prompts.closed(id)
     }
 
     func filterStopping(_ reason: String) {
@@ -157,6 +233,9 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
         connection = nil
         if registered { daemonLog.error("extension connection lost") }
         registered = false
+        // Here rather than on register: the extension resends its open prompts right after replying to register,
+        // and those can arrive before the reply is handled on `queue`.
+        prompts.closeAll()
         let delay = backoffSeconds
         backoffSeconds = min(backoffSeconds * 2, Self.maxBackoffSeconds)
         queue.asyncAfter(deadline: .now() + .seconds(delay)) { self.connect() }

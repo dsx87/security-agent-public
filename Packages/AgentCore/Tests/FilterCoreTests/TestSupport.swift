@@ -8,8 +8,10 @@ import Testing
 import FilterCore
 
 // Assumed public FilterCore shapes (the brief lists them without labels): FlowTokens(processToken:appToken:),
-// FlowRequest(id:tokens:facts:), DeltaBuffer(capacity:), IdentityCache(limit:), AppBundle.outermost, and
-// FilterEngine(resolve:resume:sendBlockNow:now:pendingPerTokenLimit:pendingLimit:).
+// FlowRequest(id:tokens:facts:), ReportBuffer(capacity:deltaLimit:deltaTotalLimit:decisionLimit:), IdentityCache(limit:), AppBundle.outermost, and
+// FilterEngine(resolve:resume:sendNow:prompt:promptClosed:schedule:now:clock:pendingPerTokenLimit:pendingLimit:broker:),
+// FlowRequest(id:tokens:facts:hostnameFinal:), EngineVerdict.peek, FilterEngine.openPrompts() and
+// FilterEngine.answer(_:) -> Bool, with `FilterReport(at:deltas:decisions:auditCounts:)`.
 // IdentityCacheTests and AppBundleTests still use `@testable` for the initialiser and static members the brief does
 // not spell out as public.
 
@@ -136,50 +138,180 @@ final class FakeResolver: Sendable {
     func callCount(for tokens: FlowTokens) -> Int { calls.events.filter { $0 == tokens }.count }
 }
 
+/// A monotonic clock the test moves by hand.
+final class ManualClock: Sendable {
+    private let current: Mutex<ContinuousClock.Instant>
+    init(_ start: ContinuousClock.Instant = .now) { current = Mutex(start) }
+    var now: ContinuousClock.Instant { current.withLock { $0 } }
+    func advance(by duration: Duration) { current.withLock { $0 = $0.advanced(by: duration) } }
+    func advance(toAtLeast instant: ContinuousClock.Instant) { current.withLock { $0 = max($0, instant) } }
+}
+
+/// The engine's `schedule` hook: stores every timer and runs it only when the test fires it. Firing moves the manual
+/// clock to the timer's due time, like a real timer. A timer can be fired again to model a stale timer.
+final class ScheduleFake: Sendable {
+    private struct Timer: Sendable {
+        let delay: Duration
+        let dueAt: ContinuousClock.Instant
+        let action: @Sendable () -> Void
+    }
+
+    private struct State {
+        var timers: [Timer] = []
+        var fired: Set<Int> = []
+        var immediate = false
+    }
+
+    private let state = Mutex(State())
+    private let clock: ManualClock
+    private let onSchedule: @Sendable () -> Void
+    /// One entry per `schedule` call: the requested delay.
+    let scheduled = EventLog<Duration>()
+
+    init(clock: ManualClock, onSchedule: @escaping @Sendable () -> Void = {}) {
+        self.clock = clock
+        self.onSchedule = onSchedule
+    }
+
+    var count: Int { state.withLock { $0.timers.count } }
+    var delays: [Duration] { scheduled.events }
+    var unfiredCount: Int { state.withLock { $0.timers.count - $0.fired.count } }
+
+    /// While on, every timer fires inside the `schedule` call itself.
+    func fireImmediately(_ on: Bool = true) { state.withLock { $0.immediate = on } }
+
+    func schedule(_ delay: Duration, _ action: @escaping @Sendable () -> Void) {
+        let start = clock.now
+        let (index, immediate) = state.withLock { s -> (Int, Bool) in
+            s.timers.append(Timer(delay: delay, dueAt: start.advanced(by: delay), action: action))
+            return (s.timers.count - 1, s.immediate)
+        }
+        scheduled.record(delay)
+        onSchedule()
+        if immediate { fire(index) }
+    }
+
+    /// Runs timer `index` outside this fake's lock; may be called any number of times.
+    func fire(_ index: Int) {
+        let timer = state.withLock { s -> Timer? in
+            guard s.timers.indices.contains(index) else { return nil }
+            s.fired.insert(index)
+            return s.timers[index]
+        }
+        guard let timer else { return }
+        clock.advance(toAtLeast: timer.dueAt)
+        timer.action()
+    }
+
+    /// Fires the oldest timer nobody has fired yet; false when there is none.
+    @discardableResult
+    func fireNext() -> Bool {
+        let next = state.withLock { s in s.timers.indices.first { !s.fired.contains($0) } }
+        guard let next else { return false }
+        fire(next)
+        return true
+    }
+}
+
+private final class PromptHook: Sendable {
+    private let hook = Mutex<(@Sendable (AskPrompt) -> Void)?>(nil)
+    func set(_ new: (@Sendable (AskPrompt) -> Void)?) { hook.withLock { $0 = new } }
+    func call(_ prompt: AskPrompt) { hook.withLock { $0 }?(prompt) }
+}
+
 /// An engine wired to recording fakes.
 final class EngineRig: Sendable {
     let engine: FilterEngine
     let resolver: FakeResolver
+    /// Wall-clock time for records and display.
     let clock: TestClock
+    /// Monotonic time for timeouts and the decision cache.
+    let monotonic: ManualClock
+    let schedule: ScheduleFake
     let resumes = EventLog<Resume>()
+    /// The deltas of every report sent at once, one batch per call.
     let blocks = EventLog<[FlowDelta]>()
+    /// Every report sent at once, whole.
+    let reports = EventLog<FilterReport>()
+    let prompts = EventLog<AskPrompt>()
+    let closedPrompts = EventLog<UUID>()
+    /// One entry per resume and per scheduled timer, so a waiter can sleep until either happens.
+    let activity = EventLog<Void>()
+    private let promptHook = PromptHook()
 
     init(
-        resolver: FakeResolver, clock: TestClock = TestClock(), pendingPerTokenLimit: Int = 256,
-        pendingLimit: Int = 4096
+        resolver: FakeResolver, clock: TestClock = TestClock(), monotonic: ManualClock = ManualClock(),
+        pendingPerTokenLimit: Int = 256, pendingLimit: Int = 4096, broker: AskBroker = AskBroker()
     ) {
         let resumes = resumes
         let blocks = blocks
+        let reports = reports
+        let prompts = prompts
+        let closedPrompts = closedPrompts
+        let activity = activity
+        let promptHook = promptHook
+        let schedule = ScheduleFake(clock: monotonic, onSchedule: { activity.record(()) })
         self.resolver = resolver
         self.clock = clock
+        self.monotonic = monotonic
+        self.schedule = schedule
+        let onResume: @Sendable (UUID, EngineVerdict) -> Void = { id, verdict in
+            resumes.record(Resume(id: id, verdict: verdict))
+            activity.record(())
+        }
+        let onSend: @Sendable (FilterReport) -> Void = { report in
+            blocks.record(report.deltas)
+            reports.record(report)
+        }
+        let onPrompt: @Sendable (AskPrompt) -> Void = { prompt in
+            prompts.record(prompt)
+            promptHook.call(prompt)
+        }
+        let onClosed: @Sendable (UUID) -> Void = { closedPrompts.record($0) }
+        let onSchedule: @Sendable (Duration, @escaping @Sendable () -> Void) -> Void = { delay, action in
+            schedule.schedule(delay, action)
+        }
+        let wallNow: @Sendable () -> Date = { clock.now }
+        let monotonicNow: @Sendable () -> ContinuousClock.Instant = { monotonic.now }
         engine = FilterEngine(
-            resolve: { resolver.resolve($0) },
-            resume: { resumes.record(Resume(id: $0, verdict: $1)) },
-            sendBlockNow: { blocks.record($0) },
-            now: { clock.now }, pendingPerTokenLimit: pendingPerTokenLimit, pendingLimit: pendingLimit)
+            resolve: { resolver.resolve($0) }, resume: onResume, sendNow: onSend, prompt: onPrompt,
+            promptClosed: onClosed, schedule: onSchedule, now: wallNow, clock: monotonicNow,
+            pendingPerTokenLimit: pendingPerTokenLimit, pendingLimit: pendingLimit, broker: broker)
     }
 
     convenience init(
         origin: FlowOrigin? = Fixtures.chromeOrigin, gate: Gate? = nil, pendingPerTokenLimit: Int = 256,
-        pendingLimit: Int = 4096
+        pendingLimit: Int = 4096, broker: AskBroker = AskBroker()
     ) {
         self.init(
             resolver: FakeResolver(origin: origin, gate: gate), pendingPerTokenLimit: pendingPerTokenLimit,
-            pendingLimit: pendingLimit)
+            pendingLimit: pendingLimit, broker: broker)
     }
 
     func apply(_ policies: [Policy], revision: UInt64 = 1) {
         engine.apply(PolicySnapshot(revision: revision, policies: policies))
     }
 
-    /// Sends a flow and returns its verdict, waiting for the resume callback when the engine pauses it.
+    /// Runs `hook` on every prompt, inside the engine's `prompt` callback.
+    func onPrompt(_ hook: @escaping @Sendable (AskPrompt) -> Void) { promptHook.set(hook) }
+
+    /// Sends a flow without waiting. `hostnameFinal` defaults to true so host rules keep their M1 meaning; pass false
+    /// to let the engine answer `.peek`.
+    @discardableResult
+    func send(
+        _ tokens: FlowTokens = Fixtures.tokens(1), facts: FlowFacts? = nil, id: UUID = UUID(), hostnameFinal: Bool = true
+    ) throws -> NewFlowResult {
+        engine.newFlow(FlowRequest(id: id, tokens: tokens, facts: try facts ?? Fixtures.facts(), hostnameFinal: hostnameFinal))
+    }
+
+    /// Sends a flow and returns its verdict, waiting for the resume callback when the engine pauses it. Never use it
+    /// for a flow that waits on a prompt; see `settleAsk`.
     @discardableResult
     func settle(
         _ tokens: FlowTokens = Fixtures.tokens(1), facts: FlowFacts? = nil, id: UUID = UUID(),
-        sourceLocation: SourceLocation = #_sourceLocation
+        hostnameFinal: Bool = true, sourceLocation: SourceLocation = #_sourceLocation
     ) async throws -> EngineVerdict {
-        let request = FlowRequest(id: id, tokens: tokens, facts: try facts ?? Fixtures.facts())
-        switch engine.newFlow(request) {
+        switch try send(tokens, facts: facts, id: id, hostnameFinal: hostnameFinal) {
         case .decided(let verdict):
             return verdict
         case .pending:
@@ -187,6 +319,44 @@ final class EngineRig: Sendable {
             try #require(arrived, "no resume for a pending flow", sourceLocation: sourceLocation)
             return try #require(resumes.events.first { $0.id == id }, sourceLocation: sourceLocation).verdict
         }
+    }
+
+    /// Like `settle`, but a flow that waits on an ask prompt is settled by firing the oldest unfired timer, so the
+    /// ask resolves to its rule's default. Timers of other waiting flows can fire too.
+    @discardableResult
+    func settleAsk(
+        _ tokens: FlowTokens = Fixtures.tokens(1), facts: FlowFacts? = nil, id: UUID = UUID(),
+        hostnameFinal: Bool = true, sourceLocation: SourceLocation = #_sourceLocation
+    ) async throws -> EngineVerdict {
+        if case .decided(let verdict) = try send(tokens, facts: facts, id: id, hostnameFinal: hostnameFinal) {
+            return verdict
+        }
+        while true {
+            let seen = activity.events.count
+            if let resume = resumes.events.first(where: { $0.id == id }) { return resume.verdict }
+            if schedule.fireNext() { continue }
+            let progressed = await activity.wait { $0.count > seen }
+            try #require(progressed, "the flow neither resumed nor scheduled a timeout", sourceLocation: sourceLocation)
+        }
+    }
+
+    /// Caches the identity of `tokens` so later flows with them are decided inline. Call it before applying the
+    /// policy under test; it applies an empty policy and leaves nothing in the next drain.
+    func warmIdentity(_ tokens: FlowTokens = Fixtures.tokens(1)) async throws {
+        apply([], revision: 0)
+        try await settle(tokens)
+        _ = engine.drainReport()
+    }
+
+    /// Waits until `count` prompts have been delivered and as many timeouts scheduled, and returns all prompts. Firing
+    /// a timer that is not registered yet is a silent no-op, so tests wait here before they fire.
+    @discardableResult
+    func waitForPrompts(_ count: Int, sourceLocation: SourceLocation = #_sourceLocation) async throws -> [AskPrompt] {
+        let arrived = await prompts.waitForCount(count)
+        try #require(arrived, "expected \(count) prompts, got \(prompts.events.count)", sourceLocation: sourceLocation)
+        let scheduled = await schedule.scheduled.waitForCount(count)
+        try #require(scheduled, "expected \(count) timeouts, got \(schedule.count)", sourceLocation: sourceLocation)
+        return prompts.events
     }
 
     /// Barrier: a flow with a fresh token is paused and resumed after everything recorded so far, so the logs can be
@@ -202,6 +372,8 @@ final class EngineRig: Sendable {
 
     func resumed(except ignored: Set<UUID> = []) -> [Resume] { resumes.events.filter { !ignored.contains($0.id) } }
     var blockedDeltas: [FlowDelta] { blocks.events.flatMap { $0 } }
+    /// Every decision record sent so far, oldest first.
+    var decisions: [DecisionEvent] { reports.events.flatMap(\.decisions) }
 }
 
 // MARK: - Fixtures
@@ -258,7 +430,7 @@ enum Fixtures {
 
     static func rule(
         id: String, hosts: [String] = [], cidrs: [String] = [], ports: [Int] = [], proto: String? = nil,
-        action: String = "block", askDefault: String? = nil, audit: Bool = false
+        action: String = "block", askDefault: String? = nil, audit: Bool = false, askTimeout: Int = 30
     ) -> String {
         var dest = [
             #""hosts":[\#(hosts.map(quoted).joined(separator: ","))]"#,
@@ -267,7 +439,9 @@ enum Fixtures {
         ]
         if let proto { dest.append(#""protocol":\#(quoted(proto))"#) }
         var fields = [#""id":\#(quoted(id))"#, #""dest":{\#(dest.joined(separator: ","))}"#, #""action":\#(quoted(action))"#]
-        if let askDefault { fields.append(#""ask":{"timeout_s":30,"default":\#(quoted(askDefault))}"#) }
+        if let askDefault {
+            fields.append(#""ask":{"timeout_s":\#(askTimeout),"default":\#(quoted(askDefault))}"#)
+        }
         fields.append(#""audit":\#(audit)"#)
         return "{" + fields.joined(separator: ",") + "}"
     }
@@ -290,6 +464,10 @@ enum Fixtures {
         try PolicyCodec.decode(policyData(n: n, name: name, match: match, rules: rules))
     }
 
+    static func ref(_ policy: Policy, _ ruleID: String) -> RuleRef {
+        RuleRef(policyID: policy.id, policyName: policy.name, ruleID: ruleID)
+    }
+
     /// Blocks every flow of the Chrome process.
     static func blockAll() throws -> Policy { try policy(rules: [rule(id: "block-all", hosts: ["*"])]) }
 
@@ -310,12 +488,20 @@ func total(_ deltas: [FlowDelta], _ field: KeyPath<FlowStats, UInt64>) -> UInt64
     }
 }
 
+/// Sum of the audit counts per rule; the order and the split into entries are the engine's business.
+func auditTotals(_ report: FilterReport) -> [RuleRef: UInt64] {
+    report.auditCounts.reduce(into: [:]) { sums, entry in
+        let (next, overflow) = sums[entry.rule, default: 0].addingReportingOverflow(entry.count)
+        sums[entry.rule] = overflow ? .max : next
+    }
+}
+
 extension EngineRig {
     static let barrierSigningID = "com.test.barrier"
 
     /// Pending deltas without the ones the barrier flows added.
     func drain() -> [FlowDelta] {
-        engine.drainDeltas().filter { $0.key.origin.process.signingID != Self.barrierSigningID }
+        engine.drainReport().deltas.filter { $0.key.origin.process.signingID != Self.barrierSigningID }
     }
 }
 

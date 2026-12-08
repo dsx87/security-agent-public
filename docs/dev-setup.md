@@ -165,24 +165,63 @@ Checked on a macOS 15 VM with the walking skeleton. Nothing below is verified ye
 | 5 | `bytesInboundCount` for `curl -o /dev/null` of a known 10 MB file: cumulative per flow or per interval | pending — author runs on VM |
 | 6 | `remoteHostname` is set for Safari / `nscurl` flows and nil for `curl` flows | pending — author runs on VM |
 
-## M1 end-to-end check
+## NE data path (verified 2026-12-07, sa-dbg, macOS 15 guest)
 
-Run in the VM after step 5 (the app is in `/Applications`, the daemon and filter are active).
+Measured with a throwaway build. Outbound TCP to 443 with no `remoteHostname`: the new flow is paused in `handleNewFlow`, then resumed with `filterDataVerdict(withFilterInbound: false, peekInboundBytes: 0, filterOutbound: true, peekOutboundBytes: 16389)`, `shouldReport = true`, `statisticsReportFrequency = .medium`.
 
-1. In the app menu, choose **Import Policy…** and import the three files in `Examples/policies`: `block-curl-1.1.1.1.json`, `block-example-com.json` and `ask-default-block.json`. Record the Touch ID and admin prompt behaviour below.
-2. Run the script from the directory that contains `Scripts/`:
+- Resuming a paused new flow into a data verdict works. `handleOutboundData` gets the first TLS record at offset 0 (301–306 bytes for curl and openssl), not 16389 bytes: NE delivers what is available.
+- Returning `NEFilterDataVerdict(passBytes: 0, peekBytes: n)` with `n` at or below the bytes already delivered does not call again with the same bytes. NE waits for more client data. The client then waits for the server, and the flow stalls until the client times out (curl exit 28 after 10 s).
+- A data-phase pause resumed with `.allow()` completes normally (curl 302 in 1.2 s). `handle(_:report:)` still delivers statistics and `flowClosed` with byte totals (in 5250, out 563).
+- A data-phase pause resumed with `.drop()` fails fast: curl exits 35 (SSL connect error, about 1.6 s including a 1 s pause). `openssl s_client` shows CONNECTED but no "Server certificate".
+- A data-phase pause holds only while the server waits for the ClientHello. Quad9 and Google closed the connection about 10 s after connect (curl exit 35 at 12.9 s). `resumeFlow` on a closed flow is harmless: no crash, no error.
+- A new-flow pause held for 60 s survives (nc connected after 60.5 s).
+- A peeked flow that closes without sending gets `handleOutboundDataComplete(for:)`, followed by `flowClosed` with 0/0 bytes.
+- With `withFilterInbound: true` and `peekInboundBytes: 1`, `handleInboundData` fires with the server's first byte when the server speaks first (SMTP on 587), before any client data.
+
+Consequences:
+
+- The adapter asks for more data only when the ClientHello record is incomplete (`n` = record total > bytes delivered); otherwise it decides. SNI peeking needs no fallback.
+- An ask prompt raised in the data phase has about 10 s before the server drops the handshake. The answer is still cached, so the app's next attempt gets it. Known limit.
+- Peeking 1 inbound byte with the decision in `handleOutboundDataComplete(for:)` covers a peeked flow that never sends. Use no SNI in `handleInboundData`, since a TLS client always speaks first.
+
+## End-to-end check (M1 + M2A)
+
+Run in the VM after step 5 (the app is in `/Applications`, the daemon and filter are active). Both scripts need root and print `PASS`/`FAIL` per check.
+
+**From the host:** `Scripts/vm/m1-run.sh [--vm NAME]` (default `sa-dev`, must be running). It copies the four policies and `m1-check.sh` to the VM, seeds the policy store, restarts the daemon, runs `--phase pre`, reboots the VM, runs `--phase post` and prints both results. Exit 0 only if both phases exit 0. It exits 1 on a failed or timed-out phase (600 s each) or a stopped VM, and 64 on bad arguments.
+
+**By hand:**
+
+1. In the app menu, choose **Import Policy…** and import the four files in `Examples/policies`:
+   - `block-curl-1.1.1.1.json`: block curl to 1.1.1.1 (CIDR).
+   - `block-example-com.json`: block curl and nscurl to example.com (host).
+   - `ask-default-block.json`: ask for curl and nc to 1.0.0.1 and 9.9.9.9 (Quad9), default block after 5 s.
+   - `sni-block-openssl.json`: block openssl to `sni-check.example` (SNI).
+
+   Record the Touch ID and admin prompt behaviour below.
+2. Run the pre phase from the directory that contains `Scripts/`, then reboot the VM and run the post phase:
    ```sh
-   sudo Scripts/vm/m1-check.sh --yes
+   sudo Scripts/vm/m1-check.sh --yes --phase pre
+   sudo Scripts/vm/m1-check.sh --yes --phase post
    ```
-   Without `--yes` it prints the import steps and exits 64. It prints `PASS`/`FAIL` per check and exits 1 on any `FAIL`.
-   - **1:** curl to 8.8.8.8 succeeds; curl to 1.1.1.1 is blocked (CIDR rule).
-   - **2:** nscurl to example.com is blocked (host rule); curl to example.com succeeds, so the host rule does not match curl.
-   - **3:** curl to 1.0.0.1 fails at once, not by timeout (ask rule default).
-   - **4:** the daemon is disabled and SIGKILLed; it stays down, and blocking continues.
-   - **5:** the filter extension process is killed with `-9`; it must restart and stay `[activated enabled]`, and blocking continues with the daemon down. The script sends a flow to 8.8.8.8 while waiting, because the system may restart the filter only on a new flow.
-   - **6:** the daemon is re-enabled and kickstarted; it must run, and the filter must be `[activated enabled]`. The script then prints `MANUAL:`: open Protection Status and confirm all green.
+   Without `--yes --phase pre|post` the script prints the import steps and exits 64. It exits 1 on any `FAIL` and 0 otherwise. The pre phase writes its start time to `start` next to the script; the post phase reads it.
 
-   The script re-enables and kickstarts the daemon on exit, including after Ctrl-C or TERM, if check 4 disabled it.
+   Pre phase, in order:
+   - **1:** curl to 8.8.8.8 succeeds; curl to 1.1.1.1 is blocked (CIDR rule).
+   - **2:** nscurl to example.com is blocked (host rule); curl to example.com is blocked too, because the filter labels curl's flows with the name the system resolver gave.
+   - **3a:** curl to 1.0.0.1 is paused in the data phase. It waits for the 5 s timeout, then is blocked with curl exit 35. Root gets no prompt, so the rule's default applies.
+   - **3b:** nc to 1.0.0.1:443 is paused as a new flow. It waits for the 5 s timeout, then fails with a nonzero exit.
+
+     Each check 3 case must fail in 4–14 s, not at once.
+   - **7:** SNI block. `openssl s_client -servername dns.google` (control) must print `Server certificate`; `-servername sni-check.example` must not. Precondition: no browser or DoH client on the guest resolves `dns.google`. Otherwise the flow is labelled `dns.google`, never peeked, and check 7 fails.
+   - **8:** history has, since the pre phase started, a `blocked` decision for `block-1.1.1.1`, an `askTimedOutBlocked` decision for `ask-1.0.0.1` and `flow_buckets` rows. Each row set is polled for up to 5 s, because the filter drains deltas every 1 s.
+   - **4:** the daemon is booted out; it stays down, and blocking continues.
+   - **5:** the filter process is killed with `-9`; it must restart and stay `[activated enabled]`, and blocking continues with the daemon down. The script sends a flow to 8.8.8.8 while waiting, because the system may restart the filter only on a new flow.
+
+   Post phase:
+   - **6:** the daemon is running within 30 s, the filter is `[activated enabled]`, the check 8 history rows survived the reboot, and curl to 1.1.1.1 is still blocked. The script then prints `MANUAL:`: open Protection Status and confirm all green.
+
+   The script does not restore the daemon on exit (it traps INT and TERM only to exit 130). Check 4 leaves it booted out until the VM reboots.
 3. Byte totals: with the Monitor open, download a file of known size with curl and compare the Monitor's ↓ for curl with the size:
    ```sh
    curl -o "$TMPDIR/10mb.bin" <URL of a 10 MB file>
@@ -196,6 +235,16 @@ Run in the VM after step 5 (the app is in `/Applications`, the daemon and filter
 - Byte total: file size `<bytes>`, Monitor ↓ `<value>`, within 1 %: `<yes/no>`
 - Import Policy: Touch ID offered `<yes/no>`; behaviour `<describe>`
 - Admin prompts per import: `<count>`
+
+## Known limits
+
+- A peeked flow completes its TCP handshake before the decision, and the server may send data before it (see [NE data path](#ne-data-path-verified-2026-12-07-sa-dbg-macos-15-guest)).
+- SNI is sent by the client. A client that lies about its SNI can spoof an `except.hosts` entry.
+- An ask answer for an SNI-derived host covers any IP that claims that name, for 10 minutes.
+- Root flows never prompt; they get the rule's default at timeout.
+- Hostnames are not peeked just for display; a peek happens only when a rule's verdict depends on the hostname.
+- A prompt raised in the data phase has about 10 s before the server drops the handshake. The answer is cached for the next attempt.
+- Flows in the first seconds after boot pass unfiltered.
 
 ## VM checklist
 

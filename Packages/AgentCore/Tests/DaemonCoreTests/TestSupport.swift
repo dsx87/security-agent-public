@@ -3,6 +3,7 @@ import AgentIPC
 import FlowAggregation
 import PolicyEngine
 import PolicyModel
+import SQLite3
 import Testing
 
 // Nothing in this file refers to a DaemonCore symbol, so a compile error here is a test bug.
@@ -183,4 +184,122 @@ struct SeededGenerator: RandomNumberGenerator {
 extension SeededGenerator {
     mutating func int(_ range: Range<Int>) -> Int { Int.random(in: range, using: &self) }
     mutating func pick<T>(_ items: [T]) -> T { items[int(0..<items.count)] }
+}
+
+// MARK: - Ask prompts
+
+func promptID(_ n: Int) -> UUID {
+    UUID(uuidString: String(format: "%08x-0000-4000-8000-000000000000", n)) ?? UUID()
+}
+
+/// The prompt's flow belongs to `uid` (the process); `appUID` sets a different responsible-app identity.
+func askPrompt(_ n: Int, uid: UInt32 = 501, appUID: UInt32? = nil) -> AskPrompt {
+    AskPrompt(
+        id: promptID(n),
+        origin: FlowOrigin(process: processIdentity("curl", uid: uid), app: appUID.map { processIdentity("app", uid: $0) }),
+        destination: "example.com", port: 443,
+        rule: RuleRef(policyID: UUID(uuidString: testID(1)) ?? UUID(), policyName: "Alpha", ruleID: "r2"),
+        timeoutSeconds: 30, defaultAnswer: .block, openedAt: ts(1_000))
+}
+
+// MARK: - Raw SQLite access (reads and seeds the history database without HistoryStore)
+
+enum Cell: Hashable {
+    case int(Int64)
+    case real(Double)
+    case text(String)
+    case null
+}
+
+struct SQLiteTestError: Error, CustomStringConvertible {
+    let description: String
+}
+
+private func sqliteMessage(_ db: OpaquePointer?) -> String {
+    db.flatMap { sqlite3_errmsg($0) }.map { String(cString: $0) } ?? "no handle"
+}
+
+/// Opens `url` read-only, runs the literal `query` (no bound parameters) and returns every row.
+func sqlRows(_ url: URL, _ query: String) throws -> [[Cell]] {
+    var db: OpaquePointer?
+    guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+        let message = sqliteMessage(db)
+        sqlite3_close(db)
+        throw SQLiteTestError(description: "open \(url.lastPathComponent): \(message)")
+    }
+    defer { sqlite3_close(db) }
+    var statement: OpaquePointer?
+    guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else {
+        let message = sqliteMessage(db)
+        sqlite3_finalize(statement)
+        throw SQLiteTestError(description: "prepare \(query): \(message)")
+    }
+    defer { sqlite3_finalize(statement) }
+    var result: [[Cell]] = []
+    while true {
+        let step = sqlite3_step(statement)
+        if step == SQLITE_DONE { break }
+        guard step == SQLITE_ROW else { throw SQLiteTestError(description: "step \(query): \(sqliteMessage(db))") }
+        result.append((0..<sqlite3_column_count(statement)).map { column in
+            switch sqlite3_column_type(statement, column) {
+            case SQLITE_INTEGER: .int(sqlite3_column_int64(statement, column))
+            case SQLITE_FLOAT: .real(sqlite3_column_double(statement, column))
+            case SQLITE_TEXT: .text(sqlite3_column_text(statement, column).map { String(cString: $0) } ?? "")
+            default: .null
+            }
+        })
+    }
+    return result
+}
+
+/// First column of the only row.
+func sqlInt(_ url: URL, _ query: String) throws -> Int64 {
+    let rows = try sqlRows(url, query)
+    guard rows.count == 1, case .int(let value)? = rows[0].first else {
+        throw SQLiteTestError(description: "expected one integer from \(query), got \(rows)")
+    }
+    return value
+}
+
+/// Creates the database if needed and runs a literal script, closing the connection before returning.
+func sqlExec(_ url: URL, _ script: String) throws {
+    var db: OpaquePointer?
+    guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK else {
+        let message = sqliteMessage(db)
+        sqlite3_close(db)
+        throw SQLiteTestError(description: "open \(url.lastPathComponent): \(message)")
+    }
+    defer { sqlite3_close(db) }
+    guard sqlite3_exec(db, script, nil, nil, nil) == SQLITE_OK else {
+        throw SQLiteTestError(description: "exec \(script): \(sqliteMessage(db))")
+    }
+}
+
+/// Holds an exclusive lock on `url` from a second connection until `release()` (or deinit): exclusive locking mode,
+/// then one write, which makes the connection keep the lock after the write commits.
+final class SQLiteLock {
+    private var db: OpaquePointer?
+
+    init(url: URL, write: String) throws {
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
+            let message = sqliteMessage(db)
+            sqlite3_close(db)
+            db = nil
+            throw SQLiteTestError(description: "open \(url.lastPathComponent): \(message)")
+        }
+        guard sqlite3_exec(db, "PRAGMA locking_mode = EXCLUSIVE;", nil, nil, nil) == SQLITE_OK,
+              sqlite3_exec(db, write, nil, nil, nil) == SQLITE_OK
+        else {
+            let message = sqliteMessage(db)
+            release()
+            throw SQLiteTestError(description: "lock \(write): \(message)")
+        }
+    }
+
+    func release() {
+        sqlite3_close(db)
+        db = nil
+    }
+
+    deinit { sqlite3_close(db) }
 }

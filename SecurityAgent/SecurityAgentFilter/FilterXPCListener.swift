@@ -32,6 +32,8 @@ final class FilterXPCListener: NSObject, NSXPCListenerDelegate, FilterServicePro
     func register(_ reply: @escaping @Sendable (Data) -> Void) {
         let hello = FilterHello(appliedRevision: engine.appliedRevision, pid: getpid(), lastStopReason: nil)
         reply(XPCCodec.encode(XPCResponse.ok(hello)))
+        // A restarted daemon has lost the prompts that are still open here.
+        link.resendPrompts { [engine] in engine.openPrompts() }
     }
 
     /// Enforces the snapshot even when it cannot be saved; a restart then falls back to the older file.
@@ -56,12 +58,29 @@ final class FilterXPCListener: NSObject, NSXPCListenerDelegate, FilterServicePro
         filterLog.info("applied policy snapshot revision \(snapshot.revision)")
         reply(XPCCodec.encode(XPCResponse.ok(Empty())))
     }
+
+    func answerAsk(_ data: Data, reply: @escaping @Sendable (Data) -> Void) {
+        let answer: AskReply
+        do throws(XPCError) {
+            answer = try XPCCodec.decode(AskReply.self, from: data)
+        } catch {
+            filterLog.error("daemon sent a malformed ask answer")
+            reply(XPCCodec.encode(XPCResponse<Empty>.failure(error)))
+            return
+        }
+        guard engine.answer(answer) else {
+            reply(XPCCodec.encode(XPCResponse<Empty>.failure(
+                XPCError(code: .invalidInput, message: "The prompt has already closed."))))
+            return
+        }
+        reply(XPCCodec.encode(XPCResponse.ok(Empty())))
+    }
 }
 
-/// The daemon's latest connection, used for flow events back to it. Deltas wait in a capped buffer while no daemon
-/// is connected and go out ahead of the next batch once one is. All mutable state is confined to `queue`.
+/// The daemon's latest connection, used for flow events back to it. Reports wait in a capped buffer while no daemon
+/// is connected and go out ahead of the next report once one is. All mutable state is confined to `queue`.
 final class DaemonLink: @unchecked Sendable {
-    private var buffer = DeltaBuffer()
+    private var buffer = ReportBuffer()
     private let queue = DispatchQueue(label: "DaemonLink")
     private var connection: NSXPCConnection?
 
@@ -79,27 +98,45 @@ final class DaemonLink: @unchecked Sendable {
         }
     }
 
-    func send(_ batch: [FlowDelta]) {
-        queue.async { self.flush(batch) }
+    func send(_ report: FilterReport) {
+        queue.async { self.flush(report) }
+    }
+
+    /// Dropped while no daemon is connected; the prompt still times out to its default.
+    func askOpened(_ prompt: AskPrompt) {
+        queue.async { self.daemon()?.askOpened(XPCCodec.encode(prompt)) }
+    }
+
+    func askClosed(_ id: UUID) {
+        queue.async { self.daemon()?.askClosed(id.uuidString) }
+    }
+
+    /// Reads the prompts on the queue, so one that closes meanwhile reaches the daemon as opened and then closed,
+    /// never the other way round.
+    func resendPrompts(_ prompts: @escaping @Sendable () -> [AskPrompt]) {
+        queue.async {
+            guard let daemon = self.daemon() else { return }
+            for prompt in prompts() { daemon.askOpened(XPCCodec.encode(prompt)) }
+        }
     }
 
     /// Returns once the messages are queued on the connection.
-    func stopping(_ reason: String, deltas: [FlowDelta]) {
+    func stopping(_ reason: String, report: FilterReport) {
         queue.sync {
             daemon()?.filterStopping(reason)
-            flush(deltas)
+            flush(report)
         }
     }
 
     // MARK: Queue-confined
 
-    private func flush(_ batch: [FlowDelta]) {
+    private func flush(_ report: FilterReport) {
         guard let daemon = daemon() else {
-            if !batch.isEmpty { buffer.append(batch) }
+            buffer.append(report)
             return
         }
-        for buffered in buffer.takeAll() { daemon.flowDeltas(XPCCodec.encode(buffered)) }
-        if !batch.isEmpty { daemon.flowDeltas(XPCCodec.encode(batch)) }
+        for buffered in buffer.takeAll() { daemon.report(XPCCodec.encode(buffered)) }
+        if !report.isEmpty { daemon.report(XPCCodec.encode(report)) }
     }
 
     private func daemon() -> FilterEventsProtocol? {

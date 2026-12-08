@@ -8,20 +8,28 @@ final class DaemonListenerDelegate: NSObject, NSXPCListenerDelegate {
     private let commands: DaemonCommands
     private let live: LiveState
     private let link: ExtensionLink
+    private let prompts: PromptHub
+    private let history: HistoryStore?
     private let ids: AgentIdentifiers
     private let version: String
 
-    init(commands: DaemonCommands, live: LiveState, link: ExtensionLink, ids: AgentIdentifiers, version: String) {
+    init(
+        commands: DaemonCommands, live: LiveState, link: ExtensionLink, prompts: PromptHub, history: HistoryStore?,
+        ids: AgentIdentifiers, version: String
+    ) {
         self.commands = commands
         self.live = live
         self.link = link
+        self.prompts = prompts
+        self.history = history
         self.ids = ids
         self.version = version
     }
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
         let service = DaemonXPCService(
-            connection: newConnection, commands: commands, live: live, link: link, ids: ids, version: version)
+            connection: newConnection, commands: commands, live: live, link: link, prompts: prompts, history: history,
+            ids: ids, version: version)
         newConnection.exportedInterface = XPCInterfaces.daemonService()
         newConnection.exportedObject = service
         newConnection.remoteObjectInterface = XPCInterfaces.hostAppCallback()
@@ -31,15 +39,25 @@ final class DaemonListenerDelegate: NSObject, NSXPCListenerDelegate {
     }
 }
 
-/// One per host-app connection. The live subscription is confined to `queue`.
+/// One per host-app connection. The live subscription and read access are confined to `queue`; prompt pushes go
+/// through `promptQueue`, which an interactive authorization check on `queue` cannot hold up.
 final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendable {
     private weak var connection: NSXPCConnection?
     private let callerUID: UInt32
     private let commands: DaemonCommands
     private let live: LiveState
     private let link: ExtensionLink
+    private let prompts: PromptHub
+    private let promptSubscriber: AskRelay.Subscriber
+    private let history: HistoryStore?
     private let version: String
     private let queue: DispatchQueue
+    private let promptQueue: DispatchQueue
+    /// Import and delete wait here on the admin dialog, so they don't hold the connection's delivery queue and
+    /// block `answerAsk` from the same app.
+    private let adminQueue: DispatchQueue
+
+    private var access: ConnectionAccess
 
     private var timer: DispatchSourceTimer?
     private var viewer: Viewer?
@@ -51,15 +69,21 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
 
     init(
         connection: NSXPCConnection, commands: DaemonCommands, live: LiveState, link: ExtensionLink,
-        ids: AgentIdentifiers, version: String
+        prompts: PromptHub, history: HistoryStore?, ids: AgentIdentifiers, version: String
     ) {
         self.connection = connection
         callerUID = connection.effectiveUserIdentifier
         self.commands = commands
         self.live = live
         self.link = link
+        self.prompts = prompts
+        promptSubscriber = prompts.newSubscriber()
+        self.history = history
         self.version = version
         queue = DispatchQueue(label: ids.prefix + ".live-push")
+        promptQueue = DispatchQueue(label: ids.prefix + ".prompt-push")
+        adminQueue = DispatchQueue(label: ids.prefix + ".admin")
+        access = ConnectionAccess(callerUID: callerUID)
     }
 
     func status(_ reply: @escaping @Sendable (Data) -> Void) {
@@ -71,19 +95,19 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
     }
 
     func importPolicy(_ json: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
-        reply(XPCCodec.encode(commands.importPolicy(json: json, authorization: authorization)))
+        adminQueue.async { reply(XPCCodec.encode(self.commands.importPolicy(json: json, authorization: authorization))) }
     }
 
     func deletePolicy(_ id: String, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
-        reply(XPCCodec.encode(commands.deletePolicy(id: id, authorization: authorization)))
+        adminQueue.async { reply(XPCCodec.encode(self.commands.deletePolicy(id: id, authorization: authorization))) }
     }
 
     func subscribeLive(allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
-        switch commands.viewer(callerUID: callerUID, allUsers: allUsers, authorization: authorization) {
-        case .failure(let error):
-            reply(XPCCodec.encode(XPCResponse<LiveUpdate>.failure(error)))
-        case .success(let viewer):
-            queue.async {
+        queue.async {
+            switch self.access.viewer(allUsers: allUsers, authorization: authorization, commands: self.commands) {
+            case .failure(let error):
+                reply(XPCCodec.encode(XPCResponse<LiveUpdate>.failure(error)))
+            case .success(let viewer):
                 self.stopPush()
                 let full = self.live.changes(since: 0, for: viewer)
                 self.viewer = viewer
@@ -98,8 +122,89 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         queue.async { self.stopPush() }
     }
 
+    /// The app drops pushes that arrive before this reply. Pushes are queued on `promptQueue` only once the relay
+    /// knows the subscriber, so they run after this block has replied.
+    func subscribePrompts(_ reply: @escaping @Sendable (Data) -> Void) {
+        promptQueue.async {
+            let open = self.prompts.subscribe(self, as: self.promptSubscriber, uid: self.callerUID)
+            reply(XPCCodec.encode(XPCResponse.ok(open)))
+        }
+    }
+
+    /// On `promptQueue`, apart from the admin dialogs on `adminQueue`.
+    func answerAsk(_ data: Data, reply: @escaping @Sendable (Data) -> Void) {
+        promptQueue.async {
+            let answer: AskReply
+            do throws(XPCError) {
+                answer = try XPCCodec.decode(AskReply.self, from: data)
+            } catch {
+                reply(XPCCodec.encode(XPCResponse<Empty>.failure(error)))
+                return
+            }
+            // `mayAnswer` first: a prompt closing between the two checks must read as closed, not as someone else's.
+            guard self.prompts.relay.mayAnswer(answer.promptID, uid: self.callerUID) else {
+                let error = self.prompts.relay.isOpen(answer.promptID)
+                    ? XPCError(code: .notAuthorized, message: "Not authorized.")
+                    : XPCError(code: .invalidInput, message: "The prompt has already closed.")
+                reply(XPCCodec.encode(XPCResponse<Empty>.failure(error)))
+                return
+            }
+            self.link.answer(answer) { response in reply(XPCCodec.encode(response)) }
+        }
+    }
+
+    func history(_ range: String, allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        guard let range = HistoryRange(rawValue: range) else {
+            reply(XPCCodec.encode(XPCResponse<[LiveRow]>.failure(
+                XPCError(code: .invalidInput, message: "Unknown history range."))))
+            return
+        }
+        queue.async {
+            switch self.access.viewer(allUsers: allUsers, authorization: authorization, commands: self.commands) {
+            case .failure(let error):
+                reply(XPCCodec.encode(XPCResponse<[LiveRow]>.failure(error)))
+            case .success(let viewer):
+                reply(XPCCodec.encode(self.historyRows(range, for: viewer)))
+            }
+        }
+    }
+
     func connectionInvalidated() {
         queue.async { self.stopPush() }
+        promptQueue.async { self.prompts.unsubscribe(self.promptSubscriber) }
+    }
+
+    func pushAskOpened(_ prompt: Data) {
+        promptQueue.async { self.appProxy(operation: "ask prompt")?.askOpened(prompt) }
+    }
+
+    func pushAskClosed(_ id: UUID) {
+        promptQueue.async { self.appProxy(operation: "ask close")?.askClosed(id.uuidString) }
+    }
+
+    private func historyRows(_ range: HistoryRange, for viewer: Viewer) -> XPCResponse<[LiveRow]> {
+        guard let history else {
+            return .failure(XPCError(code: .unavailable, message: "History is not available."))
+        }
+        do {
+            return .ok(try history.rows(range, now: Date(), for: viewer))
+        } catch {
+            daemonLog.error("could not read history")
+            daemonLog.debug("history read failure: \(String(describing: error), privacy: .private)")
+            return .failure(XPCError(code: .unavailable, message: "History is not available."))
+        }
+    }
+
+    private func appProxy(operation: String) -> HostAppCallbackProtocol? {
+        guard let connection else { return nil }
+        let proxy = connection.remoteObjectProxyWithErrorHandler { error in
+            daemonLog.error("\(operation, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+        }
+        guard let app = proxy as? HostAppCallbackProtocol else {
+            daemonLog.error("host app proxy does not conform to HostAppCallbackProtocol")
+            return nil
+        }
+        return app
     }
 
     // MARK: Queue-confined
@@ -120,19 +225,12 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
     }
 
     private func tick() {
-        guard let viewer, let connection else { return }
+        guard let viewer, connection != nil else { return }
         ticks += 1
         let isFull = ticks % Self.fullSnapshotEveryTicks == 0
         let update = live.changes(since: isFull ? 0 : sequence, for: viewer)
         sequence = update.latest
         guard isFull || !update.rows.isEmpty else { return }
-        let proxy = connection.remoteObjectProxyWithErrorHandler { error in
-            daemonLog.error("live update failed: \(error.localizedDescription, privacy: .public)")
-        }
-        guard let app = proxy as? HostAppCallbackProtocol else {
-            daemonLog.error("host app proxy does not conform to HostAppCallbackProtocol")
-            return
-        }
-        app.liveUpdate(XPCCodec.encode(LiveUpdate(rows: update.rows, isFullSnapshot: isFull)))
+        appProxy(operation: "live update")?.liveUpdate(XPCCodec.encode(LiveUpdate(rows: update.rows, isFullSnapshot: isFull)))
     }
 }
