@@ -71,6 +71,13 @@ for file in ~/m1/*.json; do
 done
 EOF
 
+# After an extension upgrade the old version lingers until reboot, and the daemon can't reach the new one; fail
+# fast instead of timing out below.
+if g "systemextensionsctl list | grep -q 'waiting to uninstall on reboot'"; then
+    echo "error: an old filter extension is waiting to uninstall; reboot $VM, then run this again" >&2
+    exit 1
+fi
+
 echo "== Restart the daemon (it reads the store at start)"
 kicked=$(g "date '+%Y-%m-%d %H:%M:%S'")
 g "sudo launchctl kickstart -k $DAEMON"
