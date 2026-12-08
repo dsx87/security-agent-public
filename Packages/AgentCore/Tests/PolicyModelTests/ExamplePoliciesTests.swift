@@ -96,7 +96,7 @@ private func decodeExample(_ name: String) throws -> Policy {
     let n = try #require(p.networkRules.first)
     #expect(n.action == .ask)
     #expect(n.ask == AskSettings(timeoutSeconds: 5, defaultAnswer: .block))
-    #expect(n.dest.cidrs == ["1.0.0.1/32"])
+    #expect(n.dest.cidrs == ["1.0.0.1/32", "9.9.9.9/32"])
 }
 
 @Test func sniBlockOpensslPolicyBlocksOpensslBySniHostOnly() throws {

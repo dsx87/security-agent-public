@@ -195,7 +195,7 @@ Run in the VM after step 5 (the app is in `/Applications`, the daemon and filter
 1. In the app menu, choose **Import Policy…** and import the four files in `Examples/policies`:
    - `block-curl-1.1.1.1.json`: block curl to 1.1.1.1 (CIDR).
    - `block-example-com.json`: block curl and nscurl to example.com (host).
-   - `ask-default-block.json`: ask for curl and nc to 1.0.0.1, default block after 5 s.
+   - `ask-default-block.json`: ask for curl and nc to 1.0.0.1 and 9.9.9.9 (Quad9), default block after 5 s.
    - `sni-block-openssl.json`: block openssl to `sni-check.example` (SNI).
 
    Record the Touch ID and admin prompt behaviour below.

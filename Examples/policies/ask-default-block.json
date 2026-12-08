@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "id": "3c9a1f42-7d0e-4b6a-a1c5-1e1e1e1e0003",
-  "name": "M1 check: ask for curl and nc to 1.0.0.1, block by default",
+  "name": "M1 check: ask for curl and nc to 1.0.0.1 and 9.9.9.9, block by default",
   "target": { "match": [ { "path": "/usr/bin/curl" }, { "path": "/usr/bin/nc" } ] },
   "network_rules": [
     {
       "id": "ask-1.0.0.1",
-      "dest": { "cidrs": ["1.0.0.1/32"] },
+      "dest": { "cidrs": ["1.0.0.1/32", "9.9.9.9/32"] },
       "action": "ask",
       "ask": { "timeout_s": 5, "default": "block" }
     }
