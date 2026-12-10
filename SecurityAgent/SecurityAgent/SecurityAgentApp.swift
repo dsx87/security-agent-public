@@ -9,6 +9,7 @@ import SwiftUI
     private let client: DaemonClient
     private let protection: ProtectionStatus
     private let monitor: MonitorModel
+    private let policies: PoliciesModel
     private let askPanel: AskPanel
 
     init() {
@@ -21,6 +22,7 @@ import SwiftUI
         client = DaemonClient(ids: ids)
         protection = ProtectionStatus(steps: steps, client: client)
         monitor = MonitorModel(client: client)
+        policies = PoliciesModel(client: client, ids: ids)
         askPanel = AskPanel(client: client)
         // Runs at launch, not when a window or the menu is first shown.
         steps.performLaunchMaintenance()
@@ -41,8 +43,12 @@ import SwiftUI
             MonitorView(model: monitor)
         }
         .defaultLaunchBehavior(.suppressed)
+        Window("Policies", id: WindowID.policies) {
+            PoliciesView(model: policies)
+        }
+        .defaultLaunchBehavior(.suppressed)
         MenuBarExtra {
-            AppMenu(client: client, ids: ids)
+            AppMenu()
         } label: {
             MenuBarIcon(status: protection)
         }
@@ -51,6 +57,7 @@ import SwiftUI
 
 private enum WindowID {
     static let monitor = "monitor"
+    static let policies = "policies"
     static let setup = "setup"
     static let protection = "protection"
 }
@@ -76,15 +83,13 @@ private struct MenuBarIcon: View {
 }
 
 private struct AppMenu: View {
-    let client: DaemonClient
-    let ids: AgentIdentifiers
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Button("Open Monitor") { show(WindowID.monitor) }
         Button("Setup…") { show(WindowID.setup) }
         Button("Protection Status") { show(WindowID.protection) }
-        Button("Import Policy…") { Task { await PolicyImport.run(client: client, ids: ids) } }
+        Button("Policies…") { show(WindowID.policies) }
         Divider()
         Button("Quit") { NSApp.terminate(nil) }
     }
