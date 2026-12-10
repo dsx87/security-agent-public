@@ -72,6 +72,23 @@ public struct AuditCount: Codable, Sendable, Equatable {
     }
 }
 
+/// A rule's hit counters: `enforced` decisions and `audit` would-have matches.
+public struct RuleHits: Codable, Sendable, Equatable {
+    public var policyID: UUID
+    public var ruleID: String
+    public var enforced: UInt64
+    public var audit: UInt64
+    public var lastAt: Date
+
+    public init(policyID: UUID, ruleID: String, enforced: UInt64, audit: UInt64, lastAt: Date) {
+        self.policyID = policyID
+        self.ruleID = ruleID
+        self.enforced = enforced
+        self.audit = audit
+        self.lastAt = lastAt
+    }
+}
+
 /// An enforced decision on one flow (a block or an ask outcome).
 public struct DecisionEvent: Codable, Sendable, Equatable {
     public var at: Date

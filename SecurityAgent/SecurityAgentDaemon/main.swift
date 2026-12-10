@@ -78,7 +78,14 @@ let link = ExtensionLink(ids: ids, snapshots: snapshots, live: live, history: hi
 let commands = DaemonCommands(
     store: store, snapshots: snapshots, live: live, auth: auth, ids: ids,
     publish: { [link] _ in link.snapshotPublished() }, audit: auditLog ?? UnavailableAuditLog(), now: { Date() },
-    rulesChanged: { _, _ in })
+    rulesChanged: { [history] policyID, ruleIDs in
+        do {
+            try history?.forgetRuleHits(policyID: policyID, ruleIDs: ruleIDs)
+        } catch {
+            daemonLog.error("could not clear rule hits")
+            daemonLog.debug("rule hits clear failure: \(String(describing: error), privacy: .private)")
+        }
+    })
 let listenerDelegate = DaemonListenerDelegate(
     commands: commands, live: live, link: link, prompts: prompts, history: history, ids: ids, version: version)
 let listener = NSXPCListener(machServiceName: ids.daemonMachService)

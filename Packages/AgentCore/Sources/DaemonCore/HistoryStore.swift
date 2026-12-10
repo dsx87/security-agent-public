@@ -107,6 +107,33 @@ public final class HistoryStore: Sendable {
         }
     }
 
+    public func ruleHits() throws -> [RuleHits] {
+        try connection.withLock { db in
+            try db.query(
+                "SELECT policy_id, rule_id, enforced, audit, last_at FROM rule_hits ORDER BY policy_id, rule_id", []
+            ) { row -> RuleHits? in
+                guard let policyID = row.text(0).flatMap(UUID.init(uuidString:)), let ruleID = row.text(1),
+                      let enforced = row.int(2), let audit = row.int(3), let lastAt = row.real(4)
+                else { return nil }
+                return RuleHits(
+                    policyID: policyID, ruleID: ruleID, enforced: UInt64(clamping: enforced),
+                    audit: UInt64(clamping: audit), lastAt: Date(timeIntervalSince1970: lastAt))
+            }
+        }
+    }
+
+    public func forgetRuleHits(policyID: UUID, ruleIDs: [String]) throws {
+        try connection.withLock { db in
+            try db.transaction {
+                for ruleID in ruleIDs {
+                    try db.run(
+                        "DELETE FROM rule_hits WHERE policy_id = ?1 AND rule_id = ?2",
+                        [.text(policyID.uuidString), .text(ruleID)])
+                }
+            }
+        }
+    }
+
     /// Deletes buckets and decisions older than `now - retention`, then origins nothing refers to. `rule_hits` stay.
     public func prune(now: Date) throws {
         let cutoff = try unixSeconds(now) - retention

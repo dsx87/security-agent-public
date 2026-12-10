@@ -108,6 +108,9 @@ private final class Daemon: NSObject, DaemonServiceProtocol {
             reply(XPCCodec.encode(XPCResponse.ok([LiveRow(key: flowKey("h.example"), stats: flowStats(out: 1))])))
         }
     }
+    func ruleHits(_ reply: @escaping @Sendable (Data) -> Void) {
+        reply(XPCCodec.encode(XPCResponse<[RuleHits]>.ok([])))
+    }
 }
 
 /// Collects replies that the stubs deliver synchronously.

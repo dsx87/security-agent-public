@@ -181,6 +181,21 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         }
     }
 
+    func ruleHits(_ reply: @escaping @Sendable (Data) -> Void) {
+        guard let history else {
+            reply(XPCCodec.encode(XPCResponse<[RuleHits]>.ok([])))
+            return
+        }
+        do {
+            reply(XPCCodec.encode(XPCResponse.ok(try history.ruleHits())))
+        } catch {
+            daemonLog.error("could not read rule hits")
+            daemonLog.debug("rule hits read failure: \(String(describing: error), privacy: .private)")
+            reply(XPCCodec.encode(XPCResponse<[RuleHits]>.failure(
+                XPCError(code: .unavailable, message: "Rule hits are not available."))))
+        }
+    }
+
     func connectionInvalidated() {
         queue.async { self.stopPush() }
         promptQueue.async { self.prompts.unsubscribe(self.promptSubscriber) }

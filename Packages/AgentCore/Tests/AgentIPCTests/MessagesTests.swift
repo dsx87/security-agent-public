@@ -209,6 +209,52 @@ import Testing
     #expect(decodeFailure([DecisionKind].self, json("[null]"))?.code == .invalidInput)
 }
 
+// MARK: - RuleHits
+
+@Test func ruleHitsRoundTripsIncludingZeroAndMaxCounters() throws {
+    for (enforced, audit): (UInt64, UInt64) in [(0, 0), (1, 0), (0, 1), (1 << 53, (1 << 53) + 1), (.max, .max)] {
+        let original = RuleHits(
+            policyID: ruleRef(2).policyID, ruleID: "rule/Ünï 日本語 \"q\"", enforced: enforced, audit: audit,
+            lastAt: ts(1_700_000_000.25))
+        let back = try #require(roundTrip(original))
+        #expect(back == original, "enforced \(enforced) audit \(audit)")
+        #expect(back.enforced == enforced)
+        #expect(back.audit == audit)
+        #expect(back.lastAt == ts(1_700_000_000.25))
+    }
+}
+
+@Test func ruleHitsDifferingInAnyFieldAreNotEqual() {
+    let base = RuleHits(policyID: ruleRef(1).policyID, ruleID: "r1", enforced: 1, audit: 2, lastAt: ts(10))
+    #expect(base == RuleHits(policyID: ruleRef(1).policyID, ruleID: "r1", enforced: 1, audit: 2, lastAt: ts(10)))
+    #expect(base != RuleHits(policyID: ruleRef(2).policyID, ruleID: "r1", enforced: 1, audit: 2, lastAt: ts(10)))
+    #expect(base != RuleHits(policyID: ruleRef(1).policyID, ruleID: "r2", enforced: 1, audit: 2, lastAt: ts(10)))
+    #expect(base != RuleHits(policyID: ruleRef(1).policyID, ruleID: "r1", enforced: 2, audit: 2, lastAt: ts(10)))
+    #expect(base != RuleHits(policyID: ruleRef(1).policyID, ruleID: "r1", enforced: 1, audit: 3, lastAt: ts(10)))
+    #expect(base != RuleHits(policyID: ruleRef(1).policyID, ruleID: "r1", enforced: 1, audit: 2, lastAt: ts(11)))
+}
+
+@Test func ruleHitsArrayRoundTripsInOrder() throws {
+    let list = [
+        RuleHits(policyID: ruleRef(1).policyID, ruleID: "b", enforced: 1, audit: 0, lastAt: ts(5)),
+        RuleHits(policyID: ruleRef(1).policyID, ruleID: "a", enforced: 0, audit: 3, lastAt: ts(4)),
+    ]
+    #expect(try #require(roundTrip(list)) == list)
+    #expect(try #require(roundTrip([RuleHits]())) == [])
+}
+
+@Test func malformedRuleHitsFailToDecode() throws {
+    let valid = try #require(String(
+        data: XPCCodec.encode(RuleHits(policyID: ruleRef().policyID, ruleID: "r1", enforced: 1, audit: 2, lastAt: ts(3))),
+        encoding: .utf8))
+    #expect(decodeFailure(RuleHits.self, json(valid)) == nil)
+    for text in ["{}", "[]", "null", "42"] {
+        #expect(decodeFailure(RuleHits.self, json(text))?.code == .invalidInput, "\(text)")
+    }
+    #expect(decodeFailure(RuleHits.self, json(valid.replacingOccurrences(of: "\"enforced\"", with: "\"enforcedX\"")))?.code == .invalidInput)
+    #expect(decodeFailure(RuleHits.self, json(valid.replacingOccurrences(of: "\"enforced\":1", with: "\"enforced\":-1")))?.code == .invalidInput)
+}
+
 // MARK: - AuditCount
 
 @Test func auditCountRoundTripsIncludingZeroAndMax() throws {
