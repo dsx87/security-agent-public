@@ -81,6 +81,9 @@ private final class Daemon: NSObject, DaemonServiceProtocol {
     func deletePolicy(_ id: String, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
         reply(XPCCodec.encode(XPCResponse<Empty>.ok(Empty())))
     }
+    func editPolicy(_ data: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        reply(XPCCodec.encode(XPCResponse<Policy>.failure(XPCError(code: .invalidInput, message: "bad edit"))))
+    }
     func subscribeLive(allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
         live.append((allUsers, authorization))
         reply(XPCCodec.encode(XPCResponse.ok(LiveUpdate(rows: [], isFullSnapshot: true))))

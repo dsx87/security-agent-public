@@ -139,6 +139,25 @@ public struct AskReply: Codable, Sendable, Equatable {
     }
 }
 
+/// One change to a stored policy, sent to `editPolicy`.
+public enum PolicyEdit: Codable, Sendable, Equatable {
+    case setEnabled(policy: UUID, enabled: Bool)
+    /// Network rules only; file rules must stay audit.
+    case setRuleAudit(policy: UUID, rule: String, audit: Bool)
+    /// From either rule list.
+    case deleteRule(policy: UUID, rule: String)
+    case addNetworkRule(policy: UUID, rule: NetworkRule)
+    /// Rejected when a policy with this id exists.
+    case createPolicy(Policy)
+
+    public var policyID: UUID {
+        switch self {
+        case .setEnabled(let id, _), .setRuleAudit(let id, _, _), .deleteRule(let id, _), .addNetworkRule(let id, _): id
+        case .createPolicy(let policy): policy.id
+        }
+    }
+}
+
 public enum HistoryRange: String, Codable, Sendable, CaseIterable {
     case fiveMinutes = "5m", oneHour = "1h", day = "24h"
 

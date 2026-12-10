@@ -536,3 +536,85 @@ import Testing
     }
     #expect(decodeFailure([HistoryRange].self, json("[300]"))?.code == .invalidInput)
 }
+
+// MARK: - PolicyEdit
+
+private let editPolicyID = UUID(uuidString: "6f1c2e0a-5b3d-4e7a-9c11-2a8b7d4f0e33") ?? UUID()
+
+private func editRule(id: String = "n1", audit: Bool = false) -> NetworkRule {
+    NetworkRule(
+        id: id, dest: Destination(hosts: ["*.tracker.example"], cidrs: ["10.0.0.0/8"], ports: [80, 443], transport: .tcp),
+        except: DestinationException(hosts: ["ok.tracker.example"], ports: [8080]), direction: .any, action: .ask,
+        ask: AskSettings(timeoutSeconds: 30, defaultAnswer: .allow), audit: audit)
+}
+
+private func everyPolicyEdit() throws -> [PolicyEdit] {
+    var edits: [PolicyEdit] = []
+    for flag in [true, false] {
+        edits.append(.setEnabled(policy: editPolicyID, enabled: flag))
+        edits.append(.setRuleAudit(policy: editPolicyID, rule: "r2", audit: flag))
+        edits.append(.addNetworkRule(policy: editPolicyID, rule: editRule(audit: flag)))
+    }
+    edits.append(.deleteRule(policy: editPolicyID, rule: "r1"))
+    edits.append(.deleteRule(policy: editPolicyID, rule: "Ünïcödé \"rule\" 😀"))
+    edits.append(.createPolicy(try makePolicy()))
+    return edits
+}
+
+@Test func policyEditRoundTripsEveryCase() throws {
+    for edit in try everyPolicyEdit() {
+        #expect(try #require(roundTrip(edit)) == edit, "\(edit)")
+    }
+}
+
+@Test func policyEditCasesDifferingInAnyFieldAreNotEqual() throws {
+    let other = UUID(uuidString: "11111111-1111-4111-8111-111111111111") ?? UUID()
+    #expect(PolicyEdit.setEnabled(policy: editPolicyID, enabled: true) != .setEnabled(policy: editPolicyID, enabled: false))
+    #expect(PolicyEdit.setEnabled(policy: editPolicyID, enabled: true) != .setEnabled(policy: other, enabled: true))
+    #expect(
+        PolicyEdit.setRuleAudit(policy: editPolicyID, rule: "r2", audit: true)
+            != .setRuleAudit(policy: editPolicyID, rule: "r3", audit: true))
+    #expect(PolicyEdit.deleteRule(policy: editPolicyID, rule: "r2") != .deleteRule(policy: editPolicyID, rule: "r3"))
+    #expect(
+        PolicyEdit.addNetworkRule(policy: editPolicyID, rule: editRule(id: "a"))
+            != .addNetworkRule(policy: editPolicyID, rule: editRule(id: "b")))
+    #expect(PolicyEdit.createPolicy(try makePolicy(revision: 1)) != .createPolicy(try makePolicy(revision: 2)))
+}
+
+@Test func policyEditKeepsTheRuleCompletelyThroughARoundTrip() throws {
+    let rule = editRule()
+    guard case .addNetworkRule(let id, let back)? = roundTrip(PolicyEdit.addNetworkRule(policy: editPolicyID, rule: rule)) else {
+        Issue.record("expected addNetworkRule")
+        return
+    }
+    #expect(id == editPolicyID)
+    #expect(back == rule)
+    #expect(back.ask == AskSettings(timeoutSeconds: 30, defaultAnswer: .allow))
+    #expect(back.except == DestinationException(hosts: ["ok.tracker.example"], ports: [8080]))
+    #expect(back.direction == .any)
+}
+
+@Test func policyEditPolicyIDNamesTheTargetedPolicyForEveryCase() throws {
+    for edit in try everyPolicyEdit() {
+        if case .createPolicy(let policy) = edit {
+            #expect(edit.policyID == policy.id)
+        } else {
+            #expect(edit.policyID == editPolicyID, "\(edit)")
+        }
+    }
+    let created = try makePolicy(id: "22222222-2222-4222-8222-222222222222")
+    #expect(PolicyEdit.createPolicy(created).policyID == UUID(uuidString: "22222222-2222-4222-8222-222222222222"))
+}
+
+@Test func policyEditThatIsNotAnEditFailsToDecode() {
+    for text in ["", "null", "[]", "{}", "\"setEnabled\"", "42", #"{"setEnabled":{}}"#, #"{"noSuchCase":{}}"#, "not json"] {
+        #expect(decodeFailure(PolicyEdit.self, json(text))?.code == .invalidInput, "\(text)")
+    }
+}
+
+@Test func policyEditWithAMalformedPolicyIdFailsToDecode() throws {
+    let data = XPCCodec.encode(PolicyEdit.setEnabled(policy: editPolicyID, enabled: true))
+    let text = String(decoding: data, as: UTF8.self).replacingOccurrences(of: editPolicyID.uuidString, with: "not-a-uuid")
+    #expect(text != String(decoding: data, as: UTF8.self), "the id is present in the encoding")
+    #expect(decodeFailure(PolicyEdit.self, json(text))?.code == .invalidInput)
+}

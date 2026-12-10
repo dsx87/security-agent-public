@@ -19,14 +19,14 @@ final class SystemAuthorizationChecker: AuthorizationChecking {
         })
     }
 
-    func isAuthorized(externalForm: Data, right: String) -> Bool {
+    func authorize(externalForm: Data, right: String) -> AuthorizationGrant? {
         guard definedRights.contains(right),
               externalForm.count == MemoryLayout<AuthorizationExternalForm>.size
-        else { return false }
+        else { return nil }
         var form = AuthorizationExternalForm()
         withUnsafeMutableBytes(of: &form) { _ = externalForm.copyBytes(to: $0) }
         var authRef: AuthorizationRef?
-        guard AuthorizationCreateFromExternalForm(&form, &authRef) == errAuthorizationSuccess, let authRef else { return false }
+        guard AuthorizationCreateFromExternalForm(&form, &authRef) == errAuthorizationSuccess, let authRef else { return nil }
         // The credential belongs to the client; destroying rights here would revoke it.
         defer { AuthorizationFree(authRef, []) }
         let status = right.withCString { name in
@@ -36,7 +36,26 @@ final class SystemAuthorizationChecker: AuthorizationChecking {
                 return AuthorizationCopyRights(authRef, &rights, nil, [.extendRights, .interactionAllowed], nil)
             }
         }
-        return status == errAuthorizationSuccess
+        guard status == errAuthorizationSuccess else { return nil }
+        // Only after CopyRights succeeded: on Cancel, CopyInfo still returns a name (docs/dev-setup.md).
+        return AuthorizationGrant(authenticatedAs: Self.username(authRef))
+    }
+
+    /// The user who authenticated the rights, if the system reports one.
+    private static func username(_ authRef: AuthorizationRef) -> String? {
+        var info: UnsafeMutablePointer<AuthorizationItemSet>?
+        let status = AuthorizationCopyInfo(authRef, kAuthorizationEnvironmentUsername, &info)
+        guard let info else { return nil }
+        defer { AuthorizationFreeItemSet(info) }
+        guard status == errAuthorizationSuccess, let items = info.pointee.items else { return nil }
+        for item in UnsafeBufferPointer(start: items, count: Int(info.pointee.count))
+        where String(cString: item.name) == kAuthorizationEnvironmentUsername {
+            guard let value = item.value, item.valueLength > 0 else { return nil }
+            let bytes = UnsafeRawBufferPointer(start: value, count: item.valueLength)
+            let name = String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+            return name.isEmpty ? nil : name
+        }
+        return nil
     }
 
     /// Always overwrites: `config.add.` allows any user, so an existing definition may have been planted as `allow`.

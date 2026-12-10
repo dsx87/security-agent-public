@@ -15,13 +15,15 @@ private func code(_ result: Result<Viewer, XPCError>) -> XPCError.Code? {
 private final class FormGatedAuthorization: AuthorizationChecking, Sendable {
     let accepted: Data
     init(accepted: Data) { self.accepted = accepted }
-    func isAuthorized(externalForm: Data, right: String) -> Bool { externalForm == accepted && right == ids.readAllRight }
+    func authorize(externalForm: Data, right: String) -> AuthorizationGrant? {
+        externalForm == accepted && right == ids.readAllRight ? AuthorizationGrant(authenticatedAs: nil) : nil
+    }
 }
 
 private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> DaemonCommands {
     DaemonCommands(
         store: try PolicyStore(directory: dir.url), snapshots: SnapshotState(), live: LiveState(), auth: auth, ids: ids,
-        publish: { _ in })
+        publish: { _ in }, audit: RecordedAudit(), now: { Date() }, rulesChanged: { _, _ in })
 }
 
 // MARK: - Own user
@@ -29,7 +31,7 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
 @Test func ownUIDNeedsNoAuthorization() throws {
     let h = try Harness(modify: false, readAll: false)
     defer { h.dir.remove() }
-    var access = ConnectionAccess(callerUID: 501)
+    var access = ConnectionAccess(caller: caller(501))
     #expect(access.viewer(allUsers: false, authorization: Data(), commands: h.commands) == .success(.user(501)))
     #expect(access.viewer(allUsers: false, authorization: authForm, commands: h.commands) == .success(.user(501)))
     #expect(h.auth.calls.isEmpty)
@@ -38,7 +40,7 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
 @Test func ownScopeIsTheCallersUIDForRootToo() throws {
     let h = try Harness()
     defer { h.dir.remove() }
-    var root = ConnectionAccess(callerUID: 0)
+    var root = ConnectionAccess(caller: caller(0))
     #expect(root.viewer(allUsers: false, authorization: Data(), commands: h.commands) == .success(.user(0)))
     #expect(h.auth.calls.isEmpty)
 }
@@ -46,9 +48,9 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
 @Test func ownScopeNeverBecomesAdminEvenWithAGrantElsewhere() throws {
     let h = try Harness()
     defer { h.dir.remove() }
-    var other = ConnectionAccess(callerUID: 502)
+    var other = ConnectionAccess(caller: caller(502))
     _ = other.viewer(allUsers: true, authorization: authForm, commands: h.commands)
-    var access = ConnectionAccess(callerUID: 501)
+    var access = ConnectionAccess(caller: caller(501))
     #expect(access.viewer(allUsers: false, authorization: authForm, commands: h.commands) == .success(.user(501)))
 }
 
@@ -57,7 +59,7 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
 @Test func allUsersChecksTheReadAllRightAndReturnsAdmin() throws {
     let h = try Harness(modify: false, readAll: true)
     defer { h.dir.remove() }
-    var access = ConnectionAccess(callerUID: 501)
+    var access = ConnectionAccess(caller: caller(501))
     #expect(access.viewer(allUsers: true, authorization: authForm, commands: h.commands) == .success(.admin))
     #expect(h.auth.calls == [FakeAuthorization.Call(externalForm: authForm, right: ids.readAllRight)])
 }
@@ -65,7 +67,7 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
 @Test func allUsersChecksOnceThenReusesGrant() throws {
     let h = try Harness()
     defer { h.dir.remove() }
-    var access = ConnectionAccess(callerUID: 501)
+    var access = ConnectionAccess(caller: caller(501))
     #expect(access.viewer(allUsers: true, authorization: authForm, commands: h.commands) == .success(.admin))
     #expect(access.viewer(allUsers: true, authorization: Data(), commands: h.commands) == .success(.admin))
     #expect(h.auth.calls.count == 1)
@@ -76,7 +78,7 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
 @Test func heldGrantIgnoresAuthorizationData() throws {
     let h = try Harness()
     defer { h.dir.remove() }
-    var access = ConnectionAccess(callerUID: 501)
+    var access = ConnectionAccess(caller: caller(501))
     _ = access.viewer(allUsers: true, authorization: authForm, commands: h.commands)
     h.auth.clearCalls()
     for form in [otherForm, Data(), Data(repeating: 0xFF, count: 5_000), authForm] {
@@ -88,7 +90,7 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
 @Test func heldGrantSurvivesTheCheckerRefusingLater() throws {
     let h = try Harness()
     defer { h.dir.remove() }
-    var access = ConnectionAccess(callerUID: 501)
+    var access = ConnectionAccess(caller: caller(501))
     _ = access.viewer(allUsers: true, authorization: authForm, commands: h.commands)
     h.auth.setGranted([])
     #expect(access.viewer(allUsers: true, authorization: otherForm, commands: h.commands) == .success(.admin))
@@ -98,10 +100,10 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
 @Test func grantBelongsToOneConnection() throws {
     let h = try Harness()
     defer { h.dir.remove() }
-    var first = ConnectionAccess(callerUID: 501)
+    var first = ConnectionAccess(caller: caller(501))
     _ = first.viewer(allUsers: true, authorization: authForm, commands: h.commands)
     h.auth.setGranted([])
-    var second = ConnectionAccess(callerUID: 501)
+    var second = ConnectionAccess(caller: caller(501))
     #expect(code(second.viewer(allUsers: true, authorization: Data(), commands: h.commands)) == notAuthorized)
     #expect(h.auth.calls.count == 2)
 }
@@ -109,7 +111,7 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
 @Test func copyingAConnectionAccessDoesNotShareLaterGrants() throws {
     let h = try Harness()
     defer { h.dir.remove() }
-    var access = ConnectionAccess(callerUID: 501)
+    var access = ConnectionAccess(caller: caller(501))
     let before = access
     _ = access.viewer(allUsers: true, authorization: authForm, commands: h.commands)
     h.auth.setGranted([])
@@ -120,7 +122,7 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
 @Test func theGrantIsForTheCallerWhoAuthorizedItsUIDIsKept() throws {
     let h = try Harness()
     defer { h.dir.remove() }
-    var access = ConnectionAccess(callerUID: 777)
+    var access = ConnectionAccess(caller: caller(777))
     _ = access.viewer(allUsers: true, authorization: authForm, commands: h.commands)
     #expect(access.viewer(allUsers: false, authorization: Data(), commands: h.commands) == .success(.user(777)))
 }
@@ -130,7 +132,7 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
 @Test func deniedAllUsersIsNotRemembered() throws {
     let h = try Harness(modify: false, readAll: false)
     defer { h.dir.remove() }
-    var access = ConnectionAccess(callerUID: 501)
+    var access = ConnectionAccess(caller: caller(501))
     #expect(code(access.viewer(allUsers: true, authorization: authForm, commands: h.commands)) == notAuthorized)
     #expect(code(access.viewer(allUsers: true, authorization: Data(), commands: h.commands)) == notAuthorized)
     #expect(h.auth.calls.count == 2)
@@ -143,7 +145,7 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
     let dir = try TempDir()
     defer { dir.remove() }
     let cmds = try commands(auth: FormGatedAuthorization(accepted: authForm), dir: dir)
-    var access = ConnectionAccess(callerUID: 501)
+    var access = ConnectionAccess(caller: caller(501))
     #expect(code(access.viewer(allUsers: true, authorization: Data(), commands: cmds)) == notAuthorized)
     #expect(code(access.viewer(allUsers: true, authorization: Data(), commands: cmds)) == notAuthorized)
 }
@@ -151,7 +153,7 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
 @Test func deniedCallAfterAGrantedOneStillKeepsTheGrant() throws {
     let h = try Harness()
     defer { h.dir.remove() }
-    var access = ConnectionAccess(callerUID: 501)
+    var access = ConnectionAccess(caller: caller(501))
     _ = access.viewer(allUsers: true, authorization: authForm, commands: h.commands)
     h.auth.setGranted([])
     #expect(access.viewer(allUsers: true, authorization: Data(), commands: h.commands) == .success(.admin))
@@ -161,10 +163,58 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
 @Test func deniedForAModifyOnlyRightIsNotRemembered() throws {
     let h = try Harness(modify: true, readAll: false)
     defer { h.dir.remove() }
-    var access = ConnectionAccess(callerUID: 501)
+    var access = ConnectionAccess(caller: caller(501))
     #expect(code(access.viewer(allUsers: true, authorization: authForm, commands: h.commands)) == notAuthorized)
     #expect(code(access.viewer(allUsers: true, authorization: Data(), commands: h.commands)) == notAuthorized)
     #expect(h.auth.rightsAsked == [ids.readAllRight, ids.readAllRight])
+}
+
+@Test func deniedAllUsersThroughAConnectionIsRecordedOncePerWindow() throws {
+    let h = try Harness(modify: false, readAll: false)
+    defer { h.dir.remove() }
+    var access = ConnectionAccess(caller: AuditActor(uid: 501, name: "alice", authenticatedAs: "mallory"))
+    for _ in 0..<3 {
+        #expect(code(access.viewer(allUsers: true, authorization: authForm, commands: h.commands)) == notAuthorized)
+    }
+    let entries = h.audit.entries
+    #expect(entries.count == 1)
+    #expect(entries.first?.draft.result == .denied)
+    #expect(entries.first?.draft.action == "readAllActivity")
+    #expect(entries.first?.draft.target == nil)
+    #expect(entries.first?.draft.detail == Data("{}".utf8))
+    #expect(entries.first?.draft.actor == AuditActor(uid: 501, name: "alice", authenticatedAs: nil))
+
+    h.clock.advance(by: 60)
+    #expect(code(access.viewer(allUsers: true, authorization: authForm, commands: h.commands)) == notAuthorized)
+    #expect(h.audit.entries.count == 2)
+}
+
+@Test func emptyDataProbeThroughAConnectionRecordsNothing() throws {
+    let h = try Harness(modify: false, readAll: false)
+    defer { h.dir.remove() }
+    var access = ConnectionAccess(caller: caller(501))
+    #expect(code(access.viewer(allUsers: true, authorization: Data(), commands: h.commands)) == notAuthorized)
+    #expect(h.audit.entries.isEmpty)
+    #expect(code(access.viewer(allUsers: true, authorization: authForm, commands: h.commands)) == notAuthorized)
+    #expect(h.audit.entries.count == 1)
+}
+
+@Test func connectionWithoutACallerUIDIsNeverAuthorizedAndNeverAsksTheChecker() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    var access = ConnectionAccess(caller: AuditActor(uid: nil, name: nil, authenticatedAs: nil))
+    #expect(code(access.viewer(allUsers: false, authorization: authForm, commands: h.commands)) == notAuthorized)
+    #expect(code(access.viewer(allUsers: true, authorization: authForm, commands: h.commands)) == notAuthorized)
+    #expect(h.auth.calls.isEmpty)
+    #expect(h.audit.entries.isEmpty)
+}
+
+@Test func grantedAllUsersWritesNoAuditEntry() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    var access = ConnectionAccess(caller: caller(501))
+    #expect(access.viewer(allUsers: true, authorization: authForm, commands: h.commands) == .success(.admin))
+    #expect(h.audit.entries.isEmpty)
 }
 
 // MARK: - Dropping the grant
@@ -172,7 +222,7 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
 @Test func grantIsDroppedWhenScopeReturnsToOwnUser() throws {
     let h = try Harness()
     defer { h.dir.remove() }
-    var access = ConnectionAccess(callerUID: 501)
+    var access = ConnectionAccess(caller: caller(501))
     _ = access.viewer(allUsers: true, authorization: authForm, commands: h.commands)
     #expect(access.viewer(allUsers: false, authorization: Data(), commands: h.commands) == .success(.user(501)))
     h.auth.setGranted([])
@@ -182,7 +232,7 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
 @Test func afterTheGrantIsDroppedAllUsersAsksTheCheckerAgain() throws {
     let h = try Harness()
     defer { h.dir.remove() }
-    var access = ConnectionAccess(callerUID: 501)
+    var access = ConnectionAccess(caller: caller(501))
     _ = access.viewer(allUsers: true, authorization: authForm, commands: h.commands)
     _ = access.viewer(allUsers: false, authorization: Data(), commands: h.commands)
     #expect(access.viewer(allUsers: true, authorization: otherForm, commands: h.commands) == .success(.admin))
@@ -196,7 +246,7 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
     let dir = try TempDir()
     defer { dir.remove() }
     let cmds = try commands(auth: FormGatedAuthorization(accepted: authForm), dir: dir)
-    var access = ConnectionAccess(callerUID: 501)
+    var access = ConnectionAccess(caller: caller(501))
     #expect(access.viewer(allUsers: true, authorization: authForm, commands: cmds) == .success(.admin))
     #expect(access.viewer(allUsers: true, authorization: Data(), commands: cmds) == .success(.admin))
     #expect(access.viewer(allUsers: false, authorization: Data(), commands: cmds) == .success(.user(501)))
@@ -207,7 +257,7 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
 @Test func ownScopeCallDropsTheGrantEvenWhenItCarriesAuthorizationData() throws {
     let h = try Harness()
     defer { h.dir.remove() }
-    var access = ConnectionAccess(callerUID: 501)
+    var access = ConnectionAccess(caller: caller(501))
     _ = access.viewer(allUsers: true, authorization: authForm, commands: h.commands)
     _ = access.viewer(allUsers: false, authorization: authForm, commands: h.commands)
     h.auth.setGranted([])
@@ -217,7 +267,7 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
 @Test func grantCanBeEarnedAgainAfterBeingDropped() throws {
     let h = try Harness()
     defer { h.dir.remove() }
-    var access = ConnectionAccess(callerUID: 501)
+    var access = ConnectionAccess(caller: caller(501))
     for _ in 0..<3 {
         #expect(access.viewer(allUsers: true, authorization: authForm, commands: h.commands) == .success(.admin))
         #expect(access.viewer(allUsers: true, authorization: Data(), commands: h.commands) == .success(.admin))
@@ -234,7 +284,7 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
         let h = try Harness()
         defer { h.dir.remove() }
         var rng = SeededGenerator(seed: seed &+ UInt64(run))
-        var access = ConnectionAccess(callerUID: 501)
+        var access = ConnectionAccess(caller: caller(501))
         var held = false
         var checkerGrants = true
         var expectedChecks = 0

@@ -44,6 +44,7 @@ final class DaemonListenerDelegate: NSObject, NSXPCListenerDelegate {
 final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendable {
     private weak var connection: NSXPCConnection?
     private let callerUID: UInt32
+    private let caller: AuditActor
     private let commands: DaemonCommands
     private let live: LiveState
     private let link: ExtensionLink
@@ -53,7 +54,7 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
     private let version: String
     private let queue: DispatchQueue
     private let promptQueue: DispatchQueue
-    /// Import and delete wait here on the admin dialog, so they don't hold the connection's delivery queue and
+    /// Import, delete and edit wait here on the admin dialog, so they don't hold the connection's delivery queue and
     /// block `answerAsk` from the same app.
     private let adminQueue: DispatchQueue
 
@@ -73,6 +74,7 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
     ) {
         self.connection = connection
         callerUID = connection.effectiveUserIdentifier
+        caller = AuditActor(uid: callerUID, name: Self.userName(callerUID), authenticatedAs: nil)
         self.commands = commands
         self.live = live
         self.link = link
@@ -83,7 +85,7 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         queue = DispatchQueue(label: ids.prefix + ".live-push")
         promptQueue = DispatchQueue(label: ids.prefix + ".prompt-push")
         adminQueue = DispatchQueue(label: ids.prefix + ".admin")
-        access = ConnectionAccess(callerUID: callerUID)
+        access = ConnectionAccess(caller: caller)
     }
 
     func status(_ reply: @escaping @Sendable (Data) -> Void) {
@@ -95,11 +97,21 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
     }
 
     func importPolicy(_ json: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
-        adminQueue.async { reply(XPCCodec.encode(self.commands.importPolicy(json: json, authorization: authorization))) }
+        adminQueue.async {
+            reply(XPCCodec.encode(self.commands.importPolicy(json: json, authorization: authorization, caller: self.caller)))
+        }
     }
 
     func deletePolicy(_ id: String, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
-        adminQueue.async { reply(XPCCodec.encode(self.commands.deletePolicy(id: id, authorization: authorization))) }
+        adminQueue.async {
+            reply(XPCCodec.encode(self.commands.deletePolicy(id: id, authorization: authorization, caller: self.caller)))
+        }
+    }
+
+    func editPolicy(_ data: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        adminQueue.async {
+            reply(XPCCodec.encode(self.commands.editPolicy(data, authorization: authorization, caller: self.caller)))
+        }
     }
 
     func subscribeLive(allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
@@ -192,6 +204,19 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
             daemonLog.error("could not read history")
             daemonLog.debug("history read failure: \(String(describing: error), privacy: .private)")
             return .failure(XPCError(code: .unavailable, message: "History is not available."))
+        }
+    }
+
+    private static func userName(_ uid: uid_t) -> String? {
+        var entry = passwd()
+        var result: UnsafeMutablePointer<passwd>?
+        var buffer = [CChar](repeating: 0, count: max(sysconf(_SC_GETPW_R_SIZE_MAX), 1024))
+        // `entry`'s strings point into `buffer`, so they are read while the buffer is pinned.
+        return buffer.withUnsafeMutableBufferPointer { storage in
+            guard getpwuid_r(uid, &entry, storage.baseAddress, storage.count, &result) == 0, result != nil,
+                  let name = entry.pw_name
+            else { return nil }
+            return String(cString: name)
         }
     }
 

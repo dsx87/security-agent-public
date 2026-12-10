@@ -42,21 +42,34 @@ do {
     history = nil
 }
 
-let pruneTimer = history.map { history in
-    let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-    timer.schedule(deadline: .now(), repeating: .seconds(600))
-    // @Sendable: top-level code is main-actor isolated, but this runs on a utility queue.
-    timer.setEventHandler { @Sendable in
-        do {
-            try history.prune(now: Date())
-        } catch {
-            daemonLog.error("could not prune history")
-            daemonLog.debug("history prune failure: \(String(describing: error), privacy: .private)")
-        }
-    }
-    timer.activate()
-    return timer
+let auditLog: AuditLog?
+do {
+    auditLog = try AuditLog(url: stateDirectory.appendingPathComponent("audit.sqlite"))
+} catch {
+    daemonLog.fault("could not open the audit log; every policy change will fail")
+    daemonLog.debug("audit log open failure: \(String(describing: error), privacy: .private)")
+    auditLog = nil
 }
+
+let pruneTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+pruneTimer.schedule(deadline: .now(), repeating: .seconds(600))
+// @Sendable: top-level code is main-actor isolated, but this runs on a utility queue.
+pruneTimer.setEventHandler { @Sendable [history, auditLog] in
+    let now = Date()
+    do {
+        try history?.prune(now: now)
+    } catch {
+        daemonLog.error("could not prune history")
+        daemonLog.debug("history prune failure: \(String(describing: error), privacy: .private)")
+    }
+    do {
+        try auditLog?.prune(now: now)
+    } catch {
+        daemonLog.error("could not prune the audit log")
+        daemonLog.debug("audit log prune failure: \(String(describing: error), privacy: .private)")
+    }
+}
+pruneTimer.activate()
 
 let live = LiveState()
 let prompts = PromptHub()
@@ -64,7 +77,8 @@ let auth = SystemAuthorizationChecker(ids: ids)
 let link = ExtensionLink(ids: ids, snapshots: snapshots, live: live, history: history, prompts: prompts)
 let commands = DaemonCommands(
     store: store, snapshots: snapshots, live: live, auth: auth, ids: ids,
-    publish: { [link] _ in link.snapshotPublished() })
+    publish: { [link] _ in link.snapshotPublished() }, audit: auditLog ?? UnavailableAuditLog(), now: { Date() },
+    rulesChanged: { _, _ in })
 let listenerDelegate = DaemonListenerDelegate(
     commands: commands, live: live, link: link, prompts: prompts, history: history, ids: ids, version: version)
 let listener = NSXPCListener(machServiceName: ids.daemonMachService)
