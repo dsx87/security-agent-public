@@ -184,6 +184,22 @@ Consequences:
 - An ask prompt raised in the data phase has about 10 s before the server drops the handshake. The answer is still cached, so the app's next attempt gets it. Known limit.
 - Peeking 1 inbound byte with the decision in `handleOutboundDataComplete(for:)` covers a peeked flow that never sends. Use no SNI in `handleInboundData`, since a TLS client always speaks first.
 
+## Authorization facts (verified 2026-12-10, sa-dbg, macOS 15 guest)
+
+Measured with a throwaway daemon build. It logged the result of `AuthorizationCopyInfo(authRef, kAuthorizationEnvironmentUsername, &info)` after `AuthorizationCopyRights` with `.interactionAllowed` on `com.igorpivnyk.SecurityAgent.modify-protection`. The app only pre-authorizes without UI and sends the external form; the daemon shows the admin prompt (`SecurityAgent/SecurityAgentDaemon/SystemAuthorizationChecker.swift`, `SecurityAgent/SecurityAgent/Services/AuthorizationClient.swift`).
+
+| Case | CopyRights | CopyInfo `username` |
+|---|---|---|
+| Admin `admin` approves with own password | 0 (`errAuthorizationSuccess`) | `admin` |
+| Standard `std` (uid 502, console user) approves with the admin's name and password | 0 | `admin` |
+| Cancel on the prompt | -60006 (`errAuthorizationCanceled`) | `admin` (still succeeds) |
+
+- A Cancel is a daemon-side denial. Read the name only when CopyRights succeeded.
+- `username` is the authenticating admin, not the caller. The caller's UID still comes from the XPC audit token.
+- Touch ID: not offered in the VM, not tested.
+
+Consequence for M2 Part B1: the audit entry records the caller's UID and name (audit token + `getpwuid_r`), plus `authenticated_as` from CopyInfo, taken only on success.
+
 ## End-to-end check (M1 + M2A)
 
 Run in the VM after step 5 (the app is in `/Applications`, the daemon and filter are active). Both scripts need root and print `PASS`/`FAIL` per check.
