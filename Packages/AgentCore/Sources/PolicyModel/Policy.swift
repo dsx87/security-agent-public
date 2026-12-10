@@ -20,6 +20,21 @@ public struct Policy: Codable, Sendable, Equatable {
         case networkRules = "network_rules"
     }
 
+    public init(
+        schemaVersion: Int = 1, id: UUID, name: String, revision: Int = 1, enabled: Bool = true,
+        acknowledgePlatform: Bool = false, target: Target, fileRules: [FileRule] = [], networkRules: [NetworkRule] = []
+    ) {
+        self.schemaVersion = schemaVersion
+        self.id = id
+        self.name = name
+        self.revision = revision
+        self.enabled = enabled
+        self.acknowledgePlatform = acknowledgePlatform
+        self.target = target
+        self.fileRules = fileRules
+        self.networkRules = networkRules
+    }
+
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         try self.init(
@@ -47,6 +62,10 @@ public struct Policy: Codable, Sendable, Equatable {
 
 public struct Target: Codable, Sendable, Equatable {
     public var match: [TargetMatch]
+
+    public init(match: [TargetMatch]) {
+        self.match = match
+    }
 }
 
 public enum TargetMatch: Codable, Sendable, Equatable {

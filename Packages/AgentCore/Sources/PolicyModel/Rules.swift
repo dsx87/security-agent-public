@@ -55,6 +55,13 @@ public struct Destination: Codable, Sendable, Equatable {
         case transport = "protocol"
     }
 
+    public init(hosts: [String] = [], cidrs: [String] = [], ports: [Int] = [], transport: TransportProtocol = .any) {
+        self.hosts = hosts
+        self.cidrs = cidrs
+        self.ports = ports
+        self.transport = transport
+    }
+
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         hosts = try c.decodeIfPresent([String].self, forKey: .hosts) ?? []
@@ -71,6 +78,12 @@ public struct DestinationException: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case hosts, cidrs, ports
+    }
+
+    public init(hosts: [String] = [], cidrs: [String] = [], ports: [Int] = []) {
+        self.hosts = hosts
+        self.cidrs = cidrs
+        self.ports = ports
     }
 
     public init(from decoder: any Decoder) throws {
@@ -115,6 +128,19 @@ public struct NetworkRule: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id, dest, except, direction, action, ask, audit
+    }
+
+    public init(
+        id: String, dest: Destination, except: DestinationException? = nil, direction: TrafficDirection = .outbound,
+        action: NetworkAction, ask: AskSettings? = nil, audit: Bool = false
+    ) {
+        self.id = id
+        self.dest = dest
+        self.except = except
+        self.direction = direction
+        self.action = action
+        self.ask = ask
+        self.audit = audit
     }
 
     public init(from decoder: any Decoder) throws {
