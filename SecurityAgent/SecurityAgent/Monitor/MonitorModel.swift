@@ -34,6 +34,7 @@ enum MonitorRange: Hashable {
     var outcome = OutcomeFilter.all
     var filter = ""
     var selection: AppSummary.ID?
+    var networkSelection: FlowKey?
     /// Also set while a history fetch runs.
     private(set) var isSubscribing = false
     private(set) var errorMessage: String?
@@ -90,6 +91,19 @@ enum MonitorRange: Hashable {
             }
     }
 
+    /// The selected Network row's draft, when a rule can be made from it.
+    var ruleDraft: RuleDraft? {
+        guard let key = networkSelection, networkRows.contains(where: { $0.key == key }),
+              let draft = RuleDraft(key: key), !draft.destinations.isEmpty
+        else { return nil }
+        return draft
+    }
+
+    /// Same history scope as the Monitor.
+    func ruleSheet(_ draft: RuleDraft) -> RuleFromSelectionModel {
+        RuleFromSelectionModel(client: client, draft: draft, allUsers: allUsers)
+    }
+
     /// The selected app's identity followed by each distinct process folded into it.
     var selectedIdentities: [ProcessIdentity] {
         guard let selection = visibleSelection else { return [] }
@@ -142,6 +156,7 @@ enum MonitorRange: Hashable {
         session += 1
         rows.removeAll()
         selection = nil
+        networkSelection = nil
         allUsers = false
         client.unsubscribeLive()
     }
