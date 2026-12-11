@@ -277,7 +277,7 @@ sudo sqlite3 "/Library/Application Support/com.igorpivnyk.SecurityAgent/audit.sq
 - Each successful change adds one `ok` row. Its `action` is `edit` (rule added or deleted), `enforce`, `audit`, `enable`, `disable`, `create` or `import`. Export and selecting a policy add none.
 - A cancelled authorization adds one `denied` row. Its `action` is the daemon method (`editPolicy`, `importPolicy` or `deletePolicy`). A second cancel of the same method within 60 s adds none.
 - `actor_name` is the caller. `authenticated_as` is the admin who typed the password.
-- Not yet checked: a second admin account approving a change, to confirm `authenticated_as` names that admin. The spike tested one admin only.
+- Checked 2026-12-11 on sa-dev: a change approved by a second admin (`admin2`) while `admin` is logged in records `actor_name` `admin` and `authenticated_as` `admin2`.
 
 ## Known limits
 
