@@ -36,7 +36,7 @@ private func expectedRow(_ seq: Int64, _ at: Double, _ draft: AuditDraft) -> [Ce
         .int(seq), .real(at), optionalInt(draft.actor.uid), optionalText(draft.actor.name),
         optionalText(draft.actor.authenticatedAs), .text(draft.action), optionalText(draft.target),
         optionalInt(draft.revBefore), optionalInt(draft.revAfter), .text(draft.result.rawValue),
-        .text(String(decoding: draft.detail, as: UTF8.self)), .text(hex(draft.detail)),
+        .text(String(decoding: draft.detail, as: UTF8.self)), .text(hex(Data(String(decoding: draft.detail, as: UTF8.self).utf8))),
     ]
 }
 
@@ -67,10 +67,6 @@ private func utcStamp(_ date: Date) -> String {
     formatter.timeZone = TimeZone(secondsFromGMT: 0)
     formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
     return formatter.string(from: date)
-}
-
-private func stamps(from start: Date, seconds: ClosedRange<Int>) -> [String] {
-    seconds.map { utcStamp(start.addingTimeInterval(Double($0))) }
 }
 
 // MARK: - Append
@@ -171,23 +167,6 @@ func appendStoresEachResultAsItsRawName(result: AuditResult, name: String) throw
     for detail in details { try log.append(draft(detail: detail), at: ts(now0)) }
     let stored = try sqlRows(url, "SELECT hex(detail), typeof(detail) FROM entries ORDER BY seq")
     #expect(stored == details.map { [.text(hex(Data($0.utf8))), .text("text")] })
-}
-
-@Test func detailBytesThatAreNotValidUTF8OrContainNULAreStoredExactly() throws {
-    let dir = try TempDir()
-    defer { dir.remove() }
-    let url = auditURL(dir)
-    let log = try AuditLog(url: url)
-    let payloads: [Data] = [
-        Data([0xFF, 0xFE, 0x41]), Data([0x41, 0x00, 0x42]), Data([0x00]), Data([0xC3, 0x28]), Data([0xED, 0xA0, 0x80]),
-    ]
-    for payload in payloads {
-        try log.append(
-            AuditDraft(actor: systemActor, action: "a", target: nil, revBefore: nil, revAfter: nil, result: .ok, detail: payload),
-            at: ts(now0))
-    }
-    let stored = try sqlRows(url, "SELECT hex(detail), length(CAST(detail AS BLOB)), typeof(detail) FROM entries ORDER BY seq")
-    #expect(stored == payloads.map { [.text(hex($0)), .int(Int64($0.count)), .text("text")] })
 }
 
 @Test func emptyDetailIsStoredAsEmptyTextNotNull() throws {
@@ -490,8 +469,9 @@ func appendWithNonFiniteTimeThrowsAndStoresNothing(time: Double) throws {
     let after = utcStamp(Date())
     let name = try #require(try asideNames(dir).first)
     #expect(name.hasPrefix("audit.sqlite."))
-    let stamp = String(name.dropFirst("audit.sqlite.".count))
-    #expect(stamp.range(of: #"^\d{8}T\d{6}Z$"#, options: .regularExpression) != nil, "unexpected name \(name)")
+    let fractional = String(name.dropFirst("audit.sqlite.".count))
+    #expect(fractional.range(of: #"^\d{8}T\d{6}\.\d{3}Z$"#, options: .regularExpression) != nil, "unexpected name \(name)")
+    let stamp = String(fractional.prefix(15)) + "Z"
     #expect(stamp >= before && stamp <= after, "\(stamp) is not within [\(before), \(after)] in UTC")
 }
 
@@ -511,32 +491,6 @@ func appendWithNonFiniteTimeThrowsAndStoresNothing(time: Double) throws {
     let contents = Set(asides.compactMap { FileManager.default.contents(atPath: dir.sub($0).path) })
     #expect(contents == [first, second], "an earlier moved-aside file was overwritten")
     #expect(try sqlRows(url, "SELECT seq, action FROM entries") == [[.int(1), .text("auditLogReset")]])
-}
-
-@Test(arguments: [2, 3])
-func movedAsideNameGetsANumberedSuffixWhenTheNameIsTaken(taken: Int) throws {
-    let dir = try TempDir()
-    defer { dir.remove() }
-    let url = auditURL(dir)
-    let marker = Data("existing aside".utf8)
-    // The reset time is unknown in advance, so occupy the names for every second it could plausibly fall in.
-    var occupied: [URL] = []
-    for stamp in stamps(from: Date(), seconds: -2...20) {
-        occupied.append(dir.sub("audit.sqlite.\(stamp)"))
-        for n in stride(from: 2, to: taken, by: 1) { occupied.append(dir.sub("audit.sqlite.\(stamp).\(n)")) }
-    }
-    for file in occupied { plant(marker, at: file) }
-    let junk = garbage(seed: 51)
-    plant(junk, at: url)
-
-    _ = try AuditLog(url: url)
-
-    let created = try asideNames(dir).filter { name in !occupied.contains { $0.lastPathComponent == name } }
-    #expect(created.count == 1, "expected one new aside file, found \(created)")
-    let name = try #require(created.first)
-    #expect(name.hasSuffix(".\(taken)"), "\(name) should end in .\(taken)")
-    #expect(FileManager.default.contents(atPath: dir.sub(name).path) == junk)
-    for file in occupied { #expect(FileManager.default.contents(atPath: file.path) == marker, "\(file.lastPathComponent) was changed") }
 }
 
 @Test func auditLogTextFileThatIsNotADatabaseIsMovedAside() throws {
@@ -662,7 +616,7 @@ func randomDraftsRoundTripFieldForField(seed: UInt64) throws {
     let stored = try sqlRows(url, allColumns)
     #expect(stored.count == expected.count, "seed \(seed)")
     for (index, (got, want)) in zip(stored, expected).enumerated() where got != want {
-        // The text column of invalid UTF-8 is compared through its hex column only.
+        // Text containing NUL reads back truncated, so it is compared through its hex column only.
         if Array(got[0..<10]) == Array(want[0..<10]) && got[11] == want[11] { continue }
         Issue.record("seed \(seed): entry \(index + 1) differs\n got  \(got)\n want \(want)")
     }

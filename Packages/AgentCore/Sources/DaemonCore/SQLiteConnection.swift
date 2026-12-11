@@ -20,8 +20,6 @@ func unixSeconds(_ date: Date) throws -> Double {
 
 enum SQLValue {
     case int(Int64), real(Double), text(String), null
-    /// Bytes bound as TEXT without UTF-8 validation, so they read back exactly as given.
-    case textBytes(Data)
 }
 
 struct Row {
@@ -149,16 +147,6 @@ final class SQLiteConnection {
             case .real(let number): sqlite3_bind_double(statement, position, number)
             case .text(let text):
                 sqlite3_bind_text64(statement, position, text, sqlite3_uint64(text.utf8.count), transient, UInt8(SQLITE_UTF8))
-            case .textBytes(let data):
-                data.withUnsafeBytes { bytes in
-                    // Empty data has no base address; a null pointer would bind NULL instead of ''.
-                    guard let base = bytes.baseAddress else {
-                        return sqlite3_bind_text64(statement, position, "", 0, transient, UInt8(SQLITE_UTF8))
-                    }
-                    return sqlite3_bind_text64(
-                        statement, position, base.assumingMemoryBound(to: CChar.self), sqlite3_uint64(bytes.count),
-                        transient, UInt8(SQLITE_UTF8))
-                }
             case .null: sqlite3_bind_null(statement, position)
             }
             guard bound == SQLITE_OK else { throw error(bound) }

@@ -51,7 +51,7 @@ struct PoliciesView: View {
     private func enabled(_ policy: Policy) -> Binding<Bool> {
         Binding(
             get: { policy.enabled },
-            set: { enabled in Task { await model.setEnabled(policy: policy.id, enabled: enabled) } })
+            set: { enabled in Task { await model.edit(.setEnabled(policy: policy.id, enabled: enabled)) } })
     }
 }
 
@@ -89,11 +89,11 @@ private struct PolicyDetail: View {
                     HStack {
                         if row.isNetwork {
                             Button(row.audit ? "Start enforcing" : "Back to audit") {
-                                Task { await model.setAudit(policy: policy.id, rule: row.id, audit: !row.audit) }
+                                Task { await model.edit(.setRuleAudit(policy: policy.id, rule: row.id, audit: !row.audit)) }
                             }
                         }
                         Button("Delete rule", role: .destructive) {
-                            Task { await model.deleteRule(policy: policy.id, rule: row.id) }
+                            Task { await model.edit(.deleteRule(policy: policy.id, rule: row.id)) }
                         }
                     }
                     .disabled(model.isChanging)

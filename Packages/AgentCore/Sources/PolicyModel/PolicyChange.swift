@@ -40,24 +40,6 @@ public enum PolicyChange {
     private enum Rule: Equatable {
         case file(FileRule)
         case network(NetworkRule)
-
-        var audit: Bool {
-            switch self {
-            case .file(let rule): rule.audit
-            case .network(let rule): rule.audit
-            }
-        }
-
-        func withAudit(_ audit: Bool) -> Rule {
-            switch self {
-            case .file(var rule):
-                rule.audit = audit
-                return .file(rule)
-            case .network(var rule):
-                rule.audit = audit
-                return .network(rule)
-            }
-        }
     }
 
     /// `old` nil is a create, `new` nil a delete.
@@ -69,7 +51,7 @@ public enum PolicyChange {
         var enforceToAudit: [String] = []
         for (id, was) in before {
             guard let now = after[id] else { continue }
-            if was.withAudit(now.audit) != now { changed.append(id) }
+            if was.rule != now.rule { changed.append(id) }
             if was.audit && !now.audit { auditToEnforce.append(id) }
             if !was.audit && now.audit { enforceToAudit.append(id) }
         }
@@ -90,10 +72,19 @@ public enum PolicyChange {
             name: new?.name ?? old?.name ?? "")
     }
 
-    private static func rules(_ policy: Policy?) -> [String: Rule] {
+    /// Each rule with `audit` cleared, so `rule` compares everything else.
+    private static func rules(_ policy: Policy?) -> [String: (audit: Bool, rule: Rule)] {
         guard let policy else { return [:] }
-        let file = policy.fileRules.map { ($0.id, Rule.file($0)) }
-        let network = policy.networkRules.map { ($0.id, Rule.network($0)) }
+        let file = policy.fileRules.map { rule in
+            var cleared = rule
+            cleared.audit = false
+            return (rule.id, (audit: rule.audit, rule: Rule.file(cleared)))
+        }
+        let network = policy.networkRules.map { rule in
+            var cleared = rule
+            cleared.audit = false
+            return (rule.id, (audit: rule.audit, rule: Rule.network(cleared)))
+        }
         return Dictionary(file + network, uniquingKeysWith: { first, _ in first })
     }
 }

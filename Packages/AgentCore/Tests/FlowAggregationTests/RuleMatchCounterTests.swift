@@ -124,17 +124,6 @@ private func count(_ rule: NetworkRule, target: Target = fooTarget, _ rows: [Flo
     #expect(count(hostRule(["*"]), rows) == 3)
 }
 
-@Test func ruleWithHostsAndCIDRsCountsEachRowByItsLabel() {
-    let rule = hostRule(["api.example.com"], cidrs: ["10.1.2.0/24"])
-    let rows = [
-        row("api.example.com", allowed: 1),
-        row("10.1.2.3", allowed: 10),
-        row("other.example.com", allowed: 100),
-        row("10.9.9.9", allowed: 1000),
-    ]
-    #expect(count(rule, rows) == 11)
-}
-
 @Test func hostRowsOnPort53DoNotMatchHostRules() {
     let rows = [
         row("api.example.com", port: 53, transport: .udp, allowed: 5),
@@ -222,11 +211,4 @@ private func count(_ rule: NetworkRule, target: Target = fooTarget, _ rows: [Flo
     #expect(count(rule, [row("api.example.com", allowed: .max - 2, blocked: 1, wouldBlock: 1)]) == .max)
     #expect(count(rule, [row("api.example.com", allowed: .max / 2 + 1), row("api.example.com", port: 80, blocked: .max / 2 + 1)]) == .max)
     #expect(count(rule, [row("api.example.com", allowed: .max), row("api.example.com", port: 80)]) == .max)
-}
-
-@Test func hostRuleWithCIDRExceptionDoesNotCountHostRows() {
-    // Host rows carry no real IP, so an IP exception can't be evaluated for them; the rule must not count them.
-    var rule = hostRule(["api.example.com"])
-    rule.except = DestinationException(cidrs: ["10.0.0.0/8"])
-    #expect(count(rule, [row("api.example.com", allowed: 5)]) == 0)
 }

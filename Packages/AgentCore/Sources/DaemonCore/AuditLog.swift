@@ -26,7 +26,7 @@ public struct AuditDraft: Sendable {
     public var revBefore: Int?
     public var revAfter: Int?
     public var result: AuditResult
-    /// Stored verbatim as the entry's `detail` text.
+    /// Stored as the entry's `detail` text, decoded as UTF-8.
     public var detail: Data
 
     public init(
@@ -94,7 +94,7 @@ public final class AuditLog: AuditRecording {
             .real(at), actor.uid.map { .int(Int64($0)) } ?? .null, actor.name.map(SQLValue.text) ?? .null,
             actor.authenticatedAs.map(SQLValue.text) ?? .null, .text(draft.action), draft.target.map(SQLValue.text) ?? .null,
             draft.revBefore.map { .int(Int64($0)) } ?? .null, draft.revAfter.map { .int(Int64($0)) } ?? .null,
-            .text(draft.result.rawValue), .textBytes(draft.detail),
+            .text(draft.result.rawValue), .text(String(decoding: draft.detail, as: UTF8.self)),
         ]
         try connection.withLock { db in
             try db.run(
@@ -119,18 +119,12 @@ public final class AuditLog: AuditRecording {
         try SQLiteConnection.open(url, schema: schema, version: 1, synchronous: .full)
     }
 
-    /// Renames the file and any `-wal`/`-shm` beside it to an unused `<name>.<timestamp>[.<n>]`, keeping them paired.
+    /// Renames the file and any `-wal`/`-shm` beside it to `<name>.<timestamp>`, keeping them paired.
     private static func moveAside(_ url: URL, now: Date) throws {
         let files = FileManager.default
         let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withYear, .withMonth, .withDay, .withTime, .withTimeZone]
-        let stamp = url.path + "." + formatter.string(from: now)
-        var aside = stamp
-        var n = 1
-        while ["", "-wal", "-shm"].contains(where: { files.fileExists(atPath: aside + $0) }) {
-            n += 1
-            aside = stamp + ".\(n)"
-        }
+        formatter.formatOptions = [.withYear, .withMonth, .withDay, .withTime, .withFractionalSeconds, .withTimeZone]
+        let aside = url.path + "." + formatter.string(from: now)
         try files.moveItem(atPath: url.path, toPath: aside)
         for suffix in ["-wal", "-shm"] where files.fileExists(atPath: url.path + suffix) {
             try files.moveItem(atPath: url.path + suffix, toPath: aside + suffix)

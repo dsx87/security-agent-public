@@ -20,7 +20,7 @@ public final class DaemonCommands: Sendable {
     private let publish: @Sendable (PolicySnapshot) -> Void
     private let rulesChanged: @Sendable (UUID, [String]) -> Void
     private let mutations = Mutex(())
-    private let deniedThrottle = Mutex(DeniedThrottle())
+    private let lastDenied = Mutex([String: ContinuousClock.Instant]())
 
     /// `rulesChanged` is called after a published change with the policy id and the ids of rules it added or removed.
     public init(
@@ -52,13 +52,7 @@ public final class DaemonCommands: Sendable {
         } catch {
             return .failure(XPCError(code: .invalidInput, message: error.message))
         }
-        return mutations.withLock { _ in
-            let policies: [Policy]
-            do {
-                policies = try store.all()
-            } catch {
-                return .failure(failed("import", policy.id, actor, "read the policies", error))
-            }
+        return withPolicies("import", policy.id, actor) { policies in
             let old = policies.first { $0.id == policy.id }
             policy.revision = old.map { Self.bumped($0.revision) } ?? max(policy.revision, 1)
             if let error = commit("import", old: old, new: policy, current: policies, actor: actor) { return .failure(error) }
@@ -73,13 +67,7 @@ public final class DaemonCommands: Sendable {
         guard let uuid = UUID(uuidString: id) else {
             return .failure(XPCError(code: .invalidInput, message: "The policy id is not a UUID."))
         }
-        return mutations.withLock { _ in
-            let policies: [Policy]
-            do {
-                policies = try store.all()
-            } catch {
-                return .failure(failed("delete", uuid, actor, "read the policies", error))
-            }
+        return withPolicies("delete", uuid, actor) { policies in
             guard let old = policies.first(where: { $0.id == uuid }) else {
                 return .failure(XPCError(code: .invalidInput, message: "No policy has this id."))
             }
@@ -103,13 +91,7 @@ public final class DaemonCommands: Sendable {
             return .failure(error)
         }
         let action = Self.action(change)
-        return mutations.withLock { _ in
-            let policies: [Policy]
-            do {
-                policies = try store.all()
-            } catch {
-                return .failure(failed(action, change.policyID, actor, "read the policies", error))
-            }
+        return withPolicies(action, change.policyID, actor) { policies in
             let old = policies.first { $0.id == change.policyID }
             let edited: Policy
             do throws(XPCError) {
@@ -151,9 +133,13 @@ public final class DaemonCommands: Sendable {
         }
         guard !authorization.isEmpty else { return nil }
         let instant = clock()
-        guard deniedThrottle.withLock({ $0.shouldRecord(uid: caller.uid, action: method, now: instant) }) else {
-            return nil
+        let key = "\(caller.uid.map(String.init) ?? "-") \(method)"
+        let record = lastDenied.withLock { last in
+            if let previous = last[key], instant < previous.advanced(by: .seconds(60)) { return false }
+            last[key] = instant
+            return true
         }
+        guard record else { return nil }
         var actor = caller
         actor.authenticatedAs = nil
         do {
@@ -170,6 +156,21 @@ public final class DaemonCommands: Sendable {
     }
 
     // MARK: Mutations (inside `mutations`)
+
+    /// Runs `body` inside `mutations` with the stored policies, or fails with a `failed` entry when they can't be read.
+    private func withPolicies<T: Codable & Sendable>(
+        _ action: String, _ id: UUID, _ actor: AuditActor, _ body: ([Policy]) -> XPCResponse<T>
+    ) -> XPCResponse<T> {
+        mutations.withLock { _ in
+            let policies: [Policy]
+            do {
+                policies = try store.all()
+            } catch {
+                return .failure(failed(action, id, actor, "read the policies", error))
+            }
+            return body(policies)
+        }
+    }
 
     /// Writes `new` (or deletes `old` when `new` is nil), records it, then publishes `current` with the change applied.
     private func commit(_ action: String, old: Policy?, new: Policy?, current: [Policy], actor: AuditActor) -> XPCError? {

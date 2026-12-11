@@ -46,18 +46,6 @@ import UniformTypeIdentifiers
         }
     }
 
-    func setEnabled(policy: UUID, enabled: Bool) async {
-        await edit(.setEnabled(policy: policy, enabled: enabled))
-    }
-
-    func setAudit(policy: UUID, rule: String, audit: Bool) async {
-        await edit(.setRuleAudit(policy: policy, rule: rule, audit: audit))
-    }
-
-    func deleteRule(policy: UUID, rule: String) async {
-        await edit(.deleteRule(policy: policy, rule: rule))
-    }
-
     func deletePolicy(_ id: UUID) async {
         await change { () async throws(XPCError) in try await client.deletePolicy(id) }
     }
@@ -87,7 +75,7 @@ import UniformTypeIdentifiers
         }
     }
 
-    private func edit(_ edit: PolicyEdit) async {
+    func edit(_ edit: PolicyEdit) async {
         await change { () async throws(XPCError) in _ = try await client.editPolicy(edit) }
     }
 
