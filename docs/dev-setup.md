@@ -115,7 +115,7 @@ After editing `project.xcproj` by hand, run `xcrun xcprojformatter --update Secu
 
    Steps 2–4 are disabled outside `/Applications`. Launch also registers the daemon and submits the extension activation when the app runs from `/Applications`.
 
-   The menu has Open Monitor, Setup…, Protection Status, Import Policy… and Quit.
+   The menu has Open Monitor, Setup…, Protection Status, Policies… and Quit.
 
    The daemon's launchd plist sets `RunAtLoad` and `KeepAlive`, so launchd starts it as soon as it is registered and approved, and restarts it if it exits.
 
@@ -208,7 +208,7 @@ Run in the VM after step 5 (the app is in `/Applications`, the daemon and filter
 
 **By hand:**
 
-1. In the app menu, choose **Import Policy…** and import the four files in `Examples/policies`:
+1. In the app menu, choose **Policies…**, click **Import…** and import the four files in `Examples/policies`:
    - `block-curl-1.1.1.1.json`: block curl to 1.1.1.1 (CIDR).
    - `block-example-com.json`: block curl and nscurl to example.com (host).
    - `ask-default-block.json`: ask for curl and nc to 1.0.0.1 and 9.9.9.9 (Quad9), default block after 5 s.
@@ -249,8 +249,35 @@ Run in the VM after step 5 (the app is in `/Applications`, the daemon and filter
 
 - `m1-check` output: `<paste>`
 - Byte total: file size `<bytes>`, Monitor ↓ `<value>`, within 1 %: `<yes/no>`
-- Import Policy: Touch ID offered `<yes/no>`; behaviour `<describe>`
+- Policy import: Touch ID offered `<yes/no>`; behaviour `<describe>`
 - Admin prompts per import: `<count>`
+
+## Manual check (M2 Part B1)
+
+Run on sa-dev after the M1 + M2A check, with the app in `/Applications` and the daemon and filter active.
+
+1. Run `curl https://example.com`.
+2. In Monitor, select the example.com row on the **Network** tab and click **+ Rule from selection**. Choose **This host**, action **Block**, leave **Enforce now** off, click **Save** and authenticate.
+3. Open **Policies…** from the app menu. The rule shows **Audit**.
+4. Run `curl https://example.com` several times. Reopen the Policies window: **Would have blocked** grows. The window refreshes only on open and after its own changes.
+5. Click **Start enforcing**. `curl https://example.com` fails.
+6. Click **Back to audit**. `curl https://example.com` succeeds.
+7. Untick the policy's checkbox in the sidebar. Click the policy name: it only selects the policy, with no prompt.
+8. Click **Delete rule**.
+9. Click **Export…** and save the policy. Click **Import…** and open the saved file.
+10. Open **+ Rule from selection** again, choose **New policy**, click **Save** and cancel the admin prompt. The sheet stays open and the picker stays on **New policy**.
+11. Untick a policy checkbox and cancel the admin prompt. The checkbox returns to its stored state.
+
+Audit log: `/Library/Application Support/com.igorpivnyk.SecurityAgent/audit.sqlite` (set in `SecurityAgent/SecurityAgentDaemon/main.swift`).
+
+```sh
+sudo sqlite3 "/Library/Application Support/com.igorpivnyk.SecurityAgent/audit.sqlite" 'select seq,actor_uid,actor_name,authenticated_as,action,rev_before,rev_after,result from entries'
+```
+
+- Each successful change adds one `ok` row. Its `action` is `edit` (rule added or deleted), `enforce`, `audit`, `enable`, `disable`, `create` or `import`. Export and selecting a policy add none.
+- A cancelled authorization adds one `denied` row. Its `action` is the daemon method (`editPolicy`, `importPolicy` or `deletePolicy`). A second cancel of the same method within 60 s adds none.
+- `actor_name` is the caller. `authenticated_as` is the admin who typed the password.
+- Not yet checked: a second admin account approving a change, to confirm `authenticated_as` names that admin. The spike tested one admin only.
 
 ## Known limits
 
@@ -261,6 +288,15 @@ Run in the VM after step 5 (the app is in `/Applications`, the daemon and filter
 - Hostnames are not peeked just for display; a peek happens only when a rule's verdict depends on the hostname.
 - A prompt raised in the data phase has about 10 s before the server drops the handshake. The answer is cached for the next attempt.
 - Flows in the first seconds after boot pass unfiltered.
+- Match counts judge each history row by its endpoint label; rows do not keep the resolved IP. `history(.day)` returns the 20 000 most recently seen keys at most, so counts can be low on a busy history.
+- Host rules never count host rows on port 53, since the evaluator ignores the hostname there.
+- A rule with an IP exception counts no host rows.
+- Rows whose endpoint is an IP offer no host rule from selection.
+- The domain choice has no public-suffix list: for `a.co.uk` it offers `co.uk` and `*.co.uk`.
+- `ruleHits` checks no authorization, so any caller reads the rule hit counts.
+- Hit clearing on a rule change and hit writes from reports are separate calls. A report already in flight can add hits to a re-added rule.
+- A daemon crash between the store write and the audit entry leaves a stored change without an entry.
+- The Policies window refreshes only on open and after its own changes.
 
 ## VM checklist
 

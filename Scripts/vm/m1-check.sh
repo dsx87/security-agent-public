@@ -21,7 +21,7 @@ fi
 
 if [[ $# -ne 3 || "$1" != "--yes" || "$2" != "--phase" || ! "$3" =~ ^(pre|post)$ ]]; then
     cat >&2 <<EOF
-Before running, import these policies with the SecurityAgent menu "Import Policy…":
+Before running, import these policies in the SecurityAgent "Policies…" window ("Import…"):
   Examples/policies/block-curl-1.1.1.1.json
   Examples/policies/block-example-com.json
   Examples/policies/ask-default-block.json
