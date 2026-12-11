@@ -290,13 +290,16 @@ sudo sqlite3 "/Library/Application Support/com.igorpivnyk.SecurityAgent/audit.sq
 - Flows in the first seconds after boot pass unfiltered.
 - Match counts judge each history row by its endpoint label; rows do not keep the resolved IP. `history(.day)` returns the 20 000 most recently seen keys at most, so counts can be low on a busy history.
 - Host rules never count host rows on port 53, since the evaluator ignores the hostname there.
-- A rule with an IP exception counts no host rows.
 - Rows whose endpoint is an IP offer no host rule from selection.
 - The domain choice has no public-suffix list: for `a.co.uk` it offers `co.uk` and `*.co.uk`.
 - `ruleHits` checks no authorization, so any caller reads the rule hit counts.
 - Hit clearing on a rule change and hit writes from reports are separate calls. A report already in flight can add hits to a re-added rule.
 - A daemon crash between the store write and the audit entry leaves a stored change without an entry.
 - The Policies window refreshes only on open and after its own changes.
+- If the audit log is corrupt, it is moved aside and a fresh one started. If the `auditLogReset` append then fails, or the daemon dies first, the reset has no entry. The moved-aside file is kept.
+- If `PolicyStore.put` throws after the atomic write landed (setting file attributes), the change is not undone: it keeps only a `failed` entry and is published by the next change or start.
+- Delete rule and Delete policy ask for no confirmation beyond the admin prompt.
+- Rule from selection targets the flow's app. On sa-dev a `curl` row in Terminal targeted `curl` (checked 2026-12-11).
 
 ## VM checklist
 
