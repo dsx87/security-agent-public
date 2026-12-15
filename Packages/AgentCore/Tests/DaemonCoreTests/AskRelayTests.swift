@@ -1,6 +1,7 @@
 import Foundation
 import AgentIPC
 import DaemonCore
+import PolicyEngine
 import Testing
 
 private func ids(_ prompts: [AskPrompt]) -> Set<UUID> { Set(prompts.map(\.id)) }
@@ -327,6 +328,159 @@ private func ids(_ prompts: [AskPrompt]) -> Set<UUID> { Set(prompts.map(\.id)) }
     let closes = relay.closeAll()
     for entry in closes { #expect(entry.1.isEmpty) }
     #expect(!relay.isOpen(promptID(1)))
+}
+
+// MARK: - Block routing
+
+private let blockNow = Date(timeIntervalSince1970: 10_000)
+
+private func block(
+    _ endpoint: String = "example.com", uid: UInt32 = 501, appUID: UInt32? = nil, kind: DecisionKind = .blocked,
+    age: TimeInterval = 0, rule: String = "r2"
+) -> DecisionEvent {
+    DecisionEvent(
+        at: blockNow.addingTimeInterval(-age), key: flowKey(endpoint, uid: uid, appUID: appUID), kind: kind,
+        rule: RuleRef(policyID: UUID(uuidString: testID(1)) ?? UUID(), policyName: "Alpha", ruleID: rule))
+}
+
+@Test func blocksRoutedToFlowUIDOnly() {
+    let relay = AskRelay()
+    _ = relay.subscribe(1, uid: 501)
+    _ = relay.subscribe(2, uid: 502)
+    _ = relay.subscribe(3, uid: 503)
+    let mine = block("a.example", uid: 501)
+    let theirs = block("b.example", uid: 502)
+    let routed = relay.routeBlocked([mine, theirs], now: blockNow)
+    #expect(routed == [1: [mine], 2: [theirs]])
+}
+
+@Test func severalSubscribersOfOneUIDEachGetTheBlock() {
+    let relay = AskRelay()
+    _ = relay.subscribe(1, uid: 501)
+    _ = relay.subscribe(2, uid: 501)
+    _ = relay.subscribe(3, uid: 502)
+    let event = block(uid: 501)
+    #expect(relay.routeBlocked([event], now: blockNow) == [1: [event], 2: [event]])
+}
+
+@Test func blocksAreRoutedByTheFlowProcessUIDNotTheResponsibleApp() {
+    let relay = AskRelay()
+    _ = relay.subscribe(1, uid: 501)
+    _ = relay.subscribe(2, uid: 502)
+    let event = block(uid: 501, appUID: 502)
+    #expect(relay.routeBlocked([event], now: blockNow) == [1: [event]])
+}
+
+@Test func aSubscribersBlocksKeepTheReportOrder() {
+    let relay = AskRelay()
+    _ = relay.subscribe(1, uid: 501)
+    let events = (0..<5).map { block("h\($0).example", uid: 501) }
+    #expect(relay.routeBlocked(events, now: blockNow)[1] == events)
+}
+
+@Test func aMixedReportDeliversEachSubscriberOnlyItsOwnBlocks() {
+    let relay = AskRelay()
+    _ = relay.subscribe(1, uid: 501)
+    _ = relay.subscribe(2, uid: 502)
+    let a1 = block("a1", uid: 501)
+    let b1 = block("b1", uid: 502)
+    let a2 = block("a2", uid: 501)
+    let root = block("r", uid: 0)
+    let ask = block("k", uid: 501, kind: .askBlocked)
+    let stale = block("s", uid: 502, age: 61)
+    let routed = relay.routeBlocked([a1, b1, root, ask, a2, stale], now: blockNow)
+    #expect(routed == [1: [a1, a2], 2: [b1]])
+}
+
+@Test func blocksOfAUIDWithNoSubscriberRouteNowhere() {
+    let relay = AskRelay()
+    _ = relay.subscribe(1, uid: 501)
+    #expect(relay.routeBlocked([block(uid: 503)], now: blockNow).isEmpty)
+}
+
+@Test func routingBlocksWithNoSubscribersReturnsNothing() {
+    #expect(AskRelay().routeBlocked([block()], now: blockNow).isEmpty)
+}
+
+@Test func routingNoDecisionsReturnsNothing() {
+    let relay = AskRelay()
+    _ = relay.subscribe(1, uid: 501)
+    #expect(relay.routeBlocked([], now: blockNow).isEmpty)
+}
+
+@Test func rootBlocksNotRouted() {
+    let relay = AskRelay()
+    _ = relay.subscribe(1, uid: 501)
+    _ = relay.subscribe(2, uid: 0)
+    #expect(relay.routeBlocked([block(uid: 0)], now: blockNow).isEmpty)
+}
+
+@Test func aRootFlowWithAUserAppIsStillNotRouted() {
+    let relay = AskRelay()
+    _ = relay.subscribe(1, uid: 501)
+    #expect(relay.routeBlocked([block(uid: 0, appUID: 501)], now: blockNow).isEmpty)
+}
+
+@Test func nonBlockDecisionsNotRouted() {
+    let relay = AskRelay()
+    _ = relay.subscribe(1, uid: 501)
+    for kind in [DecisionKind.askAllowed, .askBlocked, .askTimedOutAllowed, .askTimedOutBlocked] {
+        #expect(relay.routeBlocked([block(kind: kind)], now: blockNow).isEmpty, "\(kind)")
+    }
+    let event = block()
+    #expect(relay.routeBlocked([block(kind: .askBlocked), event], now: blockNow) == [1: [event]])
+}
+
+@Test func staleBlocksNotRouted() {
+    let relay = AskRelay()
+    _ = relay.subscribe(1, uid: 501)
+    #expect(relay.routeBlocked([block(age: 60.5)], now: blockNow).isEmpty)
+    #expect(relay.routeBlocked([block(age: 3_600)], now: blockNow).isEmpty)
+}
+
+@Test func blocksWithinTheLast60sAreRouted() {
+    let relay = AskRelay()
+    _ = relay.subscribe(1, uid: 501)
+    for age in [0.0, 1, 30, 59.9, 60] {
+        let event = block(age: age)
+        #expect(relay.routeBlocked([event], now: blockNow) == [1: [event]], "age \(age)")
+    }
+}
+
+@Test func aStaleBlockDoesNotHideAFreshOneInTheSameReport() {
+    let relay = AskRelay()
+    _ = relay.subscribe(1, uid: 501)
+    let fresh = block("fresh", age: 5)
+    #expect(relay.routeBlocked([block("old", age: 120), fresh], now: blockNow) == [1: [fresh]])
+}
+
+@Test func blockAgeIsMeasuredAgainstTheGivenNow() {
+    let relay = AskRelay()
+    _ = relay.subscribe(1, uid: 501)
+    let event = block(age: 0)
+    #expect(relay.routeBlocked([event], now: blockNow.addingTimeInterval(59)) == [1: [event]])
+    #expect(relay.routeBlocked([event], now: blockNow.addingTimeInterval(61)).isEmpty)
+}
+
+@Test func unsubscribedSubscribersGetNoBlocks() {
+    let relay = AskRelay()
+    _ = relay.subscribe(1, uid: 501)
+    _ = relay.subscribe(2, uid: 501)
+    relay.unsubscribe(1)
+    let event = block()
+    #expect(relay.routeBlocked([event], now: blockNow) == [2: [event]])
+    relay.unsubscribe(2)
+    #expect(relay.routeBlocked([event], now: blockNow).isEmpty)
+}
+
+@Test func routingBlocksLeavesPromptsAlone() {
+    let relay = AskRelay()
+    _ = relay.subscribe(1, uid: 501)
+    _ = relay.opened(askPrompt(1))
+    _ = relay.routeBlocked([block()], now: blockNow)
+    #expect(relay.isOpen(promptID(1)))
+    #expect(relay.mayAnswer(promptID(1), uid: 501))
+    #expect(relay.closed(promptID(1)) == [1])
 }
 
 // MARK: - Sequences against a model

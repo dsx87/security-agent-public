@@ -38,6 +38,8 @@ import Foundation
     func askOpened(_ data: Data)
     /// `id` is the prompt's UUID string.
     func askClosed(_ id: String)
+    /// `data` is a `[DecisionEvent]` of enforced blocks on the user's flows.
+    func blocked(_ data: Data)
 }
 
 /// Daemon → extension, exported by the extension on its Mach service.

@@ -11,6 +11,7 @@ import SwiftUI
     private let monitor: MonitorModel
     private let policies: PoliciesModel
     private let askPanel: AskPanel
+    private let blockNotifications: BlockNotifications
 
     init() {
         guard let ids = AgentIdentifiers.fromMainBundle() else {
@@ -24,9 +25,11 @@ import SwiftUI
         monitor = MonitorModel(client: client)
         policies = PoliciesModel(client: client, ids: ids)
         askPanel = AskPanel(client: client)
+        blockNotifications = BlockNotifications(client: client, ids: ids)
         // Runs at launch, not when a window or the menu is first shown.
         steps.performLaunchMaintenance()
         protection.startMonitoring()
+        blockNotifications.start()
         askPanel.start()
     }
 

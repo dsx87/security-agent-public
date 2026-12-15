@@ -45,6 +45,15 @@ final class PromptHub: Sendable {
         for service in services(relay.closed(id)) { service.pushAskClosed(id) }
     }
 
+    func blocked(_ decisions: [DecisionEvent]) {
+        let routed = relay.routeBlocked(decisions, now: Date())
+        guard !routed.isEmpty else { return }
+        let pushes = state.withLock { state in
+            routed.compactMap { subscriber, blocks in state.services[subscriber]?.service.map { ($0, blocks) } }
+        }
+        for (service, blocks) in pushes { service.pushBlocked(XPCCodec.encode(blocks)) }
+    }
+
     /// The extension link was lost: its prompts can no longer be answered.
     func closeAll() {
         for (id, subscribers) in relay.closeAll() {

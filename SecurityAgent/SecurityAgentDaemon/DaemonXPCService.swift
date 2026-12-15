@@ -226,6 +226,10 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         promptQueue.async { self.appProxy(operation: "ask close")?.askClosed(id.uuidString) }
     }
 
+    func pushBlocked(_ blocks: Data) {
+        promptQueue.async { self.appProxy(operation: "block notice")?.blocked(blocks) }
+    }
+
     private func historyRows(_ range: HistoryRange, for viewer: Viewer) -> XPCResponse<[LiveRow]> {
         guard let history else {
             return .failure(XPCError(code: .unavailable, message: "History is not available."))

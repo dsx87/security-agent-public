@@ -13,6 +13,8 @@ import PolicyModel
     @ObservationIgnored private var liveHandler: (@MainActor (LiveUpdate) -> Void)?
     @ObservationIgnored private var promptHandlers: PromptHandlers?
     @ObservationIgnored private var promptRetry: Task<Void, Never>?
+    /// Receives the daemon's block notices for the user's flows; they ride on the prompt subscription.
+    @ObservationIgnored var onBlocked: (@MainActor ([DecisionEvent]) -> Void)?
     /// Counts dropped connections, so a call that spans a drop is detected.
     @ObservationIgnored private var drops = 0
     /// Whether the daemon holds a read-all grant for the current connection (see `readCall`).
@@ -252,6 +254,16 @@ import PolicyModel
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated { self?.promptHandlers?.onClosed(id) }
                 }
+            },
+            blocked: { [weak self] data in
+                do throws(XPCError) {
+                    let blocks = try XPCCodec.decode([DecisionEvent].self, from: data)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated { self?.onBlocked?(blocks) }
+                    }
+                } catch {
+                    log.error("daemon sent malformed block notices")
+                }
             })
         let id = ObjectIdentifier(connection)
         let drop: @Sendable () -> Void = { [weak self] in
@@ -279,14 +291,16 @@ private final class HostAppCallback: NSObject, HostAppCallbackProtocol, Sendable
     private let deliver: @Sendable (Data) -> Void
     private let opened: @Sendable (Data) -> Void
     private let closed: @Sendable (String) -> Void
+    private let blockNotices: @Sendable (Data) -> Void
 
     init(
         deliver: @escaping @Sendable (Data) -> Void, opened: @escaping @Sendable (Data) -> Void,
-        closed: @escaping @Sendable (String) -> Void
+        closed: @escaping @Sendable (String) -> Void, blocked: @escaping @Sendable (Data) -> Void
     ) {
         self.deliver = deliver
         self.opened = opened
         self.closed = closed
+        self.blockNotices = blocked
     }
 
     func liveUpdate(_ data: Data) {
@@ -299,5 +313,9 @@ private final class HostAppCallback: NSObject, HostAppCallbackProtocol, Sendable
 
     func askClosed(_ id: String) {
         closed(id)
+    }
+
+    func blocked(_ data: Data) {
+        blockNotices(data)
     }
 }

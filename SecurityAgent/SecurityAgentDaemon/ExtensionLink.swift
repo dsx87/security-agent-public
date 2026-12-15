@@ -99,6 +99,7 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
         do throws(XPCError) {
             let report = try XPCCodec.decode(FilterReport.self, from: data)
             live.merge(report.deltas)
+            prompts.blocked(report.decisions)
             let queued = history == nil ? nil : queuedHistory.withLock { count -> Int? in
                 guard count < Self.historyQueueLimit else { return nil }
                 count += 1
