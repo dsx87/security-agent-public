@@ -30,9 +30,12 @@ final class FilterXPCListener: NSObject, NSXPCListenerDelegate, FilterServicePro
     }
 
     func register(_ reply: @escaping @Sendable (Data) -> Void) {
-        let hello = FilterHello(
-            appliedRevision: engine.appliedRevision, pid: getpid(), lastStopReason: nil, filterRunning: link.isRunning)
-        reply(XPCCodec.encode(XPCResponse.ok(hello)))
+        let revision = engine.appliedRevision
+        link.withRunning { running in
+            let hello = FilterHello(
+                appliedRevision: revision, pid: getpid(), lastStopReason: nil, filterRunning: running)
+            reply(XPCCodec.encode(XPCResponse.ok(hello)))
+        }
         // A restarted daemon has lost the prompts that are still open here.
         link.resendPrompts { [engine] in engine.openPrompts() }
     }
@@ -122,10 +125,13 @@ final class DaemonLink: @unchecked Sendable {
         }
     }
 
-    /// Between `startFilter` and `stopFilter`.
-    var isRunning: Bool { queue.sync { running } }
+    /// Runs `body` on the queue with whether the filter is between `startFilter` and `stopFilter`, so a reply sent
+    /// there keeps its order with `filterStarting` and `filterStopping`.
+    func withRunning(_ body: (Bool) -> Void) {
+        queue.sync { body(running) }
+    }
 
-    /// Dropped while no daemon is connected; its `register` then reports `isRunning`.
+    /// Dropped while no daemon is connected; its `register` then reports the running state.
     func starting() {
         queue.async {
             self.running = true

@@ -236,7 +236,7 @@ Signals and stop reasons (sa-dbg):
 Consequences:
 
 - Re-enabling the filter is invisible to the daemon's `register`. The extension sends a new `FilterEventsProtocol.filterStarting()` from `startFilter`, deduplicated by the same last-entry rule as `filterStarted`.
-- On reboot the daemon appends `daemonStop` and exits before the filter's stop arrives. A reboot normally records `daemonStop` / `daemonStart` without a `filterStopped` / `filterStarted` pair.
+- On reboot the daemon appends `daemonStop` and exits before the filter's stop arrives. So the shutdown records no filter stop. At boot the daemon connects ~20 ms before `startFilter`, so `register` reports the filter not running and the extension's `filterStarting` follows: a reboot normally records `daemonStop`, `daemonStart`, `filterStopped` ("not running at connect") and `filterStarted`.
 - SIGTERM arrives before the app's connection is invalidated. The owner-tied pending uninstall plus cancel-on-invalidation stays (no 15-minute expiry). The sweep must finish within the 5 s launchd grace.
 - The Uninstaller treats a failed deactivation (including code 13 after a cancelled prompt) as a failed step, with Retry.
 - Onboarding must tell the user to allow notifications via the banner's Options (or System Settings). Known limit, no code.
@@ -411,7 +411,7 @@ sudo sqlite3 "/Library/Application Support/com.igorpivnyk.SecurityAgent/audit.sq
 - Rebooting while the Uninstall sheet is open after step 1 deletes the data.
 - A stale extension `snapshot.json` may enforce old policies briefly after a reinstall.
 - A sweep failure is only logged.
-- A policy change landing in the milliseconds between the uninstall sweep and the daemon's exit could recreate a file.
+- A policy change landing during the uninstall sweep can make the sweep fail (nothing recreates the state directory afterwards); the Uninstall sheet then warns that the data was not deleted.
 - Uninstall stops at step 1 when the daemon is registered but unreachable or awaiting approval (Retry only).
 - A 25–72 h retention keeps data that no Monitor range shows (the longest range is 24 h).
 

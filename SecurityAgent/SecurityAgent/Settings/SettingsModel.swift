@@ -73,6 +73,7 @@ enum ChangeLogPeriod: String, CaseIterable {
 
     /// Called when the window opens; the change log starts in the caller's own scope every time.
     func open() async {
+        errorMessage = nil
         allUsers = false
         entries = []
         selection = nil
