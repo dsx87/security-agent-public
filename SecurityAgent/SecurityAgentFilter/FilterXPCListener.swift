@@ -30,7 +30,8 @@ final class FilterXPCListener: NSObject, NSXPCListenerDelegate, FilterServicePro
     }
 
     func register(_ reply: @escaping @Sendable (Data) -> Void) {
-        let hello = FilterHello(appliedRevision: engine.appliedRevision, pid: getpid(), lastStopReason: nil)
+        let hello = FilterHello(
+            appliedRevision: engine.appliedRevision, pid: getpid(), lastStopReason: nil, filterRunning: link.isRunning)
         reply(XPCCodec.encode(XPCResponse.ok(hello)))
         // A restarted daemon has lost the prompts that are still open here.
         link.resendPrompts { [engine] in engine.openPrompts() }
@@ -83,6 +84,7 @@ final class DaemonLink: @unchecked Sendable {
     private var buffer = ReportBuffer()
     private let queue = DispatchQueue(label: "DaemonLink")
     private var connection: NSXPCConnection?
+    private var running = false
 
     func connected(_ new: NSXPCConnection) {
         // The old connection's invalidation handler runs later and finds it is no longer current.
@@ -120,9 +122,21 @@ final class DaemonLink: @unchecked Sendable {
         }
     }
 
+    /// Between `startFilter` and `stopFilter`.
+    var isRunning: Bool { queue.sync { running } }
+
+    /// Dropped while no daemon is connected; its `register` then reports `isRunning`.
+    func starting() {
+        queue.async {
+            self.running = true
+            self.daemon()?.filterStarting()
+        }
+    }
+
     /// Returns once the messages are queued on the connection.
     func stopping(_ reason: String, report: FilterReport) {
         queue.sync {
+            running = false
             daemon()?.filterStopping(reason)
             flush(report)
         }

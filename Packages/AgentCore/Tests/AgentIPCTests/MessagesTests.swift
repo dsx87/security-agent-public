@@ -189,6 +189,33 @@ import Testing
     #expect(roundTrip(Empty()) != nil)
 }
 
+@Test(arguments: [true, false, nil] as [Bool?])
+func filterHelloRoundTripsFilterRunning(running: Bool?) throws {
+    let hello = FilterHello(appliedRevision: 3, pid: 77, lastStopReason: "r", filterRunning: running)
+    let back = try #require(roundTrip(hello))
+    #expect(back.filterRunning == running)
+    #expect(back.appliedRevision == 3 && back.pid == 77 && back.lastStopReason == "r")
+}
+
+@Test func filterHelloFilterRunningDefaultsToNil() {
+    #expect(FilterHello(appliedRevision: nil, pid: 1, lastStopReason: nil).filterRunning == nil)
+}
+
+@Test func filterHelloWithoutTheFilterRunningKeyDecodesAsNil() throws {
+    let legacy = try XPCCodec.decode(FilterHello.self, from: json(#"{"appliedRevision":7,"pid":42,"lastStopReason":"x"}"#))
+    #expect(legacy.filterRunning == nil)
+    #expect(legacy.appliedRevision == 7 && legacy.pid == 42 && legacy.lastStopReason == "x")
+    let bare = try XPCCodec.decode(FilterHello.self, from: json(#"{"pid":42}"#))
+    #expect(bare.filterRunning == nil)
+}
+
+@Test func filterHelloDecodesAnExplicitFilterRunningKey() throws {
+    let on = try XPCCodec.decode(FilterHello.self, from: json(#"{"pid":1,"filterRunning":true}"#))
+    let off = try XPCCodec.decode(FilterHello.self, from: json(#"{"pid":1,"filterRunning":false}"#))
+    #expect(on.filterRunning == true)
+    #expect(off.filterRunning == false)
+}
+
 // MARK: - DecisionKind
 
 @Test func decisionKindRawValuesAreTheWireNames() {
@@ -663,4 +690,136 @@ private func everyPolicyEdit() throws -> [PolicyEdit] {
     let text = String(decoding: data, as: UTF8.self).replacingOccurrences(of: editPolicyID.uuidString, with: "not-a-uuid")
     #expect(text != String(decoding: data, as: UTF8.self), "the id is present in the encoding")
     #expect(decodeFailure(PolicyEdit.self, json(text))?.code == .invalidInput)
+}
+
+// MARK: - AuditResult, AuditEntry
+
+@Test func auditResultRoundTrip() throws {
+    #expect(AuditResult.allCases == [.ok, .denied, .failed])
+    for result in AuditResult.allCases {
+        #expect(roundTrip(result) == result, "\(result)")
+    }
+    #expect(AuditResult.allCases.map(\.rawValue) == ["ok", "denied", "failed"], "stored as these names in the log")
+}
+
+@Test func auditResultDecodesFromItsRawNameAndRejectsOthers() throws {
+    #expect(try JSONDecoder().decode(AuditResult.self, from: json(#""denied""#)) == .denied)
+    for text in [#""bogus""#, #""OK""#, #""""#, "null", "1"] {
+        #expect(decodeFailure(AuditResult.self, json(text)) != nil, "\(text)")
+    }
+}
+
+private func fullAuditEntry() -> AuditEntry {
+    AuditEntry(
+        seq: 42, at: Date(timeIntervalSince1970: 1_700_000_000.25), actorUID: 501, actorName: "alice",
+        authenticatedAs: "root-admin", action: "editPolicy", target: "policy:ABC", revBefore: 3, revAfter: 4,
+        result: .denied, detail: #"{"after":4,"before":3}"#)
+}
+
+@Test func auditEntryRoundTrip() throws {
+    let entry = fullAuditEntry()
+    #expect(roundTrip(entry) == entry)
+}
+
+@Test func auditEntryWithEveryOptionalNilRoundTripsAsNil() throws {
+    let entry = AuditEntry(
+        seq: 1, at: Date(timeIntervalSince1970: 0), actorUID: nil, actorName: nil, authenticatedAs: nil, action: "daemonStart",
+        target: nil, revBefore: nil, revAfter: nil, result: .ok, detail: "{}")
+    let back = try #require(roundTrip(entry))
+    #expect(back == entry)
+    #expect(back.actorUID == nil && back.actorName == nil && back.authenticatedAs == nil)
+    #expect(back.target == nil && back.revBefore == nil && back.revAfter == nil)
+}
+
+@Test func auditEntryRoundTripsExtremeValues() throws {
+    let entry = AuditEntry(
+        seq: .max, at: Date(timeIntervalSince1970: -86_400.5), actorUID: .max, actorName: "", authenticatedAs: "",
+        action: "", target: "", revBefore: .min, revAfter: .max, result: .failed,
+        detail: "ünïcödé 日本語 🙂 \n\t\"quoted\" " + String(repeating: "x", count: 10_000))
+    #expect(roundTrip(entry) == entry)
+}
+
+@Test func auditEntryRoundTripKeepsEveryFieldDistinct() throws {
+    let base = fullAuditEntry()
+    var variants: [AuditEntry] = []
+    var changed = base; changed.seq += 1; variants.append(changed)
+    changed = base; changed.at = changed.at.addingTimeInterval(0.5); variants.append(changed)
+    changed = base; changed.actorUID = 502; variants.append(changed)
+    changed = base; changed.actorName = "bob"; variants.append(changed)
+    changed = base; changed.authenticatedAs = "other"; variants.append(changed)
+    changed = base; changed.action = "edit"; variants.append(changed)
+    changed = base; changed.target = "policy:XYZ"; variants.append(changed)
+    changed = base; changed.revBefore = 9; variants.append(changed)
+    changed = base; changed.revAfter = 9; variants.append(changed)
+    changed = base; changed.result = .ok; variants.append(changed)
+    changed = base; changed.detail = "{}"; variants.append(changed)
+    for (index, variant) in variants.enumerated() {
+        #expect(variant != base, "variant \(index) compares equal")
+        #expect(roundTrip(variant) == variant, "variant \(index)")
+    }
+}
+
+@Test func auditEntryArrayRoundTripKeepsOrder() throws {
+    let first = fullAuditEntry()
+    var second = fullAuditEntry()
+    second.seq = 41
+    second.action = "edit"
+    #expect(roundTrip([first, second]) == [first, second])
+    #expect(roundTrip([AuditEntry]()) == [])
+}
+
+@Test func auditEntryMissingARequiredFieldOrWithAnUnknownResultFailsToDecode() throws {
+    let valid = String(decoding: XPCCodec.encode(fullAuditEntry()), as: UTF8.self)
+    #expect(decodeFailure(AuditEntry.self, json(valid)) == nil, "the fixture decodes")
+    #expect(decodeFailure(AuditEntry.self, json(valid.replacingOccurrences(of: "\"denied\"", with: "\"bogus\"")))?.code == .invalidInput)
+    for text in ["", "{}", "[]", "null", #"{"seq":1}"#] {
+        #expect(decodeFailure(AuditEntry.self, json(text))?.code == .invalidInput, "\(text)")
+    }
+}
+
+// MARK: - AuditKind
+
+private let policyActions = [
+    "import", "create", "edit", "delete", "enable", "disable", "enforce", "audit", "importPolicy", "deletePolicy", "editPolicy",
+]
+private let settingsActions = ["setHistoryRetention"]
+private let protectionActions = [
+    "daemonStart", "daemonStop", "daemonUncleanStop", "filterStopped", "filterStarted", "auditLogReset", "uninstall",
+    "uninstallCancelled",
+]
+
+@Test(arguments: policyActions)
+func auditKindOfPolicyActionIsPolicy(action: String) {
+    #expect(AuditKind.of(action: action) == .policy)
+}
+
+@Test(arguments: settingsActions)
+func auditKindOfSettingsActionIsSettings(action: String) {
+    #expect(AuditKind.of(action: action) == .settings)
+}
+
+@Test(arguments: protectionActions)
+func auditKindOfProtectionActionIsProtection(action: String) {
+    #expect(AuditKind.of(action: action) == .protection)
+}
+
+@Test func auditKindOfEveryKnownAction() {
+    let known = policyActions + settingsActions + protectionActions
+    #expect(Set(known).count == known.count, "an action is listed under one kind only")
+    #expect(known.count == 20)
+    #expect(AuditKind.of(action: "readAllActivity") == .other)
+}
+
+@Test(arguments: [
+    "", " ", "unknown", "Import", "IMPORT", " import", "import ", "import\n", "daemonstart", "DaemonStart", "daemonStart ",
+    "policy.update", "policy", "settings", "protection", "other", "setHistoryRetention2", "uninstalled", "readAllActivity",
+    "readallactivity", "ünïcödé", "日本語", "import\u{0}", "importPolicyX", "edit.policy",
+])
+func auditKindOfAnUnknownActionIsOther(action: String) {
+    #expect(AuditKind.of(action: action) == .other, "\(action.debugDescription)")
+}
+
+@Test func auditKindHasTheFourGroupsTheViewFiltersBy() throws {
+    #expect(Set(AuditKind.allCases) == [.policy, .settings, .protection, .other])
+    for kind in AuditKind.allCases { #expect(roundTrip(kind) == kind) }
 }

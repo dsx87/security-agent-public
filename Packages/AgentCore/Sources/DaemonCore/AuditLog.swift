@@ -1,3 +1,4 @@
+import AgentIPC
 import Foundation
 import Synchronization
 
@@ -13,10 +14,6 @@ public struct AuditActor: Codable, Sendable, Equatable {
         self.name = name
         self.authenticatedAs = authenticatedAs
     }
-}
-
-public enum AuditResult: String, Sendable {
-    case ok, denied, failed
 }
 
 public struct AuditDraft: Sendable {
@@ -45,6 +42,10 @@ public struct AuditDraft: Sendable {
 
 public protocol AuditRecording: Sendable {
     func append(_ draft: AuditDraft, at: Date) throws
+    /// Newest first, at most 5 000: all entries for `.admin`, else the user's own and the system's.
+    func entries(viewer: Viewer) throws -> [AuditEntry]
+    /// The newest entry whose action is `a` or `b`.
+    func last(_ a: String, _ b: String) throws -> AuditEntry?
 }
 
 public enum AuditLogError: Error {
@@ -107,6 +108,47 @@ public final class AuditLog: AuditRecording {
         }
     }
 
+    public func entries(viewer: Viewer) throws -> [AuditEntry] {
+        let values: [SQLValue] = switch viewer {
+        case .admin: [.int(1), .null]
+        case .user(let uid): [.int(0), .int(Int64(uid))]
+        }
+        return try connection.withLock { db in
+            try db.query(
+                """
+                SELECT seq, at, actor_uid, actor_name, authenticated_as, action, target, rev_before, rev_after, result,
+                       detail
+                FROM entries WHERE (?1 OR actor_uid = ?2 OR actor_uid IS NULL) ORDER BY seq DESC LIMIT 5000
+                """,
+                values, Self.entry)
+        }
+    }
+
+    public func last(_ a: String, _ b: String) throws -> AuditEntry? {
+        try connection.withLock { db in
+            try db.query(
+                """
+                SELECT seq, at, actor_uid, actor_name, authenticated_as, action, target, rev_before, rev_after, result,
+                       detail
+                FROM entries WHERE action IN (?1, ?2) ORDER BY seq DESC LIMIT 1
+                """,
+                [.text(a), .text(b)], Self.entry
+            ).first
+        }
+    }
+
+    /// Nil for a row whose required columns are missing or whose result is unknown.
+    private static func entry(_ row: Row) -> AuditEntry? {
+        guard let seq = row.int(0), let at = row.real(1), let action = row.text(5),
+              let result = row.text(9).flatMap(AuditResult.init(rawValue:)), let detail = row.text(10)
+        else { return nil }
+        return AuditEntry(
+            seq: seq, at: Date(timeIntervalSince1970: at), actorUID: row.int(2).flatMap(UInt32.init(exactly:)),
+            actorName: row.text(3), authenticatedAs: row.text(4), action: action, target: row.text(6),
+            revBefore: row.int(7).flatMap(Int.init(exactly:)), revAfter: row.int(8).flatMap(Int.init(exactly:)),
+            result: result, detail: detail)
+    }
+
     /// Deletes entries older than 90 days before `now`; an entry exactly 90 days old stays.
     public func prune(now: Date) throws {
         let cutoff = try unixSeconds(now) - Self.retention
@@ -137,6 +179,14 @@ public struct UnavailableAuditLog: AuditRecording {
     public init() {}
 
     public func append(_ draft: AuditDraft, at: Date) throws {
+        throw AuditLogError.unavailable
+    }
+
+    public func entries(viewer: Viewer) throws -> [AuditEntry] {
+        throw AuditLogError.unavailable
+    }
+
+    public func last(_ a: String, _ b: String) throws -> AuditEntry? {
         throw AuditLogError.unavailable
     }
 }

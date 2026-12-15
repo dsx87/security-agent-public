@@ -55,6 +55,8 @@ import Foundation
     /// `id` is the prompt's UUID string.
     func askClosed(_ id: String)
     func filterStopping(_ reason: String)
+    /// Sent from `startFilter`: re-enabling the filter keeps the same process and connection, so no new `register`.
+    func filterStarting()
 }
 
 public enum XPCInterfaces {

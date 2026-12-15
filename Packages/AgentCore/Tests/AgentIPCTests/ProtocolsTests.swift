@@ -45,6 +45,7 @@ private final class DaemonSide: NSObject, FilterEventsProtocol {
     func askOpened(_ data: Data) { opened.append(data) }
     func askClosed(_ id: String) { closed.append(id) }
     func filterStopping(_ reason: String) { stopReasons.append(reason) }
+    func filterStarting() {}
 }
 
 private final class HostApp: NSObject, HostAppCallbackProtocol {

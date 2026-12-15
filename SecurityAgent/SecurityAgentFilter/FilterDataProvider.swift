@@ -45,6 +45,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         }
         // Flows before this point pass unfiltered; the VM check waits for this line after a reboot.
         filterLog.notice("content filter started")
+        Self.link.starting()
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
         timer.setEventHandler { Self.link.send(Self.engine.drainReport()) }
@@ -57,8 +58,19 @@ final class FilterDataProvider: NEFilterDataProvider {
         filterLog.info("filter stopping, reason \(reason.rawValue)")
         drainTimer?.cancel()
         drainTimer = nil
-        Self.link.stopping("\(reason)", report: Self.engine.drainReport())
+        Self.link.stopping(Self.name(of: reason), report: Self.engine.drainReport())
         completionHandler()
+    }
+
+    // By raw value: `internalError` needs macOS 15.1, above the deployment target.
+    private static let stopReasonNames = [
+        "none", "userInitiated", "providerFailed", "noNetworkAvailable", "unrecoverableNetworkChange", "providerDisabled",
+        "authenticationCanceled", "configurationFailed", "idleTimeout", "configurationDisabled", "configurationRemoved",
+        "superceded", "userLogout", "userSwitch", "connectionFailed", "sleep", "appUpdate", "internalError",
+    ]
+
+    private static func name(of reason: NEProviderStopReason) -> String {
+        stopReasonNames.indices.contains(reason.rawValue) ? stopReasonNames[reason.rawValue] : "reason \(reason.rawValue)"
     }
 
     override func handleNewFlow(_ flow: NEFilterFlow) -> NEFilterNewFlowVerdict {

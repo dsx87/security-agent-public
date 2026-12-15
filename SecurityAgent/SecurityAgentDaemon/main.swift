@@ -51,6 +51,9 @@ do {
     auditLog = nil
 }
 
+let events = ProtectionEvents(log: auditLog ?? UnavailableAuditLog(), now: { Date() })
+events.daemonStarted(version: version)
+
 let pruneTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
 pruneTimer.schedule(deadline: .now(), repeating: .seconds(600))
 // @Sendable: top-level code is main-actor isolated, but this runs on a utility queue.
@@ -74,7 +77,7 @@ pruneTimer.activate()
 let live = LiveState()
 let prompts = PromptHub()
 let auth = SystemAuthorizationChecker(ids: ids)
-let link = ExtensionLink(ids: ids, snapshots: snapshots, live: live, history: history, prompts: prompts)
+let link = ExtensionLink(ids: ids, snapshots: snapshots, live: live, history: history, prompts: prompts, events: events)
 let commands = DaemonCommands(
     store: store, snapshots: snapshots, live: live, auth: auth, ids: ids,
     publish: { [link] _ in link.snapshotPublished() }, audit: auditLog ?? UnavailableAuditLog(), now: { Date() },
@@ -96,6 +99,7 @@ signal(SIGTERM, SIG_IGN)
 let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 termination.setEventHandler {
     daemonLog.info("daemon stopping: SIGTERM")
+    events.daemonStopping()
     exit(EXIT_SUCCESS)
 }
 termination.activate()

@@ -17,11 +17,15 @@ public struct FilterHello: Codable, Sendable {
     public var appliedRevision: UInt64?
     public var pid: Int32
     public var lastStopReason: String?
+    /// Whether the provider is between `startFilter` and `stopFilter`; the process outlives a disabled filter. Nil from
+    /// an extension that predates the field.
+    public var filterRunning: Bool?
 
-    public init(appliedRevision: UInt64?, pid: Int32, lastStopReason: String?) {
+    public init(appliedRevision: UInt64?, pid: Int32, lastStopReason: String?, filterRunning: Bool? = nil) {
         self.appliedRevision = appliedRevision
         self.pid = pid
         self.lastStopReason = lastStopReason
+        self.filterRunning = filterRunning
     }
 }
 
@@ -183,6 +187,62 @@ public enum HistoryRange: String, Codable, Sendable, CaseIterable {
         case .fiveMinutes: 300
         case .oneHour: 3_600
         case .day: 86_400
+        }
+    }
+}
+
+public enum AuditResult: String, Codable, Sendable, CaseIterable {
+    case ok, denied, failed
+}
+
+/// One audit-log entry as stored. A nil `actorUID` is the daemon itself.
+public struct AuditEntry: Codable, Sendable, Equatable {
+    public var seq: Int64
+    public var at: Date
+    public var actorUID: UInt32?
+    public var actorName: String?
+    public var authenticatedAs: String?
+    public var action: String
+    public var target: String?
+    public var revBefore: Int?
+    public var revAfter: Int?
+    public var result: AuditResult
+    /// The stored JSON text.
+    public var detail: String
+
+    public init(
+        seq: Int64, at: Date, actorUID: UInt32?, actorName: String?, authenticatedAs: String?, action: String,
+        target: String?, revBefore: Int?, revAfter: Int?, result: AuditResult, detail: String
+    ) {
+        self.seq = seq
+        self.at = at
+        self.actorUID = actorUID
+        self.actorName = actorName
+        self.authenticatedAs = authenticatedAs
+        self.action = action
+        self.target = target
+        self.revBefore = revBefore
+        self.revAfter = revAfter
+        self.result = result
+        self.detail = detail
+    }
+}
+
+public enum AuditKind: String, Codable, Sendable, CaseIterable {
+    case policy, settings, protection, other
+
+    public static func of(action: String) -> AuditKind {
+        switch action {
+        case "import", "create", "edit", "delete", "enable", "disable", "enforce", "audit", "importPolicy",
+             "deletePolicy", "editPolicy":
+            .policy
+        case "setHistoryRetention":
+            .settings
+        case "daemonStart", "daemonStop", "daemonUncleanStop", "filterStopped", "filterStarted", "auditLogReset",
+             "uninstall", "uninstallCancelled":
+            .protection
+        default:
+            .other
         }
     }
 }

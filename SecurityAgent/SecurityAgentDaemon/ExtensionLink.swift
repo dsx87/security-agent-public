@@ -13,6 +13,7 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
     private let live: LiveState
     private let history: HistoryStore?
     private let prompts: PromptHub
+    private let events: ProtectionEvents
     private let queue: DispatchQueue
     private let historyQueue: DispatchQueue
     /// Reports waiting on `historyQueue`.
@@ -29,12 +30,16 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
     private static let maxBackoffSeconds = 30
     private static let historyQueueLimit = 1_000
 
-    init(ids: AgentIdentifiers, snapshots: SnapshotState, live: LiveState, history: HistoryStore?, prompts: PromptHub) {
+    init(
+        ids: AgentIdentifiers, snapshots: SnapshotState, live: LiveState, history: HistoryStore?, prompts: PromptHub,
+        events: ProtectionEvents
+    ) {
         self.ids = ids
         self.snapshots = snapshots
         self.live = live
         self.history = history
         self.prompts = prompts
+        self.events = events
         queue = DispatchQueue(label: ids.prefix + ".extension-link")
         historyQueue = DispatchQueue(label: ids.prefix + ".history", qos: .utility)
     }
@@ -140,7 +145,13 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
         queue.async {
             self.lastStopReason = reason
             self.lastContact = Date()
+            self.events.filterStopped(reason: reason)
         }
+    }
+
+    func filterStarting() {
+        daemonLog.info("filter starting")
+        queue.async { self.events.filterStarted() }
     }
 
     // MARK: Queue-confined
@@ -196,6 +207,7 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
         appliedRevision = hello.appliedRevision
         if let reason = hello.lastStopReason { lastStopReason = reason }
         daemonLog.info("extension connected, applied revision \(hello.appliedRevision.map(String.init) ?? "none", privacy: .public)")
+        events.filterConnected(running: hello.filterRunning)
         sendCurrentSnapshot()
     }
 
@@ -231,7 +243,10 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
     private func connectionLost(_ current: UInt64) {
         guard connectionIfCurrent(current) != nil else { return }
         connection = nil
-        if registered { daemonLog.error("extension connection lost") }
+        if registered {
+            daemonLog.error("extension connection lost")
+            events.filterStopped(reason: "connection lost")
+        }
         registered = false
         // Here rather than on register: the extension resends its open prompts right after replying to register,
         // and those can arrive before the reply is handled on `queue`.

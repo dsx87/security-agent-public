@@ -1,4 +1,5 @@
 import Foundation
+import AgentIPC
 import DaemonCore
 import Testing
 
@@ -551,6 +552,238 @@ func appendWithNonFiniteTimeThrowsAndStoresNothing(time: Double) throws {
         #expect(throws: AuditLogError.unavailable) { try log.append(draft(action: "a\(n)"), at: ts(now0)) }
     }
     #expect(throws: AuditLogError.unavailable) { try log.append(draft(result: .denied), at: Date.distantPast) }
+}
+
+// MARK: - Unavailable log reads
+
+@Test func unavailableLogReadsThrow() {
+    let log: any AuditRecording = UnavailableAuditLog()
+    #expect(throws: AuditLogError.unavailable) { try log.entries(viewer: .admin) }
+    #expect(throws: AuditLogError.unavailable) { try log.entries(viewer: .user(501)) }
+    #expect(throws: AuditLogError.unavailable) { try log.last("a", "b") }
+}
+
+// MARK: - Read
+
+private func user(_ uid: UInt32?, _ name: String? = nil) -> AuditActor {
+    AuditActor(uid: uid, name: name, authenticatedAs: nil)
+}
+
+@Test func entriesOfAnEmptyLogAreEmptyForEveryViewer() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let log = try AuditLog(url: auditURL(dir))
+    #expect(try log.entries(viewer: .admin).isEmpty)
+    #expect(try log.entries(viewer: .user(501)).isEmpty)
+    #expect(try log.last("a", "b") == nil)
+}
+
+@Test func entriesReturnEveryStoredFieldFieldForField() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let log = try AuditLog(url: auditURL(dir))
+    try log.append(
+        AuditDraft(
+            actor: AuditActor(uid: 501, name: "alice", authenticatedAs: "root-admin"), action: "edit", target: "policy:ABC",
+            revBefore: 3, revAfter: 4, result: .denied, detail: Data(#"{"k":"ü 日本語"}"#.utf8)),
+        at: ts(1_700_000_000.25))
+    try log.append(
+        AuditDraft(
+            actor: systemActor, action: "daemonStart", target: nil, revBefore: nil, revAfter: nil, result: .failed,
+            detail: Data()),
+        at: ts(now0))
+    let entries = try log.entries(viewer: .admin)
+    #expect(entries == [
+        AuditEntry(
+            seq: 2, at: ts(now0), actorUID: nil, actorName: nil, authenticatedAs: nil, action: "daemonStart", target: nil,
+            revBefore: nil, revAfter: nil, result: .failed, detail: ""),
+        AuditEntry(
+            seq: 1, at: ts(1_700_000_000.25), actorUID: 501, actorName: "alice", authenticatedAs: "root-admin", action: "edit",
+            target: "policy:ABC", revBefore: 3, revAfter: 4, result: .denied, detail: #"{"k":"ü 日本語"}"#),
+    ])
+}
+
+@Test func entriesRoundTripExtremeValues() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let log = try AuditLog(url: auditURL(dir))
+    try log.append(
+        draft(actor: AuditActor(uid: UInt32.max, name: "", authenticatedAs: ""), revBefore: Int.min, revAfter: Int.max),
+        at: ts(-86_400.5))
+    let entry = try #require(try log.entries(viewer: .admin).first)
+    #expect(entry.actorUID == UInt32.max)
+    #expect(entry.actorName == "" && entry.authenticatedAs == "")
+    #expect(entry.revBefore == Int.min && entry.revAfter == Int.max)
+    #expect(entry.at == ts(-86_400.5))
+    #expect(try log.entries(viewer: .user(UInt32.max)).count == 1)
+}
+
+@Test func entriesAreNewestFirstBySeq() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let log = try AuditLog(url: auditURL(dir))
+    for n in 0..<6 { try log.append(draft(action: "a\(n)"), at: ts(now0 + Double(n))) }
+    #expect(try log.entries(viewer: .admin).map(\.action) == ["a5", "a4", "a3", "a2", "a1", "a0"])
+    #expect(try log.entries(viewer: .admin).map(\.seq) == [6, 5, 4, 3, 2, 1])
+}
+
+@Test func entriesOrderBySeqNotTimeWhenTheClockStepsBack() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let log = try AuditLog(url: auditURL(dir))
+    let times: [Double] = [now0 + 100, now0 + 50, now0 + 200, now0 - 1_000, now0 + 200]
+    for (n, time) in times.enumerated() { try log.append(draft(action: "a\(n)"), at: ts(time)) }
+    let entries = try log.entries(viewer: .admin)
+    #expect(entries.map(\.action) == ["a4", "a3", "a2", "a1", "a0"])
+    #expect(entries.map(\.at) == times.reversed().map(ts))
+    #expect(try log.entries(viewer: .user(501)).map(\.action) == ["a4", "a3", "a2", "a1", "a0"], "system entries, same order")
+}
+
+@Test func userSeesOwnAndSystemEntriesOnly() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let log = try AuditLog(url: auditURL(dir))
+    let rows: [(String, AuditActor)] = [
+        ("own1", user(501, "alice")), ("other", user(502, "bob")), ("system1", systemActor), ("root", user(0, "root")),
+        ("own2", user(501, "alice")), ("system2", systemActor), ("max", user(UInt32.max)), ("other2", user(5_010)),
+    ]
+    for (action, actor) in rows { try log.append(draft(actor: actor, action: action), at: ts(now0)) }
+    #expect(try log.entries(viewer: .user(501)).map(\.action) == ["system2", "own2", "system1", "own1"])
+    #expect(try log.entries(viewer: .user(502)).map(\.action) == ["system2", "system1", "other"])
+    #expect(try log.entries(viewer: .user(0)).map(\.action) == ["system2", "root", "system1"], "uid 0 is a user, not the system")
+    #expect(try log.entries(viewer: .user(UInt32.max)).map(\.action) == ["max", "system2", "system1"])
+    #expect(try log.entries(viewer: .user(999)).map(\.action) == ["system2", "system1"])
+}
+
+@Test func userNeverSeesAnotherUsersEntriesOverRandomLogs() throws {
+    for seed in [UInt64(5), 6, 7] {
+        let dir = try TempDir()
+        defer { dir.remove() }
+        let log = try AuditLog(url: auditURL(dir))
+        var generator = SeededGenerator(seed: seed)
+        let uids: [UInt32?] = [nil, 0, 1, 501, 502, UInt32.max]
+        var model: [(action: String, uid: UInt32?)] = []
+        for n in 0..<60 {
+            let uid = generator.pick(uids)
+            try log.append(draft(actor: user(uid), action: "e\(n)"), at: ts(now0))
+            model.append(("e\(n)", uid))
+        }
+        for viewer in uids.compactMap({ $0 }) {
+            let want = model.filter { $0.uid == nil || $0.uid == viewer }.map(\.action).reversed()
+            #expect(try log.entries(viewer: .user(viewer)).map(\.action) == Array(want), "seed \(seed) viewer \(viewer)")
+        }
+        #expect(try log.entries(viewer: .admin).map(\.action) == model.map(\.action).reversed(), "seed \(seed)")
+    }
+}
+
+@Test func adminSeesAll() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let log = try AuditLog(url: auditURL(dir))
+    for (n, uid) in [UInt32?]([501, nil, 502, 0, nil, UInt32.max]).enumerated() {
+        try log.append(draft(actor: user(uid), action: "a\(n)"), at: ts(now0))
+    }
+    let entries = try log.entries(viewer: .admin)
+    #expect(entries.map(\.action) == ["a5", "a4", "a3", "a2", "a1", "a0"])
+    #expect(entries.map(\.actorUID) == [UInt32.max, nil, 0, 502, nil, 501])
+}
+
+@Test func entriesReturnAtMost5000NewestAndKeepTheirOrder() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let url = auditURL(dir)
+    let log = try AuditLog(url: url)
+    try log.append(draft(actor: user(501), action: "mine"), at: ts(now0))
+    try sqlExec(url, """
+        WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5000)
+        INSERT INTO entries(at, action, result, detail) SELECT 1, 'bulk', 'ok', '{}' FROM c;
+        """)
+    #expect(try sqlInt(url, "SELECT count(*) FROM entries") == 5_001)
+    let admin = try log.entries(viewer: .admin)
+    #expect(admin.count == 5_000)
+    #expect(admin.first?.seq == 5_001 && admin.last?.seq == 2, "the oldest entry is the one dropped")
+    let user501 = try log.entries(viewer: .user(501))
+    #expect(user501.count == 5_000, "system rows fill the cap; the oldest own entry falls off")
+    #expect(!user501.contains { $0.action == "mine" })
+}
+
+@Test func entriesSkipARowWithAnUnknownResultAndKeepTheRest() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let url = auditURL(dir)
+    let log = try AuditLog(url: url)
+    try log.append(draft(action: "a"), at: ts(now0))
+    try sqlExec(url, "INSERT INTO entries(at, action, result, detail) VALUES (1, 'bad', 'bogus', '{}');")
+    try log.append(draft(action: "c"), at: ts(now0))
+    #expect(try log.entries(viewer: .admin).map(\.action) == ["c", "a"])
+}
+
+@Test func entriesAreReadFromAReopenedLog() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let url = auditURL(dir)
+    do { try AuditLog(url: url).append(draft(actor: user(501), action: "before"), at: ts(now0)) }
+    let log = try AuditLog(url: url)
+    try log.append(draft(actor: user(501), action: "after"), at: ts(now0 + 1))
+    #expect(try log.entries(viewer: .user(501)).map(\.action) == ["after", "before"])
+}
+
+@Test func lastFindsNewestOfTwoActions() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let log = try AuditLog(url: auditURL(dir))
+    for action in ["start", "x", "stop", "y", "start", "z"] { try log.append(draft(action: action), at: ts(now0)) }
+    let last = try #require(try log.last("start", "stop"))
+    #expect(last.action == "start" && last.seq == 5)
+    try log.append(draft(action: "stop"), at: ts(now0))
+    #expect(try log.last("start", "stop")?.action == "stop")
+    #expect(try log.last("start", "stop")?.seq == 7)
+}
+
+@Test func lastIsSymmetricInItsArguments() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let log = try AuditLog(url: auditURL(dir))
+    for action in ["a", "b", "c", "a"] { try log.append(draft(action: action), at: ts(now0)) }
+    #expect(try log.last("a", "b")?.seq == 4)
+    #expect(try log.last("b", "a")?.seq == 4)
+    #expect(try log.last("b", "c")?.seq == 3)
+    #expect(try log.last("c", "c")?.seq == 3)
+}
+
+@Test func lastIsNilWhenNeitherActionIsPresent() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let log = try AuditLog(url: auditURL(dir))
+    for action in ["a", "b", "start"] { try log.append(draft(action: action), at: ts(now0)) }
+    #expect(try log.last("x", "y") == nil)
+    #expect(try log.last("Start", "STOP") == nil, "action names match exactly")
+    #expect(try log.last("star", "sta%") == nil, "no prefix or wildcard matching")
+    #expect(try log.last("", "") == nil)
+}
+
+@Test func lastOrdersBySeqNotTimeAndIsNotScopedToAnActor() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let log = try AuditLog(url: auditURL(dir))
+    try log.append(draft(actor: user(502), action: "a"), at: ts(now0 + 500))
+    try log.append(draft(actor: user(501), action: "b"), at: ts(now0 - 500))
+    let last = try #require(try log.last("a", "b"))
+    #expect(last.action == "b" && last.seq == 2 && last.actorUID == 501 && last.at == ts(now0 - 500))
+}
+
+@Test func lastReturnsEveryFieldOfTheEntry() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let log = try AuditLog(url: auditURL(dir))
+    try log.append(
+        AuditDraft(
+            actor: AuditActor(uid: 7, name: "n", authenticatedAs: "adm"), action: "uninstall", target: "t", revBefore: 1,
+            revAfter: 2, result: .failed, detail: Data("{\"d\":1}".utf8)),
+        at: ts(now0))
+    #expect(try log.last("uninstall", "uninstallCancelled") == AuditEntry(
+        seq: 1, at: ts(now0), actorUID: 7, actorName: "n", authenticatedAs: "adm", action: "uninstall", target: "t",
+        revBefore: 1, revAfter: 2, result: .failed, detail: "{\"d\":1}"))
 }
 
 // MARK: - Concurrency

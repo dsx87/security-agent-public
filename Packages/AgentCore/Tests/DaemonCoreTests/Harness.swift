@@ -56,6 +56,31 @@ final class RecordedAudit: AuditRecording {
         }
     }
 
+    /// `seq` is the 1-based append order; reads ignore `failing`.
+    func entries(viewer: Viewer) throws -> [AuditEntry] {
+        stored.filter { entry in
+            switch viewer {
+            case .admin: true
+            case .user(let uid): entry.actorUID == nil || entry.actorUID == uid
+            }
+        }.reversed()
+    }
+
+    func last(_ a: String, _ b: String) throws -> AuditEntry? {
+        stored.last { $0.action == a || $0.action == b }
+    }
+
+    private var stored: [AuditEntry] {
+        entries.enumerated().map { index, entry in
+            let draft = entry.draft
+            return AuditEntry(
+                seq: Int64(index + 1), at: entry.at, actorUID: draft.actor.uid, actorName: draft.actor.name,
+                authenticatedAs: draft.actor.authenticatedAs, action: draft.action, target: draft.target,
+                revBefore: draft.revBefore, revAfter: draft.revAfter, result: draft.result,
+                detail: String(decoding: draft.detail, as: UTF8.self))
+        }
+    }
+
     var entries: [(draft: AuditDraft, at: Date)] { state.withLock { $0.entries } }
     func setFailing(_ failing: Bool) { state.withLock { $0.failing = failing } }
 }
