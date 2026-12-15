@@ -24,6 +24,8 @@ import Foundation
     func history(_ range: String, allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
     /// Replies `XPCResponse<[RuleHits]>`, empty when the daemon has no history.
     func ruleHits(_ reply: @escaping @Sendable (Data) -> Void)
+    /// Replies `XPCResponse<[AuditEntry]>`, newest first. `authorization` is empty unless `allUsers`.
+    func auditEntries(allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
 }
 
 /// Daemon → host app, exported by the app on the same connection.

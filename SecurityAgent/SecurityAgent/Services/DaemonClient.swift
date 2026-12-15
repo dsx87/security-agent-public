@@ -106,6 +106,15 @@ import PolicyModel
         }
     }
 
+    /// The daemon keeps no grant for this read, so every all-users call authorizes.
+    func auditEntries(allUsers: Bool) async throws(XPCError) -> [AuditEntry] {
+        var authorization = Data()
+        if allUsers { authorization = try await authorize(ids.readAllRight) }
+        return try await call([AuditEntry].self) { service, reply in
+            service.auditEntries(allUsers: allUsers, authorization: authorization, reply: reply)
+        }
+    }
+
     // MARK: Private
 
     /// The daemon keeps a read-all grant per connection until a call with `allUsers: false`, so `allUsers` calls

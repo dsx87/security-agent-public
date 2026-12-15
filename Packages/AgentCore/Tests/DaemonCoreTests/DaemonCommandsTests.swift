@@ -1211,3 +1211,273 @@ func invalidInputIsNotRecordedAsFailed() throws {
     #expect(h.audit.entries.count == 2, "60 s of monotonic time: recorded although the wall clock went back")
     #expect(h.audit.entries.last?.at == h.clock.now, "entries still carry the wall time")
 }
+
+// MARK: - Audit entries
+
+private let systemActor = AuditActor(uid: nil, name: nil, authenticatedAs: nil)
+
+private func appendEntry(_ h: Harness, _ action: String, by actor: AuditActor) throws {
+    try h.audit.append(
+        AuditDraft(actor: actor, action: action, target: nil, revBefore: nil, revAfter: nil, result: .ok, detail: denied),
+        at: TestClock.start)
+}
+
+/// Appends one entry per `(action, uid)` in order; a nil uid is the daemon itself.
+private func seededLog(_ h: Harness, _ items: [(String, UInt32?)]) throws {
+    for (action, uid) in items {
+        try appendEntry(h, action, by: uid.map { caller($0) } ?? systemActor)
+    }
+}
+
+private let mixedLog: [(String, UInt32?)] = [
+    ("a501", 501), ("a502", 502), ("sys1", nil), ("a0", 0), ("b501", 501), ("sys2", nil), ("a503", 503),
+]
+
+@Test func userReadsOnlyOwnAndSystemEntriesNewestFirst() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    let entries = try #require(okValue(h.commands.auditEntries(caller: caller(501), allUsers: false, authorization: Data())))
+    #expect(entries.map(\.action) == ["sys2", "b501", "sys1", "a501"])
+    #expect(entries.map(\.seq) == [6, 5, 3, 1])
+    #expect(h.auth.calls.isEmpty, "an own-user read asks for no right")
+    #expect(h.audit.entries.count == mixedLog.count, "an own-user read records nothing")
+}
+
+@Test func userReadIgnoresAuthorizationData() throws {
+    let h = try Harness(readAll: false)
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    let entries = try #require(okValue(h.commands.auditEntries(caller: caller(502), allUsers: false, authorization: authForm)))
+    #expect(entries.map(\.action) == ["sys2", "sys1", "a502"])
+    #expect(h.auth.calls.isEmpty)
+}
+
+@Test func rootWithoutAllUsersSeesOnlyItsOwnAndSystemEntries() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    let entries = try #require(okValue(h.commands.auditEntries(caller: caller(0), allUsers: false, authorization: Data())))
+    #expect(entries.map(\.action) == ["sys2", "a0", "sys1"])
+}
+
+@Test func userWithNoEntriesOfTheirOwnSeesOnlySystemEntries() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    let entries = try #require(okValue(h.commands.auditEntries(caller: caller(999), allUsers: false, authorization: Data())))
+    #expect(entries.map(\.action) == ["sys2", "sys1"])
+    #expect(entries.allSatisfy { $0.actorUID == nil })
+}
+
+@Test func emptyLogRepliesWithAnEmptyList() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.commands.auditEntries(caller: caller(501), allUsers: false, authorization: Data()))?.isEmpty == true)
+    #expect(okValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm))?.isEmpty == true)
+}
+
+@Test func adminAllUsersReadSeesEveryEntryNewestFirst() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    let entries = try #require(okValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm)))
+    #expect(entries.map(\.action) == ["a503", "sys2", "b501", "a0", "sys1", "a502", "a501"])
+    #expect(h.auth.rightsAsked == [ids.readAllRight])
+    #expect(h.auth.calls.first?.externalForm == authForm)
+    #expect(h.audit.entries.count == mixedLog.count, "a granted read records nothing")
+}
+
+@Test func entriesCarryTheStoredFields() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    h.clock.set(Date(timeIntervalSince1970: 1_700_000_123))
+    let actor = AuditActor(uid: 501, name: "alice", authenticatedAs: "admin")
+    try h.audit.append(
+        AuditDraft(
+            actor: actor, action: "editPolicy", target: testID(1), revBefore: 2, revAfter: 3, result: .failed,
+            detail: json(#"{"k":1}"#)),
+        at: h.clock.now)
+    let entry = try #require(okValue(h.commands.auditEntries(caller: caller(501), allUsers: false, authorization: Data())).flatMap(\.first))
+    #expect(entry == AuditEntry(
+        seq: 1, at: Date(timeIntervalSince1970: 1_700_000_123), actorUID: 501, actorName: "alice", authenticatedAs: "admin",
+        action: "editPolicy", target: testID(1), revBefore: 2, revAfter: 3, result: .failed, detail: #"{"k":1}"#))
+}
+
+@Test(arguments: [false, true])
+func auditReadWithoutACallerUIDIsNotAuthorized(allUsers: Bool) throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    let response = h.commands.auditEntries(
+        caller: AuditActor(uid: nil, name: nil, authenticatedAs: nil), allUsers: allUsers, authorization: authForm)
+    #expect(failureValue(response)?.code == .notAuthorized)
+    #expect(h.auth.calls.isEmpty)
+    #expect(h.audit.entries.count == mixedLog.count, "nothing is recorded for a caller that cannot be identified")
+}
+
+@Test func allUsersNeedsAdminOnEveryCall() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+
+    #expect(okValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm))?.count == 7)
+    #expect(okValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm))?.count == 7)
+    #expect(h.auth.rightsAsked == [ids.readAllRight, ids.readAllRight], "each granted call is checked again")
+
+    h.auth.setGranted([])
+    let refused = h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm)
+    #expect(failureValue(refused)?.code == .notAuthorized, "the earlier grants give nothing")
+    let probe = h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: Data())
+    #expect(failureValue(probe)?.code == .notAuthorized, "an empty authorization is refused too")
+    #expect(h.auth.rightsAsked == Array(repeating: ids.readAllRight, count: 4))
+
+    h.auth.setGranted([ids.readAllRight])
+    let again = okValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm))
+    #expect(again?.count == 8, "the 7 seeded entries and the recorded denial")
+    #expect(again?.first?.action == "readAllActivity")
+    #expect(h.auth.rightsAsked.count == 5)
+}
+
+@Test func anAllUsersGrantForOneCallerDoesNotCarryToAnotherCaller() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    #expect(okValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm)) != nil)
+    h.auth.setGranted([])
+    #expect(failureValue(h.commands.auditEntries(caller: caller(502), allUsers: true, authorization: authForm))?.code == .notAuthorized)
+    let own = try #require(okValue(h.commands.auditEntries(caller: caller(502), allUsers: false, authorization: Data())))
+    #expect(own.map(\.action) == ["readAllActivity", "sys2", "sys1", "a502"], "the own-user view still works after a refusal")
+}
+
+@Test func modifyRightDoesNotGrantAnAllUsersRead() throws {
+    let h = try Harness(modify: true, readAll: false)
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    #expect(failureValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm))?.code == .notAuthorized)
+    #expect(h.auth.rightsAsked == [ids.readAllRight])
+}
+
+@Test func deniedAllUsersRecordsReadAllActivity() throws {
+    let h = try Harness(readAll: false)
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    let spoofed = AuditActor(uid: 501, name: "alice", authenticatedAs: "mallory")
+    let response = h.commands.auditEntries(caller: spoofed, allUsers: true, authorization: authForm)
+    #expect(failureValue(response)?.code == .notAuthorized)
+    #expect(h.audit.entries.count == mixedLog.count + 1)
+    expectDenied(h, mixedLog.count, action: "readAllActivity", uid: 501, name: "alice")
+}
+
+@Test func deniedAllUsersCallsAreThrottledToOneEntryPerMinutePerUID() throws {
+    let h = try Harness(readAll: false)
+    defer { h.dir.remove() }
+    let start = TestClock.start
+    let ask = { (uid: UInt32, data: Data) in
+        _ = h.commands.auditEntries(caller: caller(uid), allUsers: true, authorization: data)
+    }
+
+    ask(501, authForm)
+    h.clock.set(start.addingTimeInterval(59.999))
+    ask(501, authForm)
+    #expect(h.audit.entries.count == 1, "inside 60 s: dropped")
+
+    ask(502, authForm)
+    #expect(h.audit.entries.count == 2, "another UID is recorded")
+    expectDenied(h, 1, action: "readAllActivity", uid: 502, name: "user502", at: start.addingTimeInterval(59.999))
+
+    h.clock.set(start.addingTimeInterval(60))
+    ask(501, authForm)
+    #expect(h.audit.entries.count == 3, "at 60 s: recorded again")
+    expectDenied(h, 2, action: "readAllActivity", uid: 501, name: "user501", at: start.addingTimeInterval(60))
+
+    ask(501, Data())
+    #expect(h.audit.entries.count == 3, "an empty authorization is never recorded")
+}
+
+@Test func deniedReadsDoNotShareAThrottleWindowWithOtherActions() throws {
+    let h = try Harness(modify: false, readAll: false)
+    defer { h.dir.remove() }
+    _ = h.importPolicy(policyJSON())
+    _ = h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm)
+    #expect(h.audit.entries.map(\.draft.action) == ["importPolicy", "readAllActivity"])
+}
+
+@Test func deniedAllUsersEntryIsRecordedEvenWhenTheLogCannotBeRead() throws {
+    let h = try Harness(readAll: false)
+    defer { h.dir.remove() }
+    h.audit.setFailingReads(true)
+    #expect(failureValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm))?.code == .notAuthorized)
+    #expect(h.audit.entries.map(\.draft.action) == ["readAllActivity"])
+}
+
+@Test func deniedReadStillRepliesNotAuthorizedWhenTheDenialCannotBeRecorded() throws {
+    let h = try Harness(readAll: false)
+    defer { h.dir.remove() }
+    h.audit.setFailing(true)
+    #expect(failureValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm))?.code == .notAuthorized)
+    #expect(h.audit.entries.isEmpty)
+}
+
+@Test func deniedAllUsersReadRevealsNothingButIsVisibleToTheCallerAfterwards() throws {
+    let h = try Harness(readAll: false)
+    defer { h.dir.remove() }
+    try seededLog(h, [("a502", 502)])
+    _ = h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm)
+    let own = try #require(okValue(h.commands.auditEntries(caller: caller(501), allUsers: false, authorization: Data())))
+    #expect(own.map(\.action) == ["readAllActivity"])
+    #expect(own.first?.result == .denied)
+    #expect(own.first?.actorUID == 501)
+    let other = try #require(okValue(h.commands.auditEntries(caller: caller(502), allUsers: false, authorization: Data())))
+    #expect(other.map(\.action) == ["a502"], "another user does not see the denial")
+}
+
+@Test(arguments: [false, true])
+func unavailableLogRepliesUnavailable(allUsers: Bool) throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    h.audit.setFailingReads(true)
+    let response = h.commands.auditEntries(caller: caller(501), allUsers: allUsers, authorization: allUsers ? authForm : Data())
+    #expect(failureValue(response)?.code == .unavailable)
+    #expect(h.audit.entries.count == mixedLog.count)
+}
+
+@Test func readRecoversWhenTheLogComesBack() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, [("a501", 501)])
+    h.audit.setFailingReads(true)
+    #expect(failureValue(h.commands.auditEntries(caller: caller(501), allUsers: false, authorization: Data()))?.code == .unavailable)
+    h.audit.setFailingReads(false)
+    #expect(okValue(h.commands.auditEntries(caller: caller(501), allUsers: false, authorization: Data()))?.map(\.action) == ["a501"])
+}
+
+@Test func unavailableLogDoesNotHideAnAuthorizationRefusal() throws {
+    let h = try Harness(readAll: false)
+    defer { h.dir.remove() }
+    h.audit.setFailingReads(true)
+    let nameless = AuditActor(uid: nil, name: nil, authenticatedAs: nil)
+    #expect(failureValue(h.commands.auditEntries(caller: nameless, allUsers: false, authorization: Data()))?.code == .notAuthorized)
+}
+
+@Test func concurrentReadsAllSucceedWithoutSharedGrants() async throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    let commands = h.commands
+    let counts = await withTaskGroup(of: Int?.self, returning: [Int?].self) { group in
+        for index in 0..<40 {
+            let allUsers = index % 2 == 0
+            group.addTask {
+                let response = commands.auditEntries(
+                    caller: caller(501), allUsers: allUsers, authorization: allUsers ? authForm : Data())
+                return okValue(response)?.count
+            }
+        }
+        return await group.reduce(into: []) { $0.append($1) }
+    }
+    #expect(counts.filter { $0 == 7 }.count == 20)
+    #expect(counts.filter { $0 == 4 }.count == 20)
+    #expect(h.auth.calls.count == 20, "every all-users call asked for the right")
+}

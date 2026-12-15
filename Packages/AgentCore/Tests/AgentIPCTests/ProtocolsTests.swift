@@ -112,6 +112,9 @@ private final class Daemon: NSObject, DaemonServiceProtocol {
     func ruleHits(_ reply: @escaping @Sendable (Data) -> Void) {
         reply(XPCCodec.encode(XPCResponse<[RuleHits]>.ok([])))
     }
+    func auditEntries(allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        reply(XPCCodec.encode(XPCResponse<[AuditEntry]>.ok([])))
+    }
 }
 
 /// Collects replies that the stubs deliver synchronously.

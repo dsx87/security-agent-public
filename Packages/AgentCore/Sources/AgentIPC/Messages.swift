@@ -226,6 +226,13 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         self.result = result
         self.detail = detail
     }
+
+    public static func exportJSON(_ entries: [AuditEntry]) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(entries)
+    }
 }
 
 public enum AuditKind: String, Codable, Sendable, CaseIterable {

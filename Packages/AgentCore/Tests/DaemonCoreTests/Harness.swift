@@ -45,6 +45,7 @@ final class RecordedAudit: AuditRecording {
     private struct State {
         var entries: [(draft: AuditDraft, at: Date)] = []
         var failing = false
+        var failingReads = false
     }
 
     private let state = Mutex(State())
@@ -56,9 +57,10 @@ final class RecordedAudit: AuditRecording {
         }
     }
 
-    /// `seq` is the 1-based append order; reads ignore `failing`.
+    /// `seq` is the 1-based append order; reads ignore `failing` and fail under `failingReads`.
     func entries(viewer: Viewer) throws -> [AuditEntry] {
-        stored.filter { entry in
+        if state.withLock({ $0.failingReads }) { throw AuditLogError.unavailable }
+        return stored.filter { entry in
             switch viewer {
             case .admin: true
             case .user(let uid): entry.actorUID == nil || entry.actorUID == uid
@@ -67,7 +69,8 @@ final class RecordedAudit: AuditRecording {
     }
 
     func last(_ a: String, _ b: String) throws -> AuditEntry? {
-        stored.last { $0.action == a || $0.action == b }
+        if state.withLock({ $0.failingReads }) { throw AuditLogError.unavailable }
+        return stored.last { $0.action == a || $0.action == b }
     }
 
     private var stored: [AuditEntry] {
@@ -83,6 +86,7 @@ final class RecordedAudit: AuditRecording {
 
     var entries: [(draft: AuditDraft, at: Date)] { state.withLock { $0.entries } }
     func setFailing(_ failing: Bool) { state.withLock { $0.failing = failing } }
+    func setFailingReads(_ failing: Bool) { state.withLock { $0.failingReads = failing } }
 }
 
 /// A settable clock for `DaemonCommands`; starts at a fixed instant so entries never depend on the wall clock.

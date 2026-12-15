@@ -823,3 +823,92 @@ func auditKindOfAnUnknownActionIsOther(action: String) {
     #expect(Set(AuditKind.allCases) == [.policy, .settings, .protection, .other])
     for kind in AuditKind.allCases { #expect(roundTrip(kind) == kind) }
 }
+
+// MARK: - AuditEntry export
+
+private func exportedText(_ entries: [AuditEntry]) throws -> String {
+    String(decoding: try AuditEntry.exportJSON(entries), as: UTF8.self)
+}
+
+private func decodeExport(_ data: Data) throws -> [AuditEntry] {
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    return try decoder.decode([AuditEntry].self, from: data)
+}
+
+private let fullEntry = AuditEntry(
+    seq: 7, at: Date(timeIntervalSince1970: 1_700_000_000), actorUID: 501, actorName: "alice", authenticatedAs: "admin",
+    action: "setHistoryRetention", target: "history_retention", revBefore: 1, revAfter: 2, result: .ok,
+    detail: #"{"after":6,"before":24}"#)
+
+private let sparseEntry = AuditEntry(
+    seq: 8, at: Date(timeIntervalSince1970: 1_700_086_399), actorUID: nil, actorName: nil, authenticatedAs: nil,
+    action: "daemonStart", target: nil, revBefore: nil, revAfter: nil, result: .denied, detail: "{}")
+
+@Test func exportJSONSortedKeysAndISODates() throws {
+    let text = try exportedText([fullEntry])
+    let expected = """
+        [
+          {
+            "action" : "setHistoryRetention",
+            "actorName" : "alice",
+            "actorUID" : 501,
+            "at" : "2023-11-14T22:13:20Z",
+            "authenticatedAs" : "admin",
+            "detail" : "{\\"after\\":6,\\"before\\":24}",
+            "result" : "ok",
+            "revAfter" : 2,
+            "revBefore" : 1,
+            "seq" : 7,
+            "target" : "history_retention"
+          }
+        ]
+        """
+    #expect(text == expected)
+}
+
+@Test func exportJSONIsPrettyPrintedAndKeepsEntryOrder() throws {
+    let text = try exportedText([sparseEntry, fullEntry])
+    #expect(text.contains("\n  {\n    \"action\""))
+    let first = try #require(text.range(of: "\"seq\" : 8"))
+    let second = try #require(text.range(of: "\"seq\" : 7"))
+    #expect(first.lowerBound < second.lowerBound, "entries stay in the given order")
+}
+
+@Test func exportJSONOmitsNilFieldsAndWritesTheUTCDay() throws {
+    let text = try exportedText([sparseEntry])
+    #expect(text.contains("\"at\" : \"2023-11-15T22:13:19Z\""))
+    #expect(text.contains("\"result\" : \"denied\""))
+    for key in ["actorUID", "actorName", "authenticatedAs", "target", "revBefore", "revAfter"] {
+        #expect(!text.contains("\"\(key)\""), "\(key)")
+    }
+}
+
+@Test func exportJSONRoundTripsThroughAnISO8601Decoder() throws {
+    let unicode = AuditEntry(
+        seq: 9, at: Date(timeIntervalSince1970: 1_800_000_000), actorUID: 0, actorName: "ünïcödé 日本語", authenticatedAs: nil,
+        action: "import", target: "a/b \"c\"", revBefore: nil, revAfter: 0, result: .failed, detail: "{\"k\":\"v\\n\"}")
+    let entries = [fullEntry, sparseEntry, unicode]
+    #expect(try decodeExport(try AuditEntry.exportJSON(entries)) == entries)
+}
+
+@Test func exportJSONOfNoEntriesDecodesToNoEntries() throws {
+    let data = try AuditEntry.exportJSON([])
+    #expect(try decodeExport(data).isEmpty)
+    #expect(String(decoding: data, as: UTF8.self).hasPrefix("["))
+}
+
+@Test func exportJSONIsDeterministic() throws {
+    let entries = [fullEntry, sparseEntry]
+    #expect(try AuditEntry.exportJSON(entries) == AuditEntry.exportJSON(entries))
+}
+
+@Test func exportJSONRoundTripsEveryResult() throws {
+    let entries = AuditResult.allCases.enumerated().map { index, result in
+        AuditEntry(
+            seq: Int64(index), at: Date(timeIntervalSince1970: 1_700_000_000 + Double(index)), actorUID: 1, actorName: "u",
+            authenticatedAs: nil, action: "x", target: nil, revBefore: nil, revAfter: nil, result: result, detail: "{}")
+    }
+    #expect(entries.count == 3)
+    #expect(try decodeExport(try AuditEntry.exportJSON(entries)) == entries)
+}

@@ -196,6 +196,14 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         }
     }
 
+    /// On `adminQueue`: an all-users call waits on the admin dialog every time.
+    func auditEntries(allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        adminQueue.async {
+            reply(XPCCodec.encode(
+                self.commands.auditEntries(caller: self.caller, allUsers: allUsers, authorization: authorization)))
+        }
+    }
+
     func connectionInvalidated() {
         queue.async { self.stopPush() }
         promptQueue.async { self.prompts.unsubscribe(self.promptSubscriber) }

@@ -121,6 +121,22 @@ public final class DaemonCommands: Sendable {
         return .success(.admin)
     }
 
+    /// Stateless: an all-users call needs `readAllRight` every time.
+    public func auditEntries(caller: AuditActor, allUsers: Bool, authorization: Data) -> XPCResponse<[AuditEntry]> {
+        let scope: Viewer
+        switch viewer(caller: caller, allUsers: allUsers, authorization: authorization) {
+        case .failure(let error): return .failure(error)
+        case .success(let viewer): scope = viewer
+        }
+        do {
+            return .ok(try audit.entries(viewer: scope))
+        } catch {
+            daemonLog.error("could not read the audit log")
+            daemonLog.debug("audit read failure: \(String(describing: error), privacy: .private)")
+            return .failure(XPCError(code: .unavailable, message: "The change log is not available."))
+        }
+    }
+
     // MARK: Authorization
 
     /// The caller with the authenticating admin's name, or nil when denied. A denial with non-empty authorization
