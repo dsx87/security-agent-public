@@ -89,7 +89,9 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
     }
 
     func status(_ reply: @escaping @Sendable (Data) -> Void) {
-        reply(XPCCodec.encode(XPCResponse.ok(link.status(version: version))))
+        var status = link.status(version: version)
+        status.historyRetentionHours = commands.historyRetentionHours
+        reply(XPCCodec.encode(XPCResponse.ok(status)))
     }
 
     func listPolicies(_ reply: @escaping @Sendable (Data) -> Void) {
@@ -201,6 +203,13 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         adminQueue.async {
             reply(XPCCodec.encode(
                 self.commands.auditEntries(caller: self.caller, allUsers: allUsers, authorization: authorization)))
+        }
+    }
+
+    func setHistoryRetention(_ hours: Int, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        adminQueue.async {
+            reply(XPCCodec.encode(
+                self.commands.setHistoryRetention(hours, authorization: authorization, caller: self.caller)))
         }
     }
 

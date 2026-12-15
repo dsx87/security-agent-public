@@ -23,7 +23,8 @@ private final class FormGatedAuthorization: AuthorizationChecking, Sendable {
 private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> DaemonCommands {
     DaemonCommands(
         store: try PolicyStore(directory: dir.url), snapshots: SnapshotState(), live: LiveState(), auth: auth, ids: ids,
-        publish: { _ in }, audit: RecordedAudit(), now: { Date() }, rulesChanged: { _, _ in })
+        publish: { _ in }, audit: RecordedAudit(), now: { Date() }, rulesChanged: { _, _ in },
+        settings: SettingsStore(directory: dir.url), retentionChanged: { _ in })
 }
 
 // MARK: - Own user

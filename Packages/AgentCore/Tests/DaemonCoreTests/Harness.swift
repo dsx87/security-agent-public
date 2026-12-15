@@ -144,6 +144,13 @@ final class RulesChangedRecorder: Sendable {
     }
 }
 
+/// The hours passed to `retentionChanged`, in call order.
+final class RetentionRecorder: Sendable {
+    private let storage = Mutex<[Int]>([])
+    var all: [Int] { storage.withLock { $0 } }
+    var callback: @Sendable (Int) -> Void { { [self] hours in storage.withLock { $0.append(hours) } } }
+}
+
 func caller(_ uid: UInt32) -> AuditActor {
     AuditActor(uid: uid, name: "user\(uid)", authenticatedAs: nil)
 }
@@ -160,6 +167,8 @@ struct Harness {
     let audit: RecordedAudit
     let clock: TestClock
     let changes: RulesChangedRecorder
+    let settings: SettingsStore
+    let retentions: RetentionRecorder
     let commands: DaemonCommands
 
     init(modify: Bool = true, readAll: Bool = true, live: LiveState = LiveState()) throws {
@@ -177,10 +186,13 @@ struct Harness {
         self.clock = clock
         let changes = RulesChangedRecorder(published: published)
         self.changes = changes
+        settings = SettingsStore(directory: dir.url)
+        let retentions = RetentionRecorder()
+        self.retentions = retentions
         commands = DaemonCommands(
             store: store, snapshots: snapshots, live: live, auth: auth, ids: Self.ids,
             publish: published.publish, audit: audit, now: { clock.now }, clock: { clock.monotonic },
-            rulesChanged: changes.callback)
+            rulesChanged: changes.callback, settings: settings, retentionChanged: retentions.callback)
     }
 
     func importPolicy(_ data: Data, as actor: AuditActor = caller(501)) -> XPCResponse<Policy> {
@@ -197,5 +209,9 @@ struct Harness {
 
     func editPolicy(data: Data, as actor: AuditActor = caller(501)) -> XPCResponse<Policy> {
         commands.editPolicy(data, authorization: authForm, caller: actor)
+    }
+
+    func setHistoryRetention(_ hours: Int, as actor: AuditActor = caller(501)) -> XPCResponse<Empty> {
+        commands.setHistoryRetention(hours, authorization: authForm, caller: actor)
     }
 }

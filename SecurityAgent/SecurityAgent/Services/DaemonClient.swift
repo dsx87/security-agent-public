@@ -61,6 +61,13 @@ import PolicyModel
         }
     }
 
+    func setHistoryRetention(_ hours: Int) async throws(XPCError) {
+        let authorization = try await authorize(ids.modifyRight)
+        _ = try await call(AgentIPC.Empty.self) { service, reply in
+            service.setHistoryRetention(hours, authorization: authorization, reply: reply)
+        }
+    }
+
     func ruleHits() async throws(XPCError) -> [RuleHits] {
         try await call([RuleHits].self) { service, reply in service.ruleHits(reply) }
     }

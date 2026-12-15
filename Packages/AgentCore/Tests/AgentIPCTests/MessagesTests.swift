@@ -185,6 +185,28 @@ import Testing
     for variant in variants { expectSame(try #require(roundTrip(variant)), variant) }
 }
 
+@Test func daemonStatusDecodesWithoutRetention() throws {
+    let legacy = try XPCCodec.decode(
+        DaemonStatus.self, from: json(#"{"version":"1.2.3","snapshotRevision":4,"extensionConnected":true}"#))
+    #expect(legacy.historyRetentionHours == nil)
+    #expect(legacy.version == "1.2.3" && legacy.snapshotRevision == 4 && legacy.extensionConnected)
+}
+
+@Test(arguments: [1, 6, 72])
+func daemonStatusDecodesAnExplicitRetention(hours: Int) throws {
+    let decoded = try XPCCodec.decode(
+        DaemonStatus.self,
+        from: json(#"{"version":"v","snapshotRevision":1,"extensionConnected":false,"historyRetentionHours":\#(hours)}"#))
+    #expect(decoded.historyRetentionHours == hours)
+}
+
+@Test func daemonStatusRoundTripsRetentionAndItsAbsence() throws {
+    var with = status()
+    with.historyRetentionHours = 6
+    #expect(try #require(roundTrip(with)).historyRetentionHours == 6)
+    #expect(try #require(roundTrip(status())).historyRetentionHours == nil)
+}
+
 @Test func emptyRoundTrips() throws {
     #expect(roundTrip(Empty()) != nil)
 }

@@ -33,9 +33,13 @@ do {
     exit(EXIT_FAILURE)
 }
 
+let settings = SettingsStore(directory: stateDirectory)
+
 let history: HistoryStore?
 do {
-    history = try HistoryStore(url: stateDirectory.appendingPathComponent("history.sqlite"))
+    history = try HistoryStore(
+        url: stateDirectory.appendingPathComponent("history.sqlite"),
+        retention: TimeInterval(settings.historyRetentionHours) * 3600)
 } catch {
     daemonLog.error("could not open the history database; running without history")
     daemonLog.debug("history open failure: \(String(describing: error), privacy: .private)")
@@ -88,7 +92,8 @@ let commands = DaemonCommands(
             daemonLog.error("could not clear rule hits")
             daemonLog.debug("rule hits clear failure: \(String(describing: error), privacy: .private)")
         }
-    })
+    },
+    settings: settings, retentionChanged: { [history] hours in history?.setRetention(TimeInterval(hours) * 3600) })
 let listenerDelegate = DaemonListenerDelegate(
     commands: commands, live: live, link: link, prompts: prompts, history: history, ids: ids, version: version)
 let listener = NSXPCListener(machServiceName: ids.daemonMachService)

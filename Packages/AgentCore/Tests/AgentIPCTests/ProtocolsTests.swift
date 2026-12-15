@@ -115,6 +115,9 @@ private final class Daemon: NSObject, DaemonServiceProtocol {
     func auditEntries(allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
         reply(XPCCodec.encode(XPCResponse<[AuditEntry]>.ok([])))
     }
+    func setHistoryRetention(_ hours: Int, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        reply(XPCCodec.encode(XPCResponse<Empty>.ok(Empty())))
+    }
 }
 
 /// Collects replies that the stubs deliver synchronously.

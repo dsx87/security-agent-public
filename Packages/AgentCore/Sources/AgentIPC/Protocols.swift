@@ -26,6 +26,8 @@ import Foundation
     func ruleHits(_ reply: @escaping @Sendable (Data) -> Void)
     /// Replies `XPCResponse<[AuditEntry]>`, newest first. `authorization` is empty unless `allUsers`.
     func auditEntries(allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
+    /// `hours` is 1–72; replies `XPCResponse<Empty>`.
+    func setHistoryRetention(_ hours: Int, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
 }
 
 /// Daemon → host app, exported by the app on the same connection.

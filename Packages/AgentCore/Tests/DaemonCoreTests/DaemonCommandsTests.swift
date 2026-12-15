@@ -1481,3 +1481,254 @@ func unavailableLogRepliesUnavailable(allUsers: Bool) throws {
     #expect(counts.filter { $0 == 4 }.count == 20)
     #expect(h.auth.calls.count == 20, "every all-users call asked for the right")
 }
+
+// MARK: - History retention
+
+private let retentionAction = "setHistoryRetention"
+private let retentionTarget = "history_retention"
+
+private func retentionDetail(before: Int, after: Int) -> Data {
+    Data(#"{"after":\#(after),"before":\#(before)}"#.utf8)
+}
+
+private func expectRetentionEntry(
+    _ h: Harness, _ index: Int, before: Int, after: Int, context: String = "",
+    sourceLocation: SourceLocation = #_sourceLocation
+) {
+    let entries = h.audit.entries
+    guard entries.indices.contains(index) else {
+        Issue.record("no entry \(index) (\(entries.count) written) \(context)", sourceLocation: sourceLocation)
+        return
+    }
+    let draft = entries[index].draft
+    #expect(draft.result == .ok, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.action == retentionAction, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.target == retentionTarget, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.revBefore == nil && draft.revAfter == nil, "\(context)", sourceLocation: sourceLocation)
+    #expect(
+        draft.detail == retentionDetail(before: before, after: after),
+        "\(context): \(String(decoding: draft.detail, as: UTF8.self))", sourceLocation: sourceLocation)
+    #expect(
+        draft.actor == AuditActor(uid: 501, name: "user501", authenticatedAs: "admin"), "\(context)",
+        sourceLocation: sourceLocation)
+    #expect(entries[index].at == h.clock.now, "\(context)", sourceLocation: sourceLocation)
+}
+
+private func freshStoreHours(_ h: Harness) -> Int { SettingsStore(directory: h.dir.url).historyRetentionHours }
+
+@Test func retentionChangeWritesOneEntry() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.setHistoryRetention(6)) != nil)
+    #expect(h.audit.entries.count == 1)
+    expectRetentionEntry(h, 0, before: 24, after: 6)
+    #expect(h.retentions.all == [6])
+    #expect(h.settings.historyRetentionHours == 6)
+    #expect(freshStoreHours(h) == 6)
+    #expect(h.commands.historyRetentionHours == 6)
+}
+
+@Test func retentionChangeChecksTheModifyRightWithTheCallersAuthorizationForm() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    _ = h.setHistoryRetention(6)
+    #expect(h.auth.calls == [FakeAuthorization.Call(externalForm: authForm, right: ids.modifyRight)])
+}
+
+@Test func retentionChangesRecordTheValueBeforeEachChange() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.setHistoryRetention(6)) != nil)
+    h.clock.advance(by: 5)
+    #expect(okValue(h.setHistoryRetention(72)) != nil)
+    h.clock.advance(by: 5)
+    #expect(okValue(h.setHistoryRetention(1)) != nil)
+    #expect(h.audit.entries.count == 3)
+    #expect(h.audit.entries.map(\.draft.detail) == [
+        retentionDetail(before: 24, after: 6), retentionDetail(before: 6, after: 72),
+        retentionDetail(before: 72, after: 1),
+    ])
+    #expect(h.retentions.all == [6, 72, 1])
+    #expect(freshStoreHours(h) == 1)
+}
+
+@Test(arguments: [1, 72])
+func retentionAcceptsTheRangeBoundaries(hours: Int) throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.setHistoryRetention(hours)) != nil)
+    #expect(h.retentions.all == [hours])
+    #expect(freshStoreHours(h) == hours)
+}
+
+@Test func retentionChangeDoesNotTouchThePolicyState() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.importPolicy(policyJSON())) != nil)
+    let before = observe(h).files.filter { $0.key.hasPrefix("policies") }
+    let published = h.published.all.count
+    _ = h.setHistoryRetention(6)
+    #expect(observe(h).files.filter { $0.key.hasPrefix("policies") } == before)
+    #expect(h.published.all.count == published)
+    #expect(h.changes.calls.count == 1)
+}
+
+@Test(arguments: [0, 73, -1, 100, Int.max, Int.min])
+func retentionOutOfRangeChangesNothing(hours: Int) throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    let before = tree(h.dir.url)
+    #expect(failureValue(h.setHistoryRetention(hours))?.code == .invalidInput, "\(hours)")
+    #expect(h.audit.entries.isEmpty, "\(hours)")
+    #expect(h.retentions.all.isEmpty, "\(hours)")
+    #expect(h.settings.historyRetentionHours == 24, "\(hours)")
+    #expect(freshStoreHours(h) == 24, "\(hours)")
+    #expect(tree(h.dir.url) == before, "\(hours)")
+}
+
+@Test func retentionOutOfRangeAfterAChangeKeepsTheChangedValue() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    _ = h.setHistoryRetention(6)
+    #expect(failureValue(h.setHistoryRetention(73))?.code == .invalidInput)
+    #expect(h.audit.entries.count == 1)
+    #expect(h.retentions.all == [6])
+    #expect(freshStoreHours(h) == 6)
+}
+
+@Test(arguments: [6, 0, 73])
+func retentionDeniedRecordsAndChangesNothing(hours: Int) throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    let before = tree(h.dir.url)
+    #expect(failureValue(h.setHistoryRetention(hours))?.code == .notAuthorized, "\(hours)")
+    #expect(h.audit.entries.count == 1, "\(hours)")
+    expectDenied(h, 0, action: retentionAction, uid: 501, name: "user501", context: "\(hours)")
+    #expect(h.retentions.all.isEmpty, "\(hours)")
+    #expect(h.settings.historyRetentionHours == 24, "\(hours)")
+    #expect(tree(h.dir.url) == before, "\(hours)")
+}
+
+@Test func retentionWithOnlyTheReadAllRightIsNotAuthorized() throws {
+    let h = try Harness(modify: false, readAll: true)
+    defer { h.dir.remove() }
+    #expect(failureValue(h.setHistoryRetention(6))?.code == .notAuthorized)
+    #expect(h.retentions.all.isEmpty)
+    #expect(freshStoreHours(h) == 24)
+}
+
+@Test func retentionDeniedStillRepliesNotAuthorizedWhenTheDenialCannotBeRecorded() throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    h.audit.setFailing(true)
+    #expect(failureValue(h.setHistoryRetention(6))?.code == .notAuthorized)
+    #expect(h.retentions.all.isEmpty)
+    #expect(freshStoreHours(h) == 24)
+}
+
+@Test(.enabled(if: getuid() != 0, notRootReason))
+func retentionStoreFailureRecordsFailed() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try setMode(0o500, h.dir.url)
+    #expect(failureValue(h.setHistoryRetention(6))?.code == .storageFailed)
+    #expect(h.audit.entries.count == 1)
+    let draft = h.audit.entries[0].draft
+    #expect(draft.result == .failed)
+    #expect(draft.action == retentionAction)
+    #expect(draft.target == retentionTarget)
+    #expect(draft.actor == AuditActor(uid: 501, name: "user501", authenticatedAs: "admin"))
+    #expect(h.retentions.all.isEmpty)
+    #expect(h.settings.historyRetentionHours == 24)
+    try setMode(0o700, h.dir.url)
+    #expect(freshStoreHours(h) == 24)
+}
+
+@Test(.enabled(if: getuid() != 0, notRootReason))
+func retentionStoreFailureStillRepliesStorageFailedWhenTheFailedEntryCannotBeRecorded() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try setMode(0o500, h.dir.url)
+    h.audit.setFailing(true)
+    #expect(failureValue(h.setHistoryRetention(6))?.code == .storageFailed)
+    #expect(h.audit.entries.isEmpty)
+    #expect(h.retentions.all.isEmpty)
+    #expect(h.settings.historyRetentionHours == 24)
+}
+
+@Test func retentionAppendFailureRestoresSetting() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    h.audit.setFailing(true)
+    #expect(failureValue(h.setHistoryRetention(6))?.code == .storageFailed)
+    #expect(h.audit.entries.isEmpty)
+    #expect(h.settings.historyRetentionHours == 24)
+    #expect(freshStoreHours(h) == 24)
+    #expect(h.retentions.all.isEmpty)
+}
+
+@Test func retentionAppendFailureRestoresAPreviouslyChangedValue() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.setHistoryRetention(12)) != nil)
+    h.audit.setFailing(true)
+    #expect(failureValue(h.setHistoryRetention(6))?.code == .storageFailed)
+    #expect(h.settings.historyRetentionHours == 12)
+    #expect(freshStoreHours(h) == 12)
+    #expect(h.retentions.all == [12])
+    #expect(h.audit.entries.count == 1)
+    h.audit.setFailing(false)
+    #expect(okValue(h.setHistoryRetention(6)) != nil)
+    expectRetentionEntry(h, 1, before: 12, after: 6)
+    #expect(h.retentions.all == [12, 6])
+}
+
+@Test func retentionRepeatedSameValueIsRecordedEachTime() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.setHistoryRetention(6)) != nil)
+    #expect(okValue(h.setHistoryRetention(6)) != nil)
+    #expect(h.audit.entries.map(\.draft.detail) == [
+        retentionDetail(before: 24, after: 6), retentionDetail(before: 6, after: 6),
+    ])
+    #expect(h.retentions.all == [6, 6])
+}
+
+@Test func retentionSequencesNeverLeaveAnUnrecordedChange() throws {
+    var rng = SeededGenerator(seed: 0x5E77_1465)
+    let h = try Harness()
+    defer { h.dir.remove() }
+    var model = 24
+    var applied: [Int] = []
+    var recorded: [Data] = []
+    let values = [0, 1, 2, 6, 24, 48, 71, 72, 73, -5, 1000]
+    for step in 0..<150 {
+        let allowed = rng.int(0..<4) != 0
+        let auditFails = rng.int(0..<3) == 0
+        let hours = rng.pick(values)
+        h.auth.setGranted(allowed ? [ids.modifyRight] : [])
+        h.audit.setFailing(auditFails)
+        h.clock.advance(by: 61)
+        let before = h.audit.entries.filter { $0.draft.result == .ok }.count
+        let response = h.setHistoryRetention(hours)
+        let context = "seed 0x5E771465 step \(step): hours \(hours) allowed \(allowed) auditFails \(auditFails)"
+        let okEntries = h.audit.entries.filter { $0.draft.result == .ok }
+        if !allowed {
+            #expect(failureValue(response)?.code == .notAuthorized, "\(context)")
+        } else if !(1...72).contains(hours) {
+            #expect(failureValue(response)?.code == .invalidInput, "\(context)")
+        } else if auditFails {
+            #expect(failureValue(response)?.code == .storageFailed, "\(context)")
+        } else {
+            #expect(okValue(response) != nil, "\(context)")
+            recorded.append(retentionDetail(before: model, after: hours))
+            applied.append(hours)
+            model = hours
+        }
+        #expect(okEntries.count == before + (okValue(response) != nil ? 1 : 0), "\(context)")
+        #expect(okEntries.map(\.draft.detail) == recorded, "\(context)")
+        #expect(h.retentions.all == applied, "\(context)")
+        #expect(h.settings.historyRetentionHours == model, "\(context)")
+        #expect(freshStoreHours(h) == model, "\(context)")
+    }
+}

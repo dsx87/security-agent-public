@@ -36,6 +36,8 @@ public struct DaemonStatus: Codable, Sendable {
     public var extensionAppliedRevision: UInt64?
     public var lastExtensionContact: Date?
     public var lastFilterStopReason: String?
+    /// Nil from a daemon that predates the setting.
+    public var historyRetentionHours: Int?
 
     public init(
         version: String, snapshotRevision: UInt64, extensionConnected: Bool, extensionAppliedRevision: UInt64?,

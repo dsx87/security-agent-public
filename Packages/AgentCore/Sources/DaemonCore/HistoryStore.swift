@@ -10,7 +10,6 @@ import Synchronization
 /// moved aside to `<name>.old` and recreated.
 public final class HistoryStore: Sendable {
     private let connection: Mutex<Connection>
-    private let retention: TimeInterval
     private let decisionLimit: Int64
     private let keysPerOriginMinute: Int64
     private let rowLimit: Int64
@@ -20,7 +19,6 @@ public final class HistoryStore: Sendable {
         url: URL, retention: TimeInterval = 86_400, decisionLimit: Int = 100_000, keysPerOriginMinute: Int = 200,
         rowLimit: Int = 20_000, bucketRowLimit: Int = 500_000
     ) throws {
-        self.retention = retention
         self.decisionLimit = Int64(decisionLimit)
         self.keysPerOriginMinute = Int64(keysPerOriginMinute)
         self.rowLimit = Int64(rowLimit)
@@ -33,7 +31,13 @@ public final class HistoryStore: Sendable {
             daemonLog.error("history database was unreadable or had an unknown schema version; moved it aside")
             opened = try Connection.open(url)
         }
+        opened.retention = retention
         connection = Mutex(opened)
+    }
+
+    /// `retention` in seconds; the next `record` and `prune` use it.
+    public func setRetention(_ retention: TimeInterval) {
+        connection.withLock { $0.retention = retention }
     }
 
     public func record(_ report: FilterReport, now: Date) throws {
@@ -56,7 +60,7 @@ public final class HistoryStore: Sendable {
                     try db.addRuleHits(count.rule, enforced: 0, audit: Int64(clamping: count.count), at: at)
                 }
                 try db.capDecisions(decisionLimit)
-                if try db.capBuckets(bucketRowLimit, windowStart: now.timeIntervalSince1970 - retention) {
+                if try db.capBuckets(bucketRowLimit, windowStart: now.timeIntervalSince1970 - db.retention) {
                     daemonLog.info("history reached its bucket row limit and dropped minutes inside the retention window")
                 }
             }
@@ -136,9 +140,9 @@ public final class HistoryStore: Sendable {
 
     /// Deletes buckets and decisions older than `now - retention`, then origins nothing refers to. `rule_hits` stay.
     public func prune(now: Date) throws {
-        let cutoff = try unixSeconds(now) - retention
-        let cutoffMinute = try unixMinute(cutoff)
         try connection.withLock { db in
+            let cutoff = try unixSeconds(now) - db.retention
+            let cutoffMinute = try unixMinute(cutoff)
             try db.transaction {
                 try db.run("DELETE FROM flow_buckets WHERE minute <= ?1 AND last_seen < ?2", [.int(cutoffMinute), .real(cutoff)])
                 db.bucketRows -= db.changes
@@ -189,6 +193,7 @@ private final class Connection {
         """
 
     private let sql: SQLiteConnection
+    var retention: TimeInterval = 0
     // Kept in memory so the caps need no count(*) scan per record; restored when a transaction rolls back.
     var bucketRows: Int64 = 0
     var decisionRows: Int64 = 0
