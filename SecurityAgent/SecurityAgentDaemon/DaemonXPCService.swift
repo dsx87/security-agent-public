@@ -33,7 +33,9 @@ final class DaemonListenerDelegate: NSObject, NSXPCListenerDelegate {
         newConnection.exportedInterface = XPCInterfaces.daemonService()
         newConnection.exportedObject = service
         newConnection.remoteObjectInterface = XPCInterfaces.hostAppCallback()
-        newConnection.invalidationHandler = { [weak service] in service?.connectionInvalidated() }
+        // Strong: the cleanup (prompt unsubscribe, uninstall cancel) must run even if the connection has already
+        // released its exported object. No cycle: the service holds the connection weakly.
+        newConnection.invalidationHandler = { service.connectionInvalidated() }
         newConnection.activate()
         return true
     }
@@ -213,9 +215,27 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         }
     }
 
+    /// The uninstall is armed for this connection, so its loss can disarm it.
+    func uninstall(authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        adminQueue.async {
+            reply(XPCCodec.encode(self.commands.uninstall(
+                caller: self.caller, owner: self.promptSubscriber, authorization: authorization)))
+        }
+    }
+
+    func cancelUninstall(_ reply: @escaping @Sendable (Data) -> Void) {
+        adminQueue.async {
+            self.commands.cancelUninstall(owner: self.promptSubscriber)
+            reply(XPCCodec.encode(XPCResponse.ok(Empty())))
+        }
+    }
+
+    /// The cancel goes on the serial `adminQueue`, after any uninstall still waiting on the admin dialog, so a dead
+    /// connection never leaves one armed.
     func connectionInvalidated() {
         queue.async { self.stopPush() }
         promptQueue.async { self.prompts.unsubscribe(self.promptSubscriber) }
+        adminQueue.async { self.commands.cancelUninstall(owner: self.promptSubscriber) }
     }
 
     func pushAskOpened(_ prompt: Data) {

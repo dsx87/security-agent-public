@@ -70,6 +70,17 @@ import PolicyModel
         }
     }
 
+    func uninstall() async throws(XPCError) {
+        let authorization = try await authorize(ids.modifyRight)
+        _ = try await call(AgentIPC.Empty.self) { service, reply in
+            service.uninstall(authorization: authorization, reply: reply)
+        }
+    }
+
+    func cancelUninstall() async throws(XPCError) {
+        _ = try await call(AgentIPC.Empty.self) { service, reply in service.cancelUninstall(reply) }
+    }
+
     func ruleHits() async throws(XPCError) -> [RuleHits] {
         try await call([RuleHits].self) { service, reply in service.ruleHits(reply) }
     }

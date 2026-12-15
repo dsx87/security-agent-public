@@ -120,6 +120,12 @@ private final class Daemon: NSObject, DaemonServiceProtocol {
     func setHistoryRetention(_ hours: Int, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
         reply(XPCCodec.encode(XPCResponse<Empty>.ok(Empty())))
     }
+    func uninstall(authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        reply(XPCCodec.encode(XPCResponse<Empty>.ok(Empty())))
+    }
+    func cancelUninstall(_ reply: @escaping @Sendable (Data) -> Void) {
+        reply(XPCCodec.encode(XPCResponse<Empty>.ok(Empty())))
+    }
 }
 
 /// Collects replies that the stubs deliver synchronously.

@@ -23,6 +23,7 @@ public final class DaemonCommands: Sendable {
     private let retentionChanged: @Sendable (Int) -> Void
     private let mutations = Mutex(())
     private let lastDenied = Mutex([String: ContinuousClock.Instant]())
+    private let pending = Mutex<(owner: AskRelay.Subscriber, actor: AuditActor)?>(nil)
 
     /// `rulesChanged` is called after a published change with the policy id and the ids of rules it added or removed;
     /// `retentionChanged` after a recorded history retention change, with the new hours.
@@ -162,6 +163,54 @@ public final class DaemonCommands: Sendable {
             }
             retentionChanged(hours)
             return .ok(Empty())
+        }
+    }
+
+    /// True while an uninstall is armed: the daemon deletes its state directory when it next stops.
+    public var pendingUninstall: Bool { pending.withLock { $0 != nil } }
+
+    /// Records the uninstall and arms the deletion for `owner`'s connection; deletes nothing. A later uninstall
+    /// replaces the owner.
+    public func uninstall(caller: AuditActor, owner: AskRelay.Subscriber, authorization: Data) -> XPCResponse<Empty> {
+        let action = "uninstall"
+        guard let actor = authorize(authorization, right: ids.modifyRight, method: action, caller: caller) else {
+            return .failure(Self.notAuthorized)
+        }
+        return mutations.withLock { _ in
+            do {
+                try audit.append(
+                    AuditDraft(
+                        actor: actor, action: action, target: nil, revBefore: nil, revAfter: nil, result: .ok,
+                        detail: Data("{}".utf8)),
+                    at: now())
+            } catch {
+                return .failure(storageFailed("record the change", error))
+            }
+            pending.withLock { $0 = (owner, caller) }
+            return .ok(Empty())
+        }
+    }
+
+    /// Disarms an uninstall armed by `owner` and records it under the uninstall's caller; for anyone else does nothing.
+    /// Needs no authorization: it only restores the safe state.
+    public func cancelUninstall(owner: AskRelay.Subscriber) {
+        mutations.withLock { _ in
+            let cancelled: AuditActor? = pending.withLock { armed in
+                guard let current = armed, current.owner == owner else { return nil }
+                armed = nil
+                return current.actor
+            }
+            guard let actor = cancelled else { return }
+            do {
+                try audit.append(
+                    AuditDraft(
+                        actor: actor, action: "uninstallCancelled", target: nil, revBefore: nil, revAfter: nil,
+                        result: .ok, detail: Data("{}".utf8)),
+                    at: now())
+            } catch {
+                daemonLog.error("could not record a cancelled uninstall")
+                daemonLog.debug("uninstall cancel entry failure: \(String(describing: error), privacy: .private)")
+            }
         }
     }
 

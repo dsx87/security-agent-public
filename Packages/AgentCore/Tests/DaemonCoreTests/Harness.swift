@@ -214,4 +214,8 @@ struct Harness {
     func setHistoryRetention(_ hours: Int, as actor: AuditActor = caller(501)) -> XPCResponse<Empty> {
         commands.setHistoryRetention(hours, authorization: authForm, caller: actor)
     }
+
+    func uninstall(owner: AskRelay.Subscriber, as actor: AuditActor = caller(501)) -> XPCResponse<Empty> {
+        commands.uninstall(caller: actor, owner: owner, authorization: authForm)
+    }
 }

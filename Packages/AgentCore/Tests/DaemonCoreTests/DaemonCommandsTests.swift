@@ -1732,3 +1732,339 @@ func retentionStoreFailureStillRepliesStorageFailedWhenTheFailedEntryCannotBeRec
         #expect(freshStoreHours(h) == model, "\(context)")
     }
 }
+
+// MARK: - Uninstall
+
+private let uninstallAction = "uninstall"
+private let cancelAction = "uninstallCancelled"
+
+private func expectUninstallEntry(
+    _ h: Harness, _ index: Int, action: String = uninstallAction, uid: UInt32 = 501, authenticated: Bool = true,
+    context: String = "", sourceLocation: SourceLocation = #_sourceLocation
+) {
+    let entries = h.audit.entries
+    guard entries.indices.contains(index) else {
+        Issue.record("no entry \(index) (\(entries.count) written) \(context)", sourceLocation: sourceLocation)
+        return
+    }
+    let draft = entries[index].draft
+    #expect(draft.result == .ok, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.action == action, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.target == nil, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.revBefore == nil && draft.revAfter == nil, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.detail == denied, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.actor.uid == uid && draft.actor.name == "user\(uid)", "\(context)", sourceLocation: sourceLocation)
+    if authenticated {
+        #expect(draft.actor.authenticatedAs == "admin", "\(context)", sourceLocation: sourceLocation)
+    }
+    #expect(entries[index].at == h.clock.now, "\(context)", sourceLocation: sourceLocation)
+}
+
+/// A state directory with a policy, a settings file and a stand-in audit file, to prove an uninstall leaves them alone.
+private func populated() throws -> Harness {
+    let h = try Harness()
+    #expect(okValue(h.importPolicy(policyJSON())) != nil)
+    #expect(okValue(h.setHistoryRetention(6)) != nil)
+    try Data("audit".utf8).write(to: h.dir.sub("audit.sqlite"))
+    try Data("history".utf8).write(to: h.dir.sub("history.sqlite"))
+    h.clock.advance(by: 61)
+    return h
+}
+
+@Test func uninstallRecordsEntryAndDeletesNothing() throws {
+    let h = try populated()
+    defer { h.dir.remove() }
+    let files = tree(h.dir.url)
+    let entriesBefore = h.audit.entries.count
+    let published = h.published.all.count
+    let policies = try h.store.all()
+    h.auth.clearCalls()
+    #expect(!h.commands.pendingUninstall)
+
+    #expect(okValue(h.uninstall(owner: 7)) != nil)
+
+    #expect(h.audit.entries.count == entriesBefore + 1)
+    expectUninstallEntry(h, entriesBefore)
+    #expect(h.commands.pendingUninstall)
+    #expect(tree(h.dir.url) == files)
+    #expect(try h.store.all() == policies)
+    #expect(h.settings.historyRetentionHours == 6)
+    #expect(freshStoreHours(h) == 6)
+    #expect(h.published.all.count == published, "uninstall must not publish a snapshot")
+    #expect(h.auth.calls == [FakeAuthorization.Call(externalForm: authForm, right: ids.modifyRight)])
+}
+
+@Test func uninstallDeniedChangesNothing() throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    try Data("audit".utf8).write(to: h.dir.sub("audit.sqlite"))
+    let files = tree(h.dir.url)
+
+    #expect(failureValue(h.uninstall(owner: 7, as: caller(501)))?.code == .notAuthorized)
+
+    #expect(h.audit.entries.count == 1)
+    expectDenied(h, 0, action: uninstallAction, uid: 501, name: "user501")
+    #expect(!h.commands.pendingUninstall)
+    #expect(tree(h.dir.url) == files)
+}
+
+@Test func uninstallWithOnlyTheReadAllRightIsNotAuthorized() throws {
+    let h = try Harness(modify: false, readAll: true)
+    defer { h.dir.remove() }
+    #expect(failureValue(h.uninstall(owner: 7))?.code == .notAuthorized)
+    #expect(!h.commands.pendingUninstall)
+}
+
+@Test func uninstallDeniedStillRepliesNotAuthorizedWhenTheDenialCannotBeRecorded() throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    h.audit.setFailing(true)
+    #expect(failureValue(h.uninstall(owner: 7))?.code == .notAuthorized)
+    #expect(!h.commands.pendingUninstall)
+}
+
+@Test func emptyAuthorizationDeniedUninstallRecordsNothingAndArmsNothing() throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    let response = h.commands.uninstall(caller: caller(501), owner: 7, authorization: Data())
+    #expect(failureValue(response)?.code == .notAuthorized)
+    #expect(h.audit.entries.isEmpty)
+    #expect(!h.commands.pendingUninstall)
+}
+
+@Test func deniedUninstallLeavesAnArmedUninstallOwnedByItsOriginalOwner() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 1)) != nil)
+    h.auth.setGranted([])
+    #expect(failureValue(h.uninstall(owner: 2))?.code == .notAuthorized)
+    #expect(h.commands.pendingUninstall)
+    h.commands.cancelUninstall(owner: 2)
+    #expect(h.commands.pendingUninstall, "the denied caller must not have become the owner")
+    h.commands.cancelUninstall(owner: 1)
+    #expect(!h.commands.pendingUninstall)
+}
+
+@Test func uninstallAppendFailureFailsAndArmsNothing() throws {
+    let h = try populated()
+    defer { h.dir.remove() }
+    let files = tree(h.dir.url)
+    let entriesBefore = h.audit.entries.count
+    h.audit.setFailing(true)
+
+    #expect(failureValue(h.uninstall(owner: 7))?.code == .storageFailed)
+
+    #expect(!h.commands.pendingUninstall)
+    #expect(h.audit.entries.count == entriesBefore)
+    #expect(tree(h.dir.url) == files)
+    h.audit.setFailing(false)
+    h.commands.cancelUninstall(owner: 7)
+    #expect(h.audit.entries.count == entriesBefore, "nothing was armed, so a cancel has nothing to record")
+}
+
+@Test func uninstallAppendFailureDoesNotMakeTheCallerTheOwner() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 1)) != nil)
+    h.audit.setFailing(true)
+    #expect(failureValue(h.uninstall(owner: 2))?.code == .storageFailed)
+    h.audit.setFailing(false)
+    h.commands.cancelUninstall(owner: 2)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction], "owner 2 was never armed")
+}
+
+@Test func uninstallSucceedsAgainAfterAFailedAppend() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    h.audit.setFailing(true)
+    #expect(failureValue(h.uninstall(owner: 7))?.code == .storageFailed)
+    h.audit.setFailing(false)
+    #expect(okValue(h.uninstall(owner: 7)) != nil)
+    #expect(h.commands.pendingUninstall)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction])
+}
+
+@Test func cancelClearsPendingAndRecords() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 7)) != nil)
+    h.clock.advance(by: 30)
+    h.auth.clearCalls()
+
+    h.commands.cancelUninstall(owner: 7)
+
+    #expect(!h.commands.pendingUninstall)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction, cancelAction])
+    expectUninstallEntry(h, 1, action: cancelAction, authenticated: false)
+    #expect(h.audit.entries[1].at > h.audit.entries[0].at)
+    #expect(h.auth.calls.isEmpty, "a cancel needs no authorization")
+}
+
+@Test func cancelIsRecordedUnderTheUninstallsCallerNotTheCancellingConnection() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 7, as: caller(503))) != nil)
+    h.commands.cancelUninstall(owner: 7)
+    expectUninstallEntry(h, 1, action: cancelAction, uid: 503, authenticated: false)
+}
+
+@Test func cancelWhoseAppendFailsStillClearsPending() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 7)) != nil)
+    h.audit.setFailing(true)
+
+    h.commands.cancelUninstall(owner: 7)
+
+    #expect(!h.commands.pendingUninstall, "an unrecordable cancel must still disarm the deletion")
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction])
+}
+
+@Test func cancelWithoutPendingRecordsNothing() throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    let files = tree(h.dir.url)
+    h.commands.cancelUninstall(owner: 7)
+    #expect(h.audit.entries.isEmpty)
+    #expect(!h.commands.pendingUninstall)
+    #expect(h.auth.calls.isEmpty)
+    #expect(tree(h.dir.url) == files)
+}
+
+@Test func secondCancelOfTheSameUninstallRecordsNothing() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 7)) != nil)
+    h.commands.cancelUninstall(owner: 7)
+    h.commands.cancelUninstall(owner: 7)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction, cancelAction])
+}
+
+@Test func connectionLossCancels() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 42)) != nil)
+    #expect(h.commands.pendingUninstall)
+
+    h.commands.cancelUninstall(owner: 42)
+
+    #expect(!h.commands.pendingUninstall)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction, cancelAction])
+}
+
+@Test func otherConnectionCannotCancel() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 1)) != nil)
+    let entries = h.audit.entries.count
+
+    h.commands.cancelUninstall(owner: 2)
+    h.commands.cancelUninstall(owner: 0)
+    h.commands.cancelUninstall(owner: .max)
+
+    #expect(h.commands.pendingUninstall)
+    #expect(h.audit.entries.count == entries)
+    h.commands.cancelUninstall(owner: 1)
+    #expect(!h.commands.pendingUninstall)
+}
+
+@Test func secondUninstallReplacesPending() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 1, as: caller(501))) != nil)
+    #expect(okValue(h.uninstall(owner: 2, as: caller(502))) != nil)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction, uninstallAction])
+
+    h.commands.cancelUninstall(owner: 1)
+    #expect(h.commands.pendingUninstall, "A no longer owns the pending uninstall")
+    #expect(h.audit.entries.count == 2)
+
+    h.commands.cancelUninstall(owner: 2)
+    #expect(!h.commands.pendingUninstall)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction, uninstallAction, cancelAction])
+    expectUninstallEntry(h, 2, action: cancelAction, uid: 502, authenticated: false)
+}
+
+@Test func uninstallByTheSameOwnerTwiceRecordsBothAndOneCancelClearsIt() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 1)) != nil)
+    #expect(okValue(h.uninstall(owner: 1)) != nil)
+    h.commands.cancelUninstall(owner: 1)
+    #expect(!h.commands.pendingUninstall)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction, uninstallAction, cancelAction])
+}
+
+@Test func uninstallCanBeRetriedAfterACancel() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 1)) != nil)
+    h.commands.cancelUninstall(owner: 1)
+    #expect(okValue(h.uninstall(owner: 1)) != nil)
+    #expect(h.commands.pendingUninstall)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction, cancelAction, uninstallAction])
+}
+
+@Test func uninstallSequencesMatchAModel() throws {
+    var rng = SeededGenerator(seed: 0x0C0F_FEE6)
+    let h = try Harness()
+    defer { h.dir.remove() }
+    var pending: (owner: UInt64, uid: UInt32)?
+    var expected: [(action: String, uid: UInt32)] = []
+    for step in 0..<300 {
+        h.clock.advance(by: 61)
+        let owner = UInt64(rng.int(1..<4))
+        let uid = UInt32(500 + rng.int(0..<3))
+        let allowed = rng.int(0..<4) != 0
+        let auditFails = rng.int(0..<4) == 0
+        h.auth.setGranted(allowed ? [ids.modifyRight] : [])
+        h.audit.setFailing(auditFails)
+        let isUninstall = rng.int(0..<2) == 0
+        var context = "seed 0x0C0FFEE6 step \(step): "
+        if isUninstall {
+            context += "uninstall owner \(owner) uid \(uid) allowed \(allowed) auditFails \(auditFails)"
+            let response = h.uninstall(owner: owner, as: caller(uid))
+            if !allowed {
+                #expect(failureValue(response)?.code == .notAuthorized, "\(context)")
+            } else if auditFails {
+                #expect(failureValue(response)?.code == .storageFailed, "\(context)")
+            } else {
+                #expect(okValue(response) != nil, "\(context)")
+                pending = (owner, uid)
+                expected.append((uninstallAction, uid))
+            }
+        } else {
+            context += "cancel owner \(owner) auditFails \(auditFails)"
+            h.commands.cancelUninstall(owner: owner)
+            if let armed = pending, armed.owner == owner {
+                if !auditFails { expected.append((cancelAction, armed.uid)) }
+                pending = nil
+            }
+        }
+        #expect(h.commands.pendingUninstall == (pending != nil), "\(context)")
+        let recorded = h.audit.entries.filter { $0.draft.result == .ok }.map { ($0.draft.action, $0.draft.actor.uid) }
+        #expect(recorded.count == expected.count, "\(context)")
+        #expect(
+            zip(recorded, expected).allSatisfy { $0.0 == $1.action && $0.1 == $1.uid }, "\(context): \(recorded)")
+    }
+}
+
+@Test func concurrentUninstallsAndCancelsLeaveNothingArmedAndOneCancelEntry() async throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    let commands = h.commands
+    await withTaskGroup(of: Void.self) { group in
+        for owner in 1...20 {
+            group.addTask { _ = commands.uninstall(caller: caller(501), owner: UInt64(owner), authorization: authForm) }
+        }
+    }
+    #expect(commands.pendingUninstall)
+    #expect(h.audit.entries.map(\.draft.action) == Array(repeating: uninstallAction, count: 20))
+    await withTaskGroup(of: Void.self) { group in
+        for owner in 1...20 {
+            group.addTask { commands.cancelUninstall(owner: UInt64(owner)) }
+        }
+    }
+    #expect(!commands.pendingUninstall)
+    #expect(h.audit.entries.filter { $0.draft.action == cancelAction }.count == 1, "only the last uninstall's owner is cancelled")
+}

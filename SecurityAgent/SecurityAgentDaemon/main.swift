@@ -105,6 +105,14 @@ let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 termination.setEventHandler {
     daemonLog.info("daemon stopping: SIGTERM")
     events.daemonStopping()
+    if commands.pendingUninstall {
+        do {
+            try StateDirectory.sweep(stateDirectory)
+        } catch {
+            daemonLog.error("could not delete the state directory for uninstall")
+            daemonLog.debug("state directory sweep failure: \(String(describing: error), privacy: .private)")
+        }
+    }
     exit(EXIT_SUCCESS)
 }
 termination.activate()
