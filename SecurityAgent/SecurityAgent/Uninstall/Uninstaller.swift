@@ -27,9 +27,7 @@ final class Uninstaller: NSObject, Identifiable {
     private(set) var completed = 0
     private(set) var isRunning = false
     private(set) var failure: String?
-    private(set) var notes: [Step: String] = [:]
-    /// Set when the admin prompt for step 1 was cancelled: nothing changed, and the sheet closes.
-    private(set) var isAbandoned = false
+    private(set) var needsRestart = false
     /// The daemon's state directory, when it is still there after step 4.
     private(set) var leftoverData: String?
 
@@ -40,7 +38,7 @@ final class Uninstaller: NSObject, Identifiable {
     @ObservationIgnored private var isArmed = false
     @ObservationIgnored private var isClosed = false
     @ObservationIgnored private var deactivation: OSSystemExtensionRequest?
-    @ObservationIgnored private var deactivationResult: CheckedContinuation<String?, any Error>?
+    @ObservationIgnored private var deactivationResult: CheckedContinuation<Void, any Error>?
 
     init(client: DaemonClient, ids: AgentIdentifiers) {
         self.client = client
@@ -52,7 +50,7 @@ final class Uninstaller: NSObject, Identifiable {
 
     func state(of step: Step) -> StepState {
         let index = step.rawValue
-        if index < completed { return StepState(isOK: true, detail: notes[step] ?? "Removed") }
+        if index < completed { return StepState(isOK: true, detail: "Removed") }
         guard index == completed else { return StepState(isOK: false, detail: "Waiting") }
         if isRunning { return StepState(isOK: false, detail: "Removing…") }
         return StepState(isOK: false, detail: failure ?? "Waiting")
@@ -66,11 +64,8 @@ final class Uninstaller: NSObject, Identifiable {
         defer { if isClosed { Task { await disarm() } } }
         while !isClosed, let step = Step(rawValue: completed) {
             do {
-                if let note = try await perform(step) { notes[step] = note }
+                try await perform(step)
                 completed += 1
-            } catch let error as XPCError where step == .data && error.code == .notAuthorized {
-                isAbandoned = true
-                return
             } catch {
                 let message = (error as? XPCError)?.message ?? error.localizedDescription
                 log.error("uninstall step \(String(describing: step), privacy: .public) failed: \(message, privacy: .public)")
@@ -97,24 +92,21 @@ final class Uninstaller: NSObject, Identifiable {
         }
     }
 
-    /// Returns a note for the step's row, or nil for the default.
-    private func perform(_ step: Step) async throws -> String? {
+    private func perform(_ step: Step) async throws {
         switch step {
         case .data:
             let status = SMAppService.daemon(plistName: "\(ids.daemon).plist").status
-            if status == .notRegistered || status == .notFound { return "Skipped: the daemon is not installed" }
+            if status == .notRegistered || status == .notFound { return }
             try await client.uninstall()
             isArmed = true
-            return "Deleted when the daemon stops"
         case .filter:
             let manager = NEFilterManager.shared()
             try await manager.loadFromPreferences()
             if manager.providerConfiguration != nil {
                 try await manager.removeFromPreferences()
             }
-            return nil
         case .systemExtension:
-            return try await deactivateExtension()
+            try await deactivateExtension()
         case .daemon:
             let service = SMAppService.daemon(plistName: "\(ids.daemon).plist")
             if service.status != .notRegistered, service.status != .notFound {
@@ -123,18 +115,15 @@ final class Uninstaller: NSObject, Identifiable {
             // The same path as the daemon's main.swift. Root 0700, but its existence is visible to the app.
             let stateDirectory = "/Library/Application Support/\(ids.prefix)"
             leftoverData = FileManager.default.fileExists(atPath: stateDirectory) ? stateDirectory : nil
-            return nil
         case .launchAtLogin:
             let service = SMAppService.mainApp
             if service.status == .enabled || service.status == .requiresApproval {
                 try await service.unregister()
-                return nil
             }
-            return "Was off"
         }
     }
 
-    private func deactivateExtension() async throws -> String? {
+    private func deactivateExtension() async throws {
         try await withCheckedThrowingContinuation { continuation in
             let request = OSSystemExtensionRequest.deactivationRequest(forExtensionWithIdentifier: ids.filter, queue: .main)
             request.delegate = self
@@ -144,7 +133,7 @@ final class Uninstaller: NSObject, Identifiable {
         }
     }
 
-    private func finishDeactivation(_ result: Result<String?, any Error>) {
+    private func finishDeactivation(_ result: Result<Void, any Error>) {
         deactivation = nil
         deactivationResult?.resume(with: result)
         deactivationResult = nil
@@ -164,13 +153,14 @@ extension Uninstaller: @preconcurrency OSSystemExtensionRequestDelegate {
 
     func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
         guard request === deactivation else { return }
-        finishDeactivation(.success(result == .willCompleteAfterReboot ? "Removed after the Mac restarts" : nil))
+        if result == .willCompleteAfterReboot { needsRestart = true }
+        finishDeactivation(.success(()))
     }
 
     func request(_ request: OSSystemExtensionRequest, didFailWithError error: any Error) {
         guard request === deactivation else { return }
         if (error as? OSSystemExtensionError)?.code == .extensionNotFound {
-            finishDeactivation(.success("Was not installed"))
+            finishDeactivation(.success(()))
         } else {
             finishDeactivation(.failure(error))
         }

@@ -8,11 +8,11 @@ struct ChangeLogView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Picker("Type", selection: $model.type) {
-                    ForEach(ChangeLogType.allCases, id: \.self) { Text($0.title).tag($0) }
+                    ForEach(ChangeLogType.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
                 .fixedSize()
                 Picker("Period", selection: $model.period) {
-                    ForEach(ChangeLogPeriod.allCases, id: \.self) { Text($0.title).tag($0) }
+                    ForEach(ChangeLogPeriod.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 .fixedSize()
@@ -62,28 +62,6 @@ struct ChangeLogView: View {
     private func revision(_ entry: AuditEntry) -> String {
         guard entry.revBefore != nil || entry.revAfter != nil else { return "—" }
         return "\(entry.revBefore.map(String.init) ?? "—") → \(entry.revAfter.map(String.init) ?? "—")"
-    }
-}
-
-extension ChangeLogType {
-    fileprivate var title: String {
-        switch self {
-        case .all: "All"
-        case .policies: "Policies"
-        case .settings: "Settings"
-        case .protection: "Protection"
-        case .denied: "Denied"
-        }
-    }
-}
-
-extension ChangeLogPeriod {
-    fileprivate var title: String {
-        switch self {
-        case .today: "Today"
-        case .sevenDays: "7 days"
-        case .ninetyDays: "90 days"
-        }
     }
 }
 

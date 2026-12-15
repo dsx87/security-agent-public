@@ -58,19 +58,8 @@ final class FilterDataProvider: NEFilterDataProvider {
         filterLog.info("filter stopping, reason \(reason.rawValue)")
         drainTimer?.cancel()
         drainTimer = nil
-        Self.link.stopping(Self.name(of: reason), report: Self.engine.drainReport())
+        Self.link.stopping("reason \(reason.rawValue)", report: Self.engine.drainReport())
         completionHandler()
-    }
-
-    // By raw value: `internalError` needs macOS 15.1, above the deployment target.
-    private static let stopReasonNames = [
-        "none", "userInitiated", "providerFailed", "noNetworkAvailable", "unrecoverableNetworkChange", "providerDisabled",
-        "authenticationCanceled", "configurationFailed", "idleTimeout", "configurationDisabled", "configurationRemoved",
-        "superceded", "userLogout", "userSwitch", "connectionFailed", "sleep", "appUpdate", "internalError",
-    ]
-
-    private static func name(of reason: NEProviderStopReason) -> String {
-        stopReasonNames.indices.contains(reason.rawValue) ? stopReasonNames[reason.rawValue] : "reason \(reason.rawValue)"
     }
 
     override func handleNewFlow(_ flow: NEFilterFlow) -> NEFilterNewFlowVerdict {

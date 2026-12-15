@@ -350,13 +350,13 @@ Run on sa-dev with a notarized build in `/Applications` (see [Build, notarize, c
     a. `sudo launchctl kill SIGKILL system/com.igorpivnyk.SecurityAgent.daemon`. Expected after the restart: `daemonUncleanStop`, then `daemonStart`.
     b. `sudo launchctl kickstart -k system/com.igorpivnyk.SecurityAgent.daemon`. Expected: `daemonStop`, then `daemonStart`.
     c. Reboot the VM. Expected: `daemonStop`, then `daemonStart`; possibly `filterStopped` (reason `not running at connect`) and `filterStarted`, because the daemon registers about 20 ms before the filter starts.
-    d. Turn the filter off in System Settings → Network → Filters. Expected: `filterStopped`, reason `userInitiated`.
+    d. Turn the filter off in System Settings → Network → Filters. Expected: `filterStopped` with detail `{"reason":"reason 1"}`.
     e. Turn the filter on. Expected: `filterStarted`.
     f. Turn the filter off, then run the kickstart from step b. Expected: no `filterStarted` is written while the filter is off. Turn the filter on again afterwards.
 
 11. Uninstall on a disposable clone: `tart clone sa-dev sa-b2-check`. Install the notarized build, import the block policy, and run each case. Delete `sa-b2-check` afterwards.
 
-    a. Settings → General → **Uninstall…** → **Uninstall**, type the admin password. Expected: `curl https://1.1.1.1` reaches the host at once; every row of the sheet shows done (the extension row may read "Removed after the Mac restarts"); `sudo launchctl print system | grep com.igorpivnyk.SecurityAgent` prints nothing; `systemextensionsctl list` shows the extension gone or `[terminated waiting to uninstall on reboot]`; `/Library/Application Support/com.igorpivnyk.SecurityAgent` does not exist; the sheet shows no "Your data was not deleted" warning.
+    a. Settings → General → **Uninstall…** → **Uninstall**, type the admin password. Expected: `curl https://1.1.1.1` reaches the host at once; every row of the sheet shows done (the done text may add "The network extension is removed when the Mac restarts."); `sudo launchctl print system | grep com.igorpivnyk.SecurityAgent` prints nothing; `systemextensionsctl list` shows the extension gone or `[terminated waiting to uninstall on reboot]`; `/Library/Application Support/com.igorpivnyk.SecurityAgent` does not exist; the sheet shows no "Your data was not deleted" warning.
     b. Relaunch the app from `/Applications`. Expected: Setup opens; `sudo launchctl print system | grep com.igorpivnyk.SecurityAgent` still prints nothing.
     c. Reinstall and activate (see [Build, notarize, copy, activate](#build-notarize-copy-activate)). Start **Uninstall…** → **Uninstall**, cancel the admin prompt. Expected: nothing changes; policies are listed, the daemon runs and the filter is on.
     d. Start **Uninstall…** → **Uninstall**. At the extension-deactivation admin prompt, cancel, then close the sheet. Expected: policies intact; `uninstallCancelled` recorded; Protection Status offers **Re-enable** for the filter. Reboot the VM. Expected: policies still intact.

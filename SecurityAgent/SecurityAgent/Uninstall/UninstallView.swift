@@ -18,9 +18,6 @@ struct UninstallView: View {
         .padding()
         .frame(width: 520, alignment: .leading)
         .interactiveDismissDisabled(uninstaller.isRunning)
-        .onChange(of: uninstaller.isAbandoned) { _, abandoned in
-            if abandoned { dismiss() }
-        }
     }
 
     private var confirmation: some View {
@@ -52,7 +49,10 @@ struct UninstallView: View {
                 }
             }
             if uninstaller.isDone {
-                Text("Uninstalled. Drag SecurityAgent to the Trash.")
+                Text(
+                    "Uninstalled. Drag SecurityAgent to the Trash."
+                        + (uninstaller.needsRestart ? " The network extension is removed when the Mac restarts." : "")
+                )
                 if let leftoverData = uninstaller.leftoverData {
                     Label(
                         "Your data was not deleted: \(leftoverData). Delete it with administrator rights.",

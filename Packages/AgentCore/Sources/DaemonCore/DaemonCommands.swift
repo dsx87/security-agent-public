@@ -133,14 +133,7 @@ public final class DaemonCommands: Sendable {
         let target = "history_retention"
         return mutations.withLock { _ in
             let old = settings.historyRetentionHours
-            let detail: Data
-            do {
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.sortedKeys]
-                detail = try encoder.encode(["after": hours, "before": old])
-            } catch {
-                return .failure(storageFailed("record the change", error))
-            }
+            let detail = Data(#"{"after":\#(hours),"before":\#(old)}"#.utf8)
             do {
                 try settings.setHistoryRetentionHours(hours)
             } catch {

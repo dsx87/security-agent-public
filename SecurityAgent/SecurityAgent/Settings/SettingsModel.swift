@@ -5,8 +5,8 @@ import Observation
 import ServiceManagement
 import UniformTypeIdentifiers
 
-enum ChangeLogType: CaseIterable {
-    case all, policies, settings, protection, denied
+enum ChangeLogType: String, CaseIterable {
+    case all = "All", policies = "Policies", settings = "Settings", protection = "Protection", denied = "Denied"
 
     func matches(_ entry: AuditEntry) -> Bool {
         switch self {
@@ -19,8 +19,8 @@ enum ChangeLogType: CaseIterable {
     }
 }
 
-enum ChangeLogPeriod: CaseIterable {
-    case today, sevenDays, ninetyDays
+enum ChangeLogPeriod: String, CaseIterable {
+    case today = "Today", sevenDays = "7 days", ninetyDays = "90 days"
 
     func start(now: Date) -> Date {
         switch self {
@@ -52,8 +52,6 @@ enum ChangeLogPeriod: CaseIterable {
     private var entries: [AuditEntry] = []
 
     @ObservationIgnored private let client: DaemonClient
-    /// Bumped by every fetch, so a reply that outlived a reopen or a later toggle is dropped.
-    @ObservationIgnored private var fetchID = 0
 
     init(client: DaemonClient) {
         self.client = client
@@ -79,7 +77,6 @@ enum ChangeLogPeriod: CaseIterable {
         entries = []
         selection = nil
         readLaunchAtLogin()
-        // Fetch first: it invalidates a fetch left from the last opening before anything suspends.
         await fetch()
         await readRetention()
         if let appliedRetentionHours { retentionHours = appliedRetentionHours }
@@ -90,6 +87,7 @@ enum ChangeLogPeriod: CaseIterable {
         isChanging = true
         defer { isChanging = false }
         let hours = retentionHours
+        errorMessage = nil
         do throws(XPCError) {
             try await client.setHistoryRetention(hours)
             await readRetention()
@@ -114,7 +112,7 @@ enum ChangeLogPeriod: CaseIterable {
     }
 
     func setAllUsers(_ allUsers: Bool) async {
-        guard allUsers != self.allUsers, !isFetching else { return }
+        guard allUsers != self.allUsers else { return }
         self.allUsers = allUsers
         await fetch()
     }
@@ -136,7 +134,7 @@ enum ChangeLogPeriod: CaseIterable {
     private func readRetention() async {
         do throws(XPCError) {
             appliedRetentionHours = try await client.status().historyRetentionHours
-            errorMessage = appliedRetentionHours == nil ? "The daemon does not support history retention." : nil
+            if appliedRetentionHours == nil { errorMessage = "The daemon does not support history retention." }
         } catch {
             appliedRetentionHours = nil
             errorMessage = error.message
@@ -149,18 +147,14 @@ enum ChangeLogPeriod: CaseIterable {
 
     /// A denied all-users read falls back to the caller's own scope, which the list still shows.
     private func fetch() async {
-        fetchID += 1
-        let id = fetchID
+        // Known limit: a reply that outlives a close and reopen of the window can still land; it only shows rows the admin just authorized.
         let scope = allUsers
         isFetching = true
-        defer { if id == fetchID { isFetching = false } }
+        defer { isFetching = false }
         do throws(XPCError) {
-            let fetched = try await client.auditEntries(allUsers: scope)
-            guard id == fetchID else { return }
-            entries = fetched
+            entries = try await client.auditEntries(allUsers: scope)
             changeLogError = nil
         } catch {
-            guard id == fetchID else { return }
             changeLogError = error.message
             if scope { allUsers = false } else { entries = [] }
         }
