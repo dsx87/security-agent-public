@@ -1,12 +1,15 @@
+import AgentIPC
 import ServiceManagement
 import SwiftUI
 
 struct SettingsView: View {
     @Bindable var model: SettingsModel
+    let client: DaemonClient
+    let ids: AgentIdentifiers
 
     var body: some View {
         TabView {
-            Tab("General", systemImage: "gearshape") { GeneralTab(model: model) }
+            Tab("General", systemImage: "gearshape") { GeneralTab(model: model, client: client, ids: ids) }
             Tab("Change log", systemImage: "list.bullet.rectangle") { ChangeLogView(model: model) }
         }
         .frame(minWidth: 860, minHeight: 480)
@@ -17,7 +20,10 @@ struct SettingsView: View {
 
 private struct GeneralTab: View {
     @Bindable var model: SettingsModel
+    let client: DaemonClient
+    let ids: AgentIdentifiers
     @Environment(\.openWindow) private var openWindow
+    @State private var uninstaller: Uninstaller?
 
     var body: some View {
         Form {
@@ -41,12 +47,16 @@ private struct GeneralTab: View {
             Section("Protection") {
                 HStack {
                     Button("Protection Status…") { openWindow(id: WindowID.protection) }
-                    Button("Uninstall…", role: .destructive) {}
-                        .disabled(true)
+                    Button("Uninstall…", role: .destructive) { uninstaller = Uninstaller(client: client, ids: ids) }
                 }
             }
         }
         .formStyle(.grouped)
+        .sheet(item: $uninstaller) { uninstaller in
+            // Not `onDismiss`: by then the item is nil.
+            UninstallView(uninstaller: uninstaller)
+                .onDisappear { Task { await uninstaller.close() } }
+        }
         .safeAreaInset(edge: .bottom) {
             if let error = model.errorMessage {
                 Label(error, systemImage: "exclamationmark.triangle")

@@ -53,7 +53,7 @@ import SwiftUI
         }
         .defaultLaunchBehavior(.suppressed)
         Window("Settings", id: WindowID.settings) {
-            SettingsView(model: settings)
+            SettingsView(model: settings, client: client, ids: ids)
         }
         .defaultLaunchBehavior(.suppressed)
         MenuBarExtra {
