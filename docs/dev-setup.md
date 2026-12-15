@@ -200,6 +200,44 @@ Measured with a throwaway daemon build. It logged the result of `AuthorizationCo
 
 Consequence for M2 Part B1: the audit entry records the caller's UID and name (audit token + `getpwuid_r`), plus `authenticated_as` from CopyInfo, taken only on success.
 
+## Notification and uninstall facts (verified 2026-12-15, macOS 15 guests)
+
+Measured with a throwaway build on sa-dbg (SIP off) and a disposable clone of sa-dev (SIP on).
+
+Notifications (sa-dbg, LSUIElement menu-bar app):
+
+- `requestAuthorization([.alert, .sound])` shows the request as a banner ("SecurityAgent Notifications"). The choices sit under Options.
+- Clicking the banner body opens System Settings → Notifications → SecurityAgent. The request then completes as denied (`UNErrorDomain` code 1, `authorizationStatus` `.denied`).
+- Turning on "Allow notifications" there was enough: later `add` calls showed banners. Default style: Banners.
+- Banners appeared while another app (System Settings) was frontmost. A window of our app frontmost (where `willPresent` matters) was not checked; it is in the M2B2 Task 9 manual check.
+
+Uninstall order (clone of sa-dev, SIP on, block policy active):
+
+- `NEFilterManager.removeFromPreferences()`: no prompt; completes in ~10 ms. The provider gets `stopFilter` with reason 1 (`userInitiated`). A blocked host (`curl https://1.1.1.1`) was reachable at once. Reloading shows `providerConfiguration == nil`.
+- `OSSystemExtensionRequest.deactivationRequest`: sysextd first refuses with `OSSystemExtensionErrorDomain` code 13 (`authorizationRequired`). The framework then shows the system admin password prompt itself, not our delegate's failure callback. After the admin authenticated, the request finished with result `.completed` (0). The extension then lists as `[terminated waiting to uninstall on reboot]`. This also worked while an older version was already waiting to uninstall. Cancel on that prompt was not tested.
+- `SMAppService.daemon(plistName:).unregister()`: launchd sends the daemon SIGTERM at once. The daemon got 5 s before SIGKILL (it logged once a second for 5 s). `unregister()` returns only after the daemon exits (~5 s). Afterwards `launchctl print system/<daemon>` reports "Could not find service". The app's open XPC connection was NOT invalidated before the SIGTERM: the daemon logged SIGTERM and no invalidation for that connection. A later `register()` started the daemon at once, with no new approval on that VM.
+- `SMAppService.mainApp.unregister()` with status `.notRegistered` returns without error.
+- Left behind after all four steps:
+  - `/Library/Application Support/com.igorpivnyk.SecurityAgent/` (audit, history, policies). The daemon's own sweep is what removes it in M2B2.
+  - `/private/var/root/Library/Containers/com.igorpivnyk.SecurityAgent.filter/Data/Library/Application Support/snapshot.json`.
+
+Signals and stop reasons (sa-dbg):
+
+- `launchctl kickstart -k system/<daemon>`: SIGTERM, then 5 s before SIGKILL. The restarted daemon re-registers with the running extension.
+- Reboot (`shutdown -r now`): the daemon gets SIGTERM. Its log stops within a second (logging shuts down too), so the time left is short but enough for one SQLite append. The filter's `stopFilter` (reason 1) reaches the daemon ~50 ms after the daemon's SIGTERM. At boot, the daemon's `register` with the extension completes ~20 ms before the extension's `startFilter`.
+- `stopFilter` reason is 1 (`userInitiated`) in every case seen: filter turned off in System Settings → Network → Filters, configuration removed, extension replaced by an update, and shutdown.
+- Filter turned off and on again: the same extension process (same pid) gets `stopFilter`, then `startFilter`. No new XPC connection and no new `register` to the daemon.
+- Extension update: the old process gets `stopFilter` (reason 1), the daemon sees the connection lost, and a new process starts.
+
+Consequences:
+
+- Re-enabling the filter is invisible to the daemon's `register`. The extension sends a new `FilterEventsProtocol.filterStarting()` from `startFilter`, deduplicated by the same last-entry rule as `filterStarted`.
+- On reboot the daemon appends `daemonStop` and exits before the filter's stop arrives. A reboot normally records `daemonStop` / `daemonStart` without a `filterStopped` / `filterStarted` pair.
+- SIGTERM arrives before the app's connection is invalidated. The owner-tied pending uninstall plus cancel-on-invalidation stays (no 15-minute expiry). The sweep must finish within the 5 s launchd grace.
+- The Uninstaller treats a failed deactivation (including code 13 after a cancelled prompt) as a failed step, with Retry.
+- Onboarding must tell the user to allow notifications via the banner's Options (or System Settings). Known limit, no code.
+- The stale `snapshot.json` stays a known limit.
+
 ## End-to-end check (M1 + M2A)
 
 Run in the VM after step 5 (the app is in `/Applications`, the daemon and filter are active). Both scripts need root and print `PASS`/`FAIL` per check.
