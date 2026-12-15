@@ -113,9 +113,9 @@ After editing `project.xcproj` by hand, run `xcrun xcprojformatter --update Secu
    - **3. Network extension:** **Activate**. Approve in the same place.
    - **4. Filter:** **Enable**. Allow the content filter in the system prompt.
 
-   Steps 2–4 are disabled outside `/Applications`. Launch also registers the daemon and submits the extension activation when the app runs from `/Applications`.
+   Steps 2–4 are disabled outside `/Applications`. At launch, from `/Applications`, the app submits the extension activation and registers the daemon again if it is registered but not enabled. If the daemon is not registered (a fresh install), launch does nothing: click **Register**, **Activate** and **Enable** in Setup.
 
-   The menu has Open Monitor, Setup…, Protection Status, Policies… and Quit.
+   The menu has Open Monitor, Setup…, Protection Status, Policies…, Settings… and Quit.
 
    The daemon's launchd plist sets `RunAtLoad` and `KeepAlive`, so launchd starts it as soon as it is registered and approved, and restarts it if it exits.
 
@@ -124,6 +124,10 @@ After editing `project.xcproj` by hand, run `xcrun xcprojformatter --update Secu
 When an activation replaces an installed extension, the app answers `.replace`. Expected (not yet checked): the system compares bundle versions, so bump `CURRENT_PROJECT_VERSION` when the extension changes.
 
 ## Removing the extension
+
+- **Settings → General → Uninstall…** (first choice). It runs in this order: policies, history and change log (deleted when the daemon stops); filter configuration; network extension (with SIP on it may wait for a reboot); daemon; launch at login. A failed step stops the run; **Retry** resumes it. Cancelling the admin prompt for the first step changes nothing.
+
+Manual fallbacks:
 
 - **SIP off** (fallback loop): `systemextensionsctl uninstall T P.filter`.
 - **SIP on** (primary loop): `systemextensionsctl uninstall` is refused. Delete `/Applications/SecurityAgent.app` and reboot the VM; the system removes the extension of a deleted app on reboot.
@@ -317,6 +321,61 @@ sudo sqlite3 "/Library/Application Support/com.igorpivnyk.SecurityAgent/audit.sq
 - `actor_name` is the caller. `authenticated_as` is the admin who typed the password.
 - Checked 2026-12-11 on sa-dev: a change approved by a second admin (`admin2`) while `admin` is logged in records `actor_name` `admin` and `authenticated_as` `admin2`.
 
+## Manual check (M2 Part B2)
+
+Run on sa-dev with a notarized build in `/Applications` (see [Build, notarize, copy, activate](#build-notarize-copy-activate)), the daemon and filter active. Type the admin password yourself at each admin prompt. Steps 2–5 need `Examples/policies/block-curl-1.1.1.1.json` imported under **Policies…**.
+
+1. Allow notifications: on the request banner choose **Options**, or enable notifications for SecurityAgent in System Settings → Notifications.
+   Expected: banners for SecurityAgent appear from now on.
+2. Run `curl https://1.1.1.1`.
+   Expected: curl is blocked; one banner.
+3. Run `curl https://1.1.1.1` ten times within 60 s of step 2 (a loop is fine).
+   Expected: no banner.
+4. Wait until 60 s after step 2, then run `curl https://1.1.1.1` once.
+   Expected: one banner, body ending in "(+10 since the last notice)".
+5. Choose **Open Monitor** from the menu and keep its window frontmost. Wait 60 s after step 4, then run `curl https://1.1.1.1`.
+   Expected: one banner, without a "+N" suffix.
+6. In Settings → General, set **Keep network history for** to 6 h, click **Apply** and type the admin password.
+   Expected: one `setHistoryRetention` entry in the audit log (step 10), and `sudo cat "/Library/Application Support/com.igorpivnyk.SecurityAgent/settings.json"` shows 6 for the retention.
+7. Log in as a standard user and open Settings → Change log.
+   Expected: only your own entries and system entries are listed.
+8. Tick **All users**.
+   Expected: admin prompt. Cancel it.
+   Expected: the box is unticked again and the list shows your own entries.
+9. Close and reopen Settings.
+   Expected: **All users** is unticked. Click **Export JSON…** and save the file.
+   Expected: the file is valid JSON with the rows shown.
+10. Run the audit query in [Audit log](#audit-log-for-m2-part-b2) after each step below.
+
+    a. `sudo launchctl kill SIGKILL system/com.igorpivnyk.SecurityAgent.daemon`. Expected after the restart: `daemonUncleanStop`, then `daemonStart`.
+    b. `sudo launchctl kickstart -k system/com.igorpivnyk.SecurityAgent.daemon`. Expected: `daemonStop`, then `daemonStart`.
+    c. Reboot the VM. Expected: `daemonStop`, then `daemonStart`; possibly `filterStopped` (reason `not running at connect`) and `filterStarted`, because the daemon registers about 20 ms before the filter starts.
+    d. Turn the filter off in System Settings → Network → Filters. Expected: `filterStopped`, reason `userInitiated`.
+    e. Turn the filter on. Expected: `filterStarted`.
+    f. Turn the filter off, then run the kickstart from step b. Expected: no `filterStarted` is written while the filter is off. Turn the filter on again afterwards.
+
+11. Uninstall on a disposable clone: `tart clone sa-dev sa-b2-check`. Install the notarized build, import the block policy, and run each case. Delete `sa-b2-check` afterwards.
+
+    a. Settings → General → **Uninstall…** → **Uninstall**, type the admin password. Expected: `curl https://1.1.1.1` reaches the host at once; every row of the sheet shows done (the extension row may read "Removed after the Mac restarts"); `sudo launchctl print system | grep com.igorpivnyk.SecurityAgent` prints nothing; `systemextensionsctl list` shows the extension gone or `[terminated waiting to uninstall on reboot]`; `/Library/Application Support/com.igorpivnyk.SecurityAgent` does not exist; the sheet shows no "Your data was not deleted" warning.
+    b. Relaunch the app from `/Applications`. Expected: Setup opens; `sudo launchctl print system | grep com.igorpivnyk.SecurityAgent` still prints nothing.
+    c. Reinstall and activate (see [Build, notarize, copy, activate](#build-notarize-copy-activate)). Start **Uninstall…** → **Uninstall**, cancel the admin prompt. Expected: nothing changes; policies are listed, the daemon runs and the filter is on.
+    d. Start **Uninstall…** → **Uninstall**. At the extension-deactivation admin prompt, cancel, then close the sheet. Expected: policies intact; `uninstallCancelled` recorded; Protection Status offers **Re-enable** for the filter. Reboot the VM. Expected: policies still intact.
+    e. Reinstall and activate. Start **Uninstall…** → **Uninstall** and wait until the first row shows done. Kill the app with `kill -9`. Expected: `uninstallCancelled` recorded. Run the kickstart from step 10b. Expected: `/Library/Application Support/com.igorpivnyk.SecurityAgent` still exists.
+
+### Audit log for M2 Part B2
+
+```sh
+sudo sqlite3 "/Library/Application Support/com.igorpivnyk.SecurityAgent/audit.sqlite" 'select seq,actor_uid,action,result,detail from entries order by seq'
+```
+
+### Results (author fills in after the VM run)
+
+- Notifications, steps 1–5: `<pass/fail>`; banner with Monitor frontmost: `<yes/no>`
+- Retention in `settings.json`: `<value>`
+- Change log: standard user `<result>`; admin prompt for **All users** `<yes/no>`; Export JSON valid `<yes/no>`
+- Daemon and filter entries (steps 10a–f): `<paste audit output>`
+- Uninstall cases 11a–e: `<pass/fail per case>`
+
 ## Known limits
 
 - A peeked flow completes its TCP handshake before the decision, and the server may send data before it (see [NE data path](#ne-data-path-verified-2026-12-07-sa-dbg-macos-15-guest)).
@@ -338,6 +397,23 @@ sudo sqlite3 "/Library/Application Support/com.igorpivnyk.SecurityAgent/audit.sq
 - If `PolicyStore.put` throws after the atomic write landed (setting file attributes), the change is not undone: it keeps only a `failed` entry and is published by the next change or start.
 - Delete rule and Delete policy ask for no confirmation beyond the admin prompt.
 - Rule from selection targets the flow's app. On sa-dev a `curl` row in Terminal targeted `curl` (checked 2026-12-11).
+
+## Known limits (M2 Part B2)
+
+- Root flows are not notified.
+- No notification is posted while the app is not running.
+- A reset or deleted audit log hides the previous run's unclean stop.
+- A failed `daemonStop` append reads as an unclean stop at the next start.
+- An invalid `settings.json` falls back to the defaults and writes only a fault log, no audit entry.
+- A shorter retention applies at the next prune, at most 10 minutes later.
+- The Change log shows the newest 5 000 entries.
+- Change log export is not audited.
+- Rebooting while the Uninstall sheet is open after step 1 deletes the data.
+- A stale extension `snapshot.json` may enforce old policies briefly after a reinstall.
+- A sweep failure is only logged.
+- A policy change landing in the milliseconds between the uninstall sweep and the daemon's exit could recreate a file.
+- Uninstall stops at step 1 when the daemon is registered but unreachable or awaiting approval (Retry only).
+- A 25–72 h retention keeps data that no Monitor range shows (the longest range is 24 h).
 
 ## VM checklist
 
