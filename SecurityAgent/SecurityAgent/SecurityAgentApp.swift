@@ -37,7 +37,7 @@ import SwiftUI
 
     var body: some Scene {
         Window("Setup", id: WindowID.setup) {
-            OnboardingView(steps: steps)
+            OnboardingView(status: protection)
         }
         .defaultLaunchBehavior(.suppressed)
         Window("Protection Status", id: WindowID.protection) {
@@ -81,7 +81,7 @@ private struct MenuBarIcon: View {
 
     var body: some View {
         Label("SecurityAgent", systemImage: status.isOK ? "checkmark.shield" : "exclamationmark.shield")
-            .onChange(of: status.steps.needsSetup, initial: true) { _, needsSetup in
+            .onChange(of: status.needsSetup, initial: true) { _, needsSetup in
                 guard !checkedAtLaunch, let needsSetup else { return }
                 checkedAtLaunch = true
                 if needsSetup {
