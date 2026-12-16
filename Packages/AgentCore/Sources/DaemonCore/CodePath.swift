@@ -1,4 +1,5 @@
 import Darwin
+import Foundation
 import PolicyEngine
 import Synchronization
 
@@ -62,19 +63,32 @@ public enum UserDirectory {
     }
 }
 
-/// The enclosing `.app` identity of a process, cached per bundle path. A failed lookup is cached too.
+/// The enclosing `.app` identity of a process, cached per bundle path for `ttl` seconds so an in-place app update
+/// is picked up. A failed lookup is cached too.
 public final class EnclosingAppCache: Sendable {
+    private struct Entry {
+        var app: ProcessIdentity?
+        var expiry: Date
+    }
+
     private struct State {
-        var entries: [String: ProcessIdentity?] = [:]
+        var entries: [String: Entry] = [:]
         var order: [String] = []
     }
 
     private let limit: Int
+    private let ttl: TimeInterval
+    private let now: @Sendable () -> Date
     private let lookup: @Sendable (String, UInt32) -> ProcessIdentity?
     private let state = Mutex(State())
 
-    public init(limit: Int = 1024, lookup: @Sendable @escaping (String, UInt32) -> ProcessIdentity?) {
+    public init(
+        limit: Int = 1024, ttl: TimeInterval = 600, now: @Sendable @escaping () -> Date = { Date() },
+        lookup: @Sendable @escaping (String, UInt32) -> ProcessIdentity?
+    ) {
         self.limit = max(1, limit)
+        self.ttl = ttl
+        self.now = now
         self.lookup = lookup
     }
 
@@ -82,16 +96,24 @@ public final class EnclosingAppCache: Sendable {
     /// returned identity carries the process's `uid`, whichever user's process filled the cache.
     public func app(of process: ProcessIdentity) -> ProcessIdentity? {
         guard let bundle = AppBundle.outermost(containing: process.path), bundle != process.path else { return nil }
-        let cached = state.withLock { $0.entries[bundle] }
+        let time = now()
+        let cached = state.withLock { state -> Entry? in
+            guard let entry = state.entries[bundle] else { return nil }
+            guard entry.expiry <= time else { return entry }
+            state.entries.removeValue(forKey: bundle)
+            state.order.removeAll { $0 == bundle }
+            return nil
+        }
         let app: ProcessIdentity?
         if let cached {
-            app = cached
+            app = cached.app
         } else {
             app = lookup(bundle, process.uid)
+            let expiry = now() + ttl
             state.withLock { state in
                 guard state.entries.index(forKey: bundle) == nil else { return }
                 if state.order.count >= limit { state.entries.removeValue(forKey: state.order.removeFirst()) }
-                state.entries.updateValue(app, forKey: bundle)
+                state.entries.updateValue(Entry(app: app, expiry: expiry), forKey: bundle)
                 state.order.append(bundle)
             }
         }

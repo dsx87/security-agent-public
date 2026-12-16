@@ -239,3 +239,40 @@ private func appIdentity(_ bundle: String, uid: UInt32 = 0) -> ProcessIdentity {
     #expect(cache.app(of: executable(in: "/Applications/Broken.app")) == nil)
     #expect(log.total == 2)
 }
+
+@Test func appCacheLooksUpAgainAfterTTL() {
+    let log = LookupLog()
+    let clock = Mutex(Date(timeIntervalSince1970: 1_000_000))
+    let hashes = Mutex(["aa", "bb"])
+    let cache = EnclosingAppCache(ttl: 600, now: { clock.withLock { $0 } }) { bundle, uid in
+        log.record(bundle, uid: uid)
+        var app = appIdentity(bundle)
+        app.cdhash = hashes.withLock { $0.removeFirst() }
+        return app
+    }
+    let process = executable(in: "/Applications/Foo.app")
+    #expect(cache.app(of: process)?.cdhash == "aa")
+    clock.withLock { $0 += 599 }
+    #expect(cache.app(of: process)?.cdhash == "aa")
+    #expect(log.total == 1)
+    clock.withLock { $0 += 2 }
+    #expect(cache.app(of: process)?.cdhash == "bb")
+    #expect(log.total == 2)
+}
+
+@Test func appCacheRetriesFailedLookupAfterTTL() {
+    let log = LookupLog()
+    let clock = Mutex(Date(timeIntervalSince1970: 1_000_000))
+    let cache = EnclosingAppCache(ttl: 600, now: { clock.withLock { $0 } }) { bundle, uid in
+        log.record(bundle, uid: uid)
+        return log.total == 1 ? nil : appIdentity(bundle)
+    }
+    let bundle = "/Applications/Foo.app"
+    #expect(cache.app(of: executable(in: bundle)) == nil)
+    clock.withLock { $0 += 599 }
+    #expect(cache.app(of: executable(in: bundle)) == nil)
+    #expect(log.total == 1)
+    clock.withLock { $0 += 2 }
+    #expect(cache.app(of: executable(in: bundle))?.path == bundle)
+    #expect(log.total == 2)
+}
