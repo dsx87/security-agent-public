@@ -107,11 +107,12 @@ After editing `project.xcproj` by hand, run `xcrun xcprojformatter --update Secu
    sudo rm -rf /Applications/SecurityAgent.app
    sudo ditto "/Volumes/My Shared Files/build/Build/Products/Debug/SecurityAgent.app" /Applications/SecurityAgent.app
    ```
-5. **Activate** in the VM: open the app from `/Applications`. It is a menu-bar agent and opens **Setup** at launch if any step is not ok. Setup has four steps, each with an action shown only while it is not ok:
+5. **Activate** in the VM: open the app from `/Applications`. It is a menu-bar agent and opens **Setup** at launch if any step is not ok. Setup has five steps, each with an action shown only while it is not ok:
    - **1. Location:** **Move to Applications**.
    - **2. Daemon:** **Register**. Approve in System Settings → General → Login Items & Extensions.
    - **3. Network extension:** **Activate**. Approve in the same place.
    - **4. Filter:** **Enable**. Allow the content filter in the system prompt.
+   - **5. Full Disk Access:** **Open Privacy Settings**, turn on SecurityAgent. See [Manual check (M3 Part A)](#manual-check-m3-part-a).
 
    Steps 2–4 are disabled outside `/Applications`. At launch, from `/Applications`, the app submits the extension activation and registers the daemon again if it is registered but not enabled. If the daemon is not registered (a fresh install), launch does nothing: click **Register**, **Activate** and **Enable** in Setup.
 
@@ -375,6 +376,110 @@ sudo sqlite3 "/Library/Application Support/com.igorpivnyk.SecurityAgent/audit.sq
 - Change log: as admin, system entries shown with details; standard user not run (no standard account on sa-dev); admin prompt for **All users**: yes, Cancel keeps it off and records `readAllActivity` `denied`, reopening Settings resets it off; Export JSON valid: yes (30 rows)
 - Daemon and filter entries (2026-12-16, sa-dev): SIGKILL → `daemonUncleanStop`, `daemonStart`; `kickstart -k` → `daemonStop`, `daemonStart`; reboot → `filterStopped` ("not running at connect"), `filterStarted`; filter off → `filterStopped` (`reason 1`); filter off + `kickstart -k` → `daemonStop`, `daemonStart`, no `filterStarted`; filter on → `filterStarted`, blocking resumed.
 - Uninstall cases (2026-12-16, on sa-dev, not a clone): full Uninstall passed twice (blocked host reachable, extension `[terminated waiting to uninstall on reboot]`, daemon and state directory gone, no warning); relaunch opens Setup with nothing registered: pass; Cancel at the admin prompt: not run on its own; cancel at the extension-removal prompt, `kill -9` after step 1 and reboot-keeps-policies: not run (stopped by the author).
+
+## eslogger facts (verified 2026-12-16, sa-dbg/sa-dev macOS 15, sa-26 macOS 26.6.2)
+
+The daemon runs `/usr/bin/eslogger exec open close create unlink rename` with an empty environment (`SecurityAgent/SecurityAgentDaemon/ESLoggerProcess.swift`). The decoder is `Packages/AgentCore/Sources/DaemonCore/FileEvent.swift`.
+
+Output:
+
+- JSON `version` is 9 on macOS 15 and 10 on macOS 26. `schema_version` is 1.
+- `audit_token` and `parent_audit_token` have `pid`, `pidversion` and `euid`. `exec` bumps `pidversion`.
+- `start_time` is ISO 8601 with microseconds. It equals the sysctl `p_starttime` exactly.
+- `cdhash` is uppercase hex. The decoder lowercases it; all zeros means no cdhash.
+- `fflag` is a number; `FREAD` is `1`. `close.modified` is a bool.
+- `destination_type` is 0 (`existing_file`) or 1 (`new_path`). In practice `create` is `existing_file`.
+- JSON escapes `/` as `\/`.
+- `exec` also carries `args` and `env`. The decoder ignores both.
+- Line size: p50 2.0 KiB, max 4.5 KiB.
+- Event rate: about 2,600/s on sa-dbg, mostly Spotlight (`mdsync` about 60 %); about 930/s during a release build on sa-dev.
+- First line: 0.03–0.4 s after launch; 4.9 s after boot.
+- Read is `open` with `FREAD`; write is `close` with `modified`. Both are inferred from these fields.
+- eslogger shows no events from processes of its own SSH session. Capture file operations from a separate session.
+
+Lineage (ad-hoc test tool, verified through the exec caller and parent tokens):
+
+```
+tool -> sh -> bash -> touch, rm
+```
+
+- eslogger runs in its own process group (Foundation `Process`), not the daemon's. `FileActivityPipeline` drops events whose pid is the daemon's own.
+- After `kill -9` of the daemon, no eslogger is left. On sa-dev, `launchctl kill SIGKILL` left none; it was gone within 1 s.
+
+Full Disk Access (sa-dev, SIP on):
+
+- The responsible process is the app bundle `SecurityAgent`. Grant that, not `/usr/bin/eslogger`. After the first refused launch, macOS lists `SecurityAgent` by itself, turned off.
+- Without the grant, eslogger exits with status 1 in 0.05–0.17 s. Stderr: `ES_NEW_CLIENT_RESULT_ERR_NOT_PERMITTED`. The daemon retries every 10 s.
+- The first grant asks for the admin password. Revoking does not.
+- Revoking while eslogger runs: it keeps running until it exits. The next launch fails.
+- Re-grant: the daemon picks it up within about 10 s, with no restart and no password.
+- Reinstalling a notarized build with the same signature keeps the grant.
+- SIP off (sa-dbg): no grant is needed; eslogger runs from the daemon with no grant at all.
+
+Identity parity:
+
+- curl: the NE identity equals the eslogger identity (path, cdhash, uid, signing id). The responsible pid is not curl, so attribution goes to the enclosing bundle.
+- Safari and WebKit: `CodePath.normalized` maps `/System/Volumes/Preboot/Cryptexes/OS/` and `/System/Volumes/Preboot/Cryptexes/Incoming/OS/` to `/`. The NE reports WebKit.Networking under `/System/Library/Frameworks`. The Safari.app cryptex path is identical on both sides and is not mapped.
+- Platform flag: on stock macOS 26 (sa-26), Safari, WebKit.Networking and Finder have platform identifier 26 and `is_platform_binary` true. The host 26.7.3 reads differently (see [Known limits (M3 Part A)](#known-limits-m3-part-a)).
+- Chrome helpers: not checked (Chrome is not installed in the VMs).
+
+Fixtures: 9 per macOS version in `Packages/AgentCore/Tests/DaemonCoreTests/Fixtures/eslogger/15` and `.../26`. The decoder tests pass on both.
+
+## Manual check (M3 Part A)
+
+Run on sa-dev with the daemon and the app from the same M3A build, in `/Applications` (see [Build, notarize, copy, activate](#build-notarize-copy-activate)).
+
+1. Before the grant: Setup step 5 shows the instructions, and the menu-bar shield warns.
+2. Click **Open Privacy Settings** and turn on SecurityAgent.
+   Expected: step 5 shows "Granted" within about 15 s; the audit log has `fullDiskAccessLost`, then `fullDiskAccessRestored`; Protection Status shows File activity running.
+3. In `~/Documents`, run `touch`, `cat`, `mv` and `rm`.
+   Expected: the Files tab shows the right ops under the same app row as that app's network flows (Safari and curl).
+4. Run `bash -c "touch ~/Documents/x; rm ~/Documents/x"` from the spike tool (Task 1).
+   Expected: the `touch` and `rm` rows are launched by the tool, and searching its name finds them. The same commands in Terminal show no launcher. If Claude Code is installed, run one shell command through it and check the same.
+5. Import a file rule with path `~/Documents/**` and ops `write delete` under **Policies…**.
+   Expected: would-block counts in the Files tab and the Policies window.
+6. Log in as a standard user. Expected: only your own file rows are listed. Tick **All users**: admin prompt.
+7. `sudo launchctl kill SIGKILL system/com.igorpivnyk.SecurityAgent.daemon`.
+   Expected: no eslogger is left; the daemon restarts and eslogger runs again.
+8. Revoke Full Disk Access while eslogger runs.
+   Expected: eslogger keeps running until it exits; the daemon logs "lacks Full Disk Access"; one `fullDiskAccessLost` is recorded.
+
+CPU check (sa-dev):
+
+1. Sample the CPU of the daemon and eslogger with `ps` once per second.
+2. Run a clean `swift build -c release` of `Packages/AgentCore` (the VM has Command Line Tools, not Xcode). Record the event rate.
+3. Pass if the two averages sum to at most 30 % of one core. Above 30 %: remove `open` from the eslogger arguments in `ESLoggerProcess.swift`, log a ruling, and re-measure. Without `open`, reads are not seen and `read` rules never match.
+
+### Results
+
+- `m1-run.sh`: pre and post phases exit 0 after reboot; network unchanged; eslogger runs again after boot.
+- Grant: step 5 shows "Granted". Re-grant gives "eslogger running" within about 10 s, with `fullDiskAccessRestored`.
+- Files: `curl` write and create in `~/Documents` show on curl's network row. `touch` rows from the spike tool show.
+- `launchctl kill SIGKILL`: the old eslogger is gone within 1 s; the daemon and eslogger restart; `lsof` count 24.
+- Seeded file rule (`touch`, `rm`; `~/Documents/**` write create delete): `file_buckets` would-block 1 for create and delete of `~/Documents/x`; `rule_hits` `docs-write-delete` would-block 2.
+- Revoke: the result is in the facts above, with one `fullDiskAccessLost`.
+- CPU: daemon average 7.1 %, eslogger average 8.9 %, sum 16.0 % of one core (under 30 %). Peaks about 56 % and 71 %. About 930 events/s. `open` is kept.
+- Not run: standard user vs All users (needs a second VM user and GUI typing, which drops keys in the Tart window); Claude Code launched-by (Claude Code is not installed in the VM); Monitor search for the launcher (typing is unreliable; rows were checked by selection).
+- Not recorded: step 1 (shield warning before the grant); `mv` and `cat` rows; Safari rows; the same commands in Terminal showing no launcher; the Policies window counts.
+
+## Known limits (M3 Part A)
+
+- `fork` and `exit` are not subscribed. Candidate events `truncate`, `link` and `clone` are not seen.
+- Read and write are inferred (see [eslogger facts](#eslogger-facts-verified-2026-12-16-sa-dbgsa-dev-macos-15-sa-26-macos-2662)).
+- Muted activity never counts toward rules.
+- Path matching is case-insensitive.
+- Safari's WebKit processes get their own row.
+- Launched-by is for file rows only. It skips platform binaries (shells, `touch`, `rm`), so a non-platform interpreter shows as the launcher. It stops at ancestors that exited unseen.
+- The sysctl fallback cannot detect a parent that exec'd between the event and the lookup.
+- The fallback identity (static code by path) may differ from eslogger's for Rosetta slices or for binaries replaced on disk; launcher rows then split.
+- Subshells without `exec` are not seen.
+- Monitoring gaps are not persisted, and kernel drops are not counted.
+- The first line arrives about 4.9 s after boot, so earlier file activity is not recorded.
+- Full Disk Access can only be granted by hand.
+- Safari file and flow rows can split on hosts like 26.7.3, where the platform flag reads false.
+- Setup step 5 shows "checking" forever if eslogger fails for a non-Full-Disk-Access reason.
+- A second executable in an app's `Contents/MacOS` is attributed to the app on the file side only. The NE side keeps the executable path.
+- Search filters apps, not rows. Searching `claude` shows the `rm` app, whose Files tab lists all its rows, including ones not launched by claude.
 
 ## Known limits
 
