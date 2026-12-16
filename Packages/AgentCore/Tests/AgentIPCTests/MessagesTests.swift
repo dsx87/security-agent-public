@@ -209,6 +209,52 @@ import Testing
     #expect(decodeFailure([DecisionKind].self, json("[null]"))?.code == .invalidInput)
 }
 
+// MARK: - RuleHits
+
+@Test func ruleHitsRoundTripsIncludingZeroAndMaxCounters() throws {
+    for (enforced, audit): (UInt64, UInt64) in [(0, 0), (1, 0), (0, 1), (1 << 53, (1 << 53) + 1), (.max, .max)] {
+        let original = RuleHits(
+            policyID: ruleRef(2).policyID, ruleID: "rule/Ünï 日本語 \"q\"", enforced: enforced, audit: audit,
+            lastAt: ts(1_700_000_000.25))
+        let back = try #require(roundTrip(original))
+        #expect(back == original, "enforced \(enforced) audit \(audit)")
+        #expect(back.enforced == enforced)
+        #expect(back.audit == audit)
+        #expect(back.lastAt == ts(1_700_000_000.25))
+    }
+}
+
+@Test func ruleHitsDifferingInAnyFieldAreNotEqual() {
+    let base = RuleHits(policyID: ruleRef(1).policyID, ruleID: "r1", enforced: 1, audit: 2, lastAt: ts(10))
+    #expect(base == RuleHits(policyID: ruleRef(1).policyID, ruleID: "r1", enforced: 1, audit: 2, lastAt: ts(10)))
+    #expect(base != RuleHits(policyID: ruleRef(2).policyID, ruleID: "r1", enforced: 1, audit: 2, lastAt: ts(10)))
+    #expect(base != RuleHits(policyID: ruleRef(1).policyID, ruleID: "r2", enforced: 1, audit: 2, lastAt: ts(10)))
+    #expect(base != RuleHits(policyID: ruleRef(1).policyID, ruleID: "r1", enforced: 2, audit: 2, lastAt: ts(10)))
+    #expect(base != RuleHits(policyID: ruleRef(1).policyID, ruleID: "r1", enforced: 1, audit: 3, lastAt: ts(10)))
+    #expect(base != RuleHits(policyID: ruleRef(1).policyID, ruleID: "r1", enforced: 1, audit: 2, lastAt: ts(11)))
+}
+
+@Test func ruleHitsArrayRoundTripsInOrder() throws {
+    let list = [
+        RuleHits(policyID: ruleRef(1).policyID, ruleID: "b", enforced: 1, audit: 0, lastAt: ts(5)),
+        RuleHits(policyID: ruleRef(1).policyID, ruleID: "a", enforced: 0, audit: 3, lastAt: ts(4)),
+    ]
+    #expect(try #require(roundTrip(list)) == list)
+    #expect(try #require(roundTrip([RuleHits]())) == [])
+}
+
+@Test func malformedRuleHitsFailToDecode() throws {
+    let valid = try #require(String(
+        data: XPCCodec.encode(RuleHits(policyID: ruleRef().policyID, ruleID: "r1", enforced: 1, audit: 2, lastAt: ts(3))),
+        encoding: .utf8))
+    #expect(decodeFailure(RuleHits.self, json(valid)) == nil)
+    for text in ["{}", "[]", "null", "42"] {
+        #expect(decodeFailure(RuleHits.self, json(text))?.code == .invalidInput, "\(text)")
+    }
+    #expect(decodeFailure(RuleHits.self, json(valid.replacingOccurrences(of: "\"enforced\"", with: "\"enforcedX\"")))?.code == .invalidInput)
+    #expect(decodeFailure(RuleHits.self, json(valid.replacingOccurrences(of: "\"enforced\":1", with: "\"enforced\":-1")))?.code == .invalidInput)
+}
+
 // MARK: - AuditCount
 
 @Test func auditCountRoundTripsIncludingZeroAndMax() throws {
@@ -535,4 +581,86 @@ import Testing
         #expect(decodeFailure([HistoryRange].self, json(#"["\#(raw)"]"#))?.code == .invalidInput, "raw \(raw)")
     }
     #expect(decodeFailure([HistoryRange].self, json("[300]"))?.code == .invalidInput)
+}
+
+// MARK: - PolicyEdit
+
+private let editPolicyID = UUID(uuidString: "6f1c2e0a-5b3d-4e7a-9c11-2a8b7d4f0e33") ?? UUID()
+
+private func editRule(id: String = "n1", audit: Bool = false) -> NetworkRule {
+    NetworkRule(
+        id: id, dest: Destination(hosts: ["*.tracker.example"], cidrs: ["10.0.0.0/8"], ports: [80, 443], transport: .tcp),
+        except: DestinationException(hosts: ["ok.tracker.example"], ports: [8080]), direction: .any, action: .ask,
+        ask: AskSettings(timeoutSeconds: 30, defaultAnswer: .allow), audit: audit)
+}
+
+private func everyPolicyEdit() throws -> [PolicyEdit] {
+    var edits: [PolicyEdit] = []
+    for flag in [true, false] {
+        edits.append(.setEnabled(policy: editPolicyID, enabled: flag))
+        edits.append(.setRuleAudit(policy: editPolicyID, rule: "r2", audit: flag))
+        edits.append(.addNetworkRule(policy: editPolicyID, rule: editRule(audit: flag)))
+    }
+    edits.append(.deleteRule(policy: editPolicyID, rule: "r1"))
+    edits.append(.deleteRule(policy: editPolicyID, rule: "Ünïcödé \"rule\" 😀"))
+    edits.append(.createPolicy(try makePolicy()))
+    return edits
+}
+
+@Test func policyEditRoundTripsEveryCase() throws {
+    for edit in try everyPolicyEdit() {
+        #expect(try #require(roundTrip(edit)) == edit, "\(edit)")
+    }
+}
+
+@Test func policyEditCasesDifferingInAnyFieldAreNotEqual() throws {
+    let other = UUID(uuidString: "11111111-1111-4111-8111-111111111111") ?? UUID()
+    #expect(PolicyEdit.setEnabled(policy: editPolicyID, enabled: true) != .setEnabled(policy: editPolicyID, enabled: false))
+    #expect(PolicyEdit.setEnabled(policy: editPolicyID, enabled: true) != .setEnabled(policy: other, enabled: true))
+    #expect(
+        PolicyEdit.setRuleAudit(policy: editPolicyID, rule: "r2", audit: true)
+            != .setRuleAudit(policy: editPolicyID, rule: "r3", audit: true))
+    #expect(PolicyEdit.deleteRule(policy: editPolicyID, rule: "r2") != .deleteRule(policy: editPolicyID, rule: "r3"))
+    #expect(
+        PolicyEdit.addNetworkRule(policy: editPolicyID, rule: editRule(id: "a"))
+            != .addNetworkRule(policy: editPolicyID, rule: editRule(id: "b")))
+    #expect(PolicyEdit.createPolicy(try makePolicy(revision: 1)) != .createPolicy(try makePolicy(revision: 2)))
+}
+
+@Test func policyEditKeepsTheRuleCompletelyThroughARoundTrip() throws {
+    let rule = editRule()
+    guard case .addNetworkRule(let id, let back)? = roundTrip(PolicyEdit.addNetworkRule(policy: editPolicyID, rule: rule)) else {
+        Issue.record("expected addNetworkRule")
+        return
+    }
+    #expect(id == editPolicyID)
+    #expect(back == rule)
+    #expect(back.ask == AskSettings(timeoutSeconds: 30, defaultAnswer: .allow))
+    #expect(back.except == DestinationException(hosts: ["ok.tracker.example"], ports: [8080]))
+    #expect(back.direction == .any)
+}
+
+@Test func policyEditPolicyIDNamesTheTargetedPolicyForEveryCase() throws {
+    for edit in try everyPolicyEdit() {
+        if case .createPolicy(let policy) = edit {
+            #expect(edit.policyID == policy.id)
+        } else {
+            #expect(edit.policyID == editPolicyID, "\(edit)")
+        }
+    }
+    let created = try makePolicy(id: "22222222-2222-4222-8222-222222222222")
+    #expect(PolicyEdit.createPolicy(created).policyID == UUID(uuidString: "22222222-2222-4222-8222-222222222222"))
+}
+
+@Test func policyEditThatIsNotAnEditFailsToDecode() {
+    for text in ["", "null", "[]", "{}", "\"setEnabled\"", "42", #"{"setEnabled":{}}"#, #"{"noSuchCase":{}}"#, "not json"] {
+        #expect(decodeFailure(PolicyEdit.self, json(text))?.code == .invalidInput, "\(text)")
+    }
+}
+
+@Test func policyEditWithAMalformedPolicyIdFailsToDecode() throws {
+    let data = XPCCodec.encode(PolicyEdit.setEnabled(policy: editPolicyID, enabled: true))
+    let text = String(decoding: data, as: UTF8.self).replacingOccurrences(of: editPolicyID.uuidString, with: "not-a-uuid")
+    #expect(text != String(decoding: data, as: UTF8.self), "the id is present in the encoding")
+    #expect(decodeFailure(PolicyEdit.self, json(text))?.code == .invalidInput)
 }

@@ -5,81 +5,102 @@ import PolicyModel
 import Synchronization
 
 /// The daemon's XPC commands. Authorization is checked before any input is parsed, and mutations run one at a time
-/// so revisions and snapshot numbers are assigned in the order snapshots are published.
+/// so revisions and snapshot numbers are assigned in the order snapshots are published. Every change is written to
+/// the store, then to the audit log, then published; a change the audit log cannot take is undone.
 public final class DaemonCommands: Sendable {
     private let store: PolicyStore
     private let snapshots: SnapshotState
     private let live: LiveState
     private let auth: any AuthorizationChecking
     private let ids: AgentIdentifiers
+    private let audit: any AuditRecording
+    private let now: @Sendable () -> Date
+    /// Monotonic, for the denied-entry throttle; `now` only stamps entries.
+    private let clock: @Sendable () -> ContinuousClock.Instant
     private let publish: @Sendable (PolicySnapshot) -> Void
+    private let rulesChanged: @Sendable (UUID, [String]) -> Void
     private let mutations = Mutex(())
+    private let lastDenied = Mutex([String: ContinuousClock.Instant]())
 
+    /// `rulesChanged` is called after a published change with the policy id and the ids of rules it added or removed.
     public init(
         store: PolicyStore, snapshots: SnapshotState, live: LiveState, auth: any AuthorizationChecking,
-        ids: AgentIdentifiers, publish: @escaping @Sendable (PolicySnapshot) -> Void
+        ids: AgentIdentifiers, publish: @escaping @Sendable (PolicySnapshot) -> Void, audit: any AuditRecording,
+        now: @escaping @Sendable () -> Date, clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+        rulesChanged: @escaping @Sendable (UUID, [String]) -> Void
     ) {
         self.store = store
         self.snapshots = snapshots
         self.live = live
         self.auth = auth
         self.ids = ids
+        self.audit = audit
+        self.now = now
+        self.clock = clock
         self.publish = publish
+        self.rulesChanged = rulesChanged
     }
 
     /// A new policy keeps its file revision (at least 1); re-importing an existing id stores `stored.revision + 1`.
-    public func importPolicy(json: Data, authorization: Data) -> XPCResponse<Policy> {
-        guard auth.isAuthorized(externalForm: authorization, right: ids.modifyRight) else { return .failure(Self.notAuthorized) }
+    public func importPolicy(json: Data, authorization: Data, caller: AuditActor) -> XPCResponse<Policy> {
+        guard let actor = authorize(authorization, right: ids.modifyRight, method: "importPolicy", caller: caller) else {
+            return .failure(Self.notAuthorized)
+        }
         var policy: Policy
         do throws(PolicyDecodeError) {
             policy = try PolicyCodec.decode(json)
         } catch {
             return .failure(XPCError(code: .invalidInput, message: error.message))
         }
-        return mutations.withLock { _ in
-            var policies: [Policy]
-            do {
-                policies = try store.all()
-            } catch {
-                return .failure(storageFailed("read the policies", error))
-            }
-            if let index = policies.firstIndex(where: { $0.id == policy.id }) {
-                let stored = policies[index]
-                policy.revision = stored.revision == .max ? .max : stored.revision + 1
-                policies.remove(at: index)
-            } else {
-                policy.revision = max(policy.revision, 1)
-            }
-            do {
-                try store.put(policy)
-            } catch PolicyEncodeError.tooLarge {
-                return .failure(XPCError(code: .invalidInput, message: "The policy is too large to store."))
-            } catch {
-                return .failure(storageFailed("store the policy", error))
-            }
-            policies.append(policy)
-            publish(snapshots.next(policies: PolicyStore.sorted(policies)))
+        return withPolicies("import", policy.id, actor) { policies in
+            let old = policies.first { $0.id == policy.id }
+            policy.revision = old.map { Self.bumped($0.revision) } ?? max(policy.revision, 1)
+            if let error = commit("import", old: old, new: policy, current: policies, actor: actor) { return .failure(error) }
             return .ok(policy)
         }
     }
 
-    public func deletePolicy(id: String, authorization: Data) -> XPCResponse<Empty> {
-        guard auth.isAuthorized(externalForm: authorization, right: ids.modifyRight) else { return .failure(Self.notAuthorized) }
+    public func deletePolicy(id: String, authorization: Data, caller: AuditActor) -> XPCResponse<Empty> {
+        guard let actor = authorize(authorization, right: ids.modifyRight, method: "deletePolicy", caller: caller) else {
+            return .failure(Self.notAuthorized)
+        }
         guard let uuid = UUID(uuidString: id) else {
             return .failure(XPCError(code: .invalidInput, message: "The policy id is not a UUID."))
         }
-        return mutations.withLock { _ in
-            do {
-                let policies = try store.all()
-                guard policies.contains(where: { $0.id == uuid }) else {
-                    return .failure(XPCError(code: .invalidInput, message: "No policy has this id."))
-                }
-                try store.delete(id: uuid)
-                publish(snapshots.next(policies: policies.filter { $0.id != uuid }))
-            } catch {
-                return .failure(storageFailed("delete the policy", error))
+        return withPolicies("delete", uuid, actor) { policies in
+            guard let old = policies.first(where: { $0.id == uuid }) else {
+                return .failure(XPCError(code: .invalidInput, message: "No policy has this id."))
             }
+            if let error = commit("delete", old: old, new: nil, current: policies, actor: actor) { return .failure(error) }
             return .ok(Empty())
+        }
+    }
+
+    /// `edit` is a `PolicyEdit`. Each edit bumps the revision; the result must pass the same validation as an import.
+    public func editPolicy(_ edit: Data, authorization: Data, caller: AuditActor) -> XPCResponse<Policy> {
+        guard let actor = authorize(authorization, right: ids.modifyRight, method: "editPolicy", caller: caller) else {
+            return .failure(Self.notAuthorized)
+        }
+        guard edit.count <= PolicyCodec.maxBytes else {
+            return .failure(XPCError(code: .invalidInput, message: "The edit is larger than 1 MiB."))
+        }
+        let change: PolicyEdit
+        do throws(XPCError) {
+            change = try XPCCodec.decode(PolicyEdit.self, from: edit)
+        } catch {
+            return .failure(error)
+        }
+        let action = Self.action(change)
+        return withPolicies(action, change.policyID, actor) { policies in
+            let old = policies.first { $0.id == change.policyID }
+            let edited: Policy
+            do throws(XPCError) {
+                edited = try Self.validated(Self.apply(change, to: old))
+            } catch {
+                return .failure(error)
+            }
+            if let error = commit(action, old: old, new: edited, current: policies, actor: actor) { return .failure(error) }
+            return .ok(edited)
         }
     }
 
@@ -91,10 +112,185 @@ public final class DaemonCommands: Sendable {
         }
     }
 
-    public func viewer(callerUID: UInt32, allUsers: Bool, authorization: Data) -> Result<Viewer, XPCError> {
-        guard allUsers else { return .success(.user(callerUID)) }
-        guard auth.isAuthorized(externalForm: authorization, right: ids.readAllRight) else { return .failure(Self.notAuthorized) }
+    public func viewer(caller: AuditActor, allUsers: Bool, authorization: Data) -> Result<Viewer, XPCError> {
+        guard let uid = caller.uid else { return .failure(Self.notAuthorized) }
+        guard allUsers else { return .success(.user(uid)) }
+        guard authorize(authorization, right: ids.readAllRight, method: "readAllActivity", caller: caller) != nil else {
+            return .failure(Self.notAuthorized)
+        }
         return .success(.admin)
+    }
+
+    // MARK: Authorization
+
+    /// The caller with the authenticating admin's name, or nil when denied. A denial with non-empty authorization
+    /// data is recorded, throttled; empty data is the app probing for a grant it may already hold.
+    private func authorize(_ authorization: Data, right: String, method: String, caller: AuditActor) -> AuditActor? {
+        if let grant = auth.authorize(externalForm: authorization, right: right) {
+            var actor = caller
+            actor.authenticatedAs = grant.authenticatedAs
+            return actor
+        }
+        guard !authorization.isEmpty else { return nil }
+        let instant = clock()
+        let key = "\(caller.uid.map(String.init) ?? "-") \(method)"
+        let record = lastDenied.withLock { last in
+            if let previous = last[key], instant < previous.advanced(by: .seconds(60)) { return false }
+            last[key] = instant
+            return true
+        }
+        guard record else { return nil }
+        var actor = caller
+        actor.authenticatedAs = nil
+        do {
+            try audit.append(
+                AuditDraft(
+                    actor: actor, action: method, target: nil, revBefore: nil, revAfter: nil, result: .denied,
+                    detail: Data("{}".utf8)),
+                at: now())
+        } catch {
+            daemonLog.error("could not record a denied authorization")
+            daemonLog.debug("denied entry failure: \(String(describing: error), privacy: .private)")
+        }
+        return nil
+    }
+
+    // MARK: Mutations (inside `mutations`)
+
+    /// Runs `body` inside `mutations` with the stored policies, or fails with a `failed` entry when they can't be read.
+    private func withPolicies<T: Codable & Sendable>(
+        _ action: String, _ id: UUID, _ actor: AuditActor, _ body: ([Policy]) -> XPCResponse<T>
+    ) -> XPCResponse<T> {
+        mutations.withLock { _ in
+            let policies: [Policy]
+            do {
+                policies = try store.all()
+            } catch {
+                return .failure(failed(action, id, actor, "read the policies", error))
+            }
+            return body(policies)
+        }
+    }
+
+    /// Writes `new` (or deletes `old` when `new` is nil), records it, then publishes `current` with the change applied.
+    private func commit(_ action: String, old: Policy?, new: Policy?, current: [Policy], actor: AuditActor) -> XPCError? {
+        guard let id = (new ?? old)?.id else { return nil }
+        let summary = PolicyChange.summary(old: old, new: new)
+        let detail: Data
+        do {
+            detail = try summary.encoded()
+        } catch {
+            return storageFailed("record the change", error)
+        }
+        do {
+            if let new { try store.put(new) } else { try store.delete(id: id) }
+        } catch PolicyEncodeError.tooLarge {
+            return XPCError(code: .invalidInput, message: "The policy is too large to store.")
+        } catch {
+            let operation = new == nil ? "delete the policy" : "store the policy"
+            return failed(action, id, actor, operation, error, revBefore: old?.revision, revAfter: new?.revision)
+        }
+        do {
+            try audit.append(
+                AuditDraft(
+                    actor: actor, action: action, target: id.uuidString, revBefore: old?.revision,
+                    revAfter: new?.revision, result: .ok, detail: detail),
+                at: now())
+        } catch {
+            undo(id: id, old: old)
+            return storageFailed("record the change", error)
+        }
+        var policies = current.filter { $0.id != id }
+        if let new { policies.append(new) }
+        publish(snapshots.next(policies: PolicyStore.sorted(policies)))
+        let rules = summary.addedRules + summary.removedRules
+        if !rules.isEmpty { rulesChanged(id, rules) }
+        return nil
+    }
+
+    /// Puts the previous policy back, or deletes the one that did not exist before.
+    private func undo(id: UUID, old: Policy?) {
+        do {
+            if let old { try store.put(old) } else { try store.delete(id: id) }
+        } catch {
+            daemonLog.fault("could not undo a policy change whose audit entry failed; it is stored without an entry")
+            daemonLog.debug("undo failure: \(String(describing: error), privacy: .private)")
+        }
+    }
+
+    /// Records a `failed` entry (best effort) and returns the `storageFailed` reply.
+    private func failed(
+        _ action: String, _ id: UUID, _ actor: AuditActor, _ operation: String, _ error: any Error,
+        revBefore: Int? = nil, revAfter: Int? = nil
+    ) -> XPCError {
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            try audit.append(
+                AuditDraft(
+                    actor: actor, action: action, target: id.uuidString, revBefore: revBefore, revAfter: revAfter,
+                    result: .failed, detail: encoder.encode(["operation": operation])),
+                at: now())
+        } catch {
+            daemonLog.error("could not record a failed policy change")
+            daemonLog.debug("failed entry failure: \(String(describing: error), privacy: .private)")
+        }
+        return storageFailed(operation, error)
+    }
+
+    // MARK: Edits
+
+    private static func action(_ edit: PolicyEdit) -> String {
+        switch edit {
+        case .setEnabled(_, let enabled): enabled ? "enable" : "disable"
+        case .setRuleAudit(_, _, let audit): audit ? "audit" : "enforce"
+        case .deleteRule, .addNetworkRule: "edit"
+        case .createPolicy: "create"
+        }
+    }
+
+    private static func apply(_ edit: PolicyEdit, to old: Policy?) throws(XPCError) -> Policy {
+        if case .createPolicy(var policy) = edit {
+            guard old == nil else { throw XPCError(code: .invalidInput, message: "A policy with this id already exists.") }
+            policy.revision = max(policy.revision, 1)
+            return policy
+        }
+        guard var policy = old else { throw XPCError(code: .invalidInput, message: "No policy has this id.") }
+        policy.revision = bumped(policy.revision)
+        switch edit {
+        case .setEnabled(_, let enabled):
+            policy.enabled = enabled
+        case .setRuleAudit(_, let rule, let audit):
+            guard let index = policy.networkRules.firstIndex(where: { $0.id == rule }) else { throw noRule }
+            policy.networkRules[index].audit = audit
+        case .deleteRule(_, let rule):
+            let count = policy.fileRules.count + policy.networkRules.count
+            policy.fileRules.removeAll { $0.id == rule }
+            policy.networkRules.removeAll { $0.id == rule }
+            guard policy.fileRules.count + policy.networkRules.count < count else { throw noRule }
+        case .addNetworkRule(_, let rule):
+            policy.networkRules.append(rule)
+        case .createPolicy:
+            break
+        }
+        return policy
+    }
+
+    /// The policy as the store will read it back, or `invalidInput` when it would not pass an import.
+    private static func validated(_ policy: Policy) throws(XPCError) -> Policy {
+        do {
+            return try PolicyCodec.decode(PolicyCodec.encode(policy))
+        } catch let error as PolicyDecodeError {
+            throw XPCError(code: .invalidInput, message: error.message)
+        } catch PolicyEncodeError.tooLarge {
+            throw XPCError(code: .invalidInput, message: "The policy is too large to store.")
+        } catch {
+            throw XPCError(code: .invalidInput, message: "The policy cannot be encoded.")
+        }
+    }
+
+    private static func bumped(_ revision: Int) -> Int {
+        revision == .max ? .max : revision + 1
     }
 
     private func storageFailed(_ action: String, _ error: any Error) -> XPCError {
@@ -104,4 +300,5 @@ public final class DaemonCommands: Sendable {
     }
 
     private static let notAuthorized = XPCError(code: .notAuthorized, message: "Not authorized.")
+    private static let noRule = XPCError(code: .invalidInput, message: "The policy has no rule with this id.")
 }

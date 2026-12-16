@@ -72,6 +72,23 @@ public struct AuditCount: Codable, Sendable, Equatable {
     }
 }
 
+/// A rule's hit counters: `enforced` decisions and `audit` would-have matches.
+public struct RuleHits: Codable, Sendable, Equatable {
+    public var policyID: UUID
+    public var ruleID: String
+    public var enforced: UInt64
+    public var audit: UInt64
+    public var lastAt: Date
+
+    public init(policyID: UUID, ruleID: String, enforced: UInt64, audit: UInt64, lastAt: Date) {
+        self.policyID = policyID
+        self.ruleID = ruleID
+        self.enforced = enforced
+        self.audit = audit
+        self.lastAt = lastAt
+    }
+}
+
 /// An enforced decision on one flow (a block or an ask outcome).
 public struct DecisionEvent: Codable, Sendable, Equatable {
     public var at: Date
@@ -136,6 +153,25 @@ public struct AskReply: Codable, Sendable, Equatable {
     public init(promptID: UUID, answer: AskAnswer) {
         self.promptID = promptID
         self.answer = answer
+    }
+}
+
+/// One change to a stored policy, sent to `editPolicy`.
+public enum PolicyEdit: Codable, Sendable, Equatable {
+    case setEnabled(policy: UUID, enabled: Bool)
+    /// Network rules only; file rules must stay audit.
+    case setRuleAudit(policy: UUID, rule: String, audit: Bool)
+    /// From either rule list.
+    case deleteRule(policy: UUID, rule: String)
+    case addNetworkRule(policy: UUID, rule: NetworkRule)
+    /// Rejected when a policy with this id exists.
+    case createPolicy(Policy)
+
+    public var policyID: UUID {
+        switch self {
+        case .setEnabled(let id, _), .setRuleAudit(let id, _, _), .deleteRule(let id, _), .addNetworkRule(let id, _): id
+        case .createPolicy(let policy): policy.id
+        }
     }
 }
 

@@ -200,6 +200,64 @@ func roundTripsThroughEncode(name: String) throws {
     #expect(camelCased.isEmpty, "keys are not snake_case: \(camelCased)")
 }
 
+// MARK: - Memberwise initializers
+
+@Test func memberwiseInitEncodesLikeDecoded() throws {
+    let file = try JSONDecoder().decode(
+        FileRule.self, from: Data(PolicyJSON.fileRule(id: "r1", paths: ["~/Documents/**"], ops: ["read"]).utf8))
+    let built = Policy(
+        id: UUID(uuidString: "0b7e5f0c-3d52-4c1a-8f46-9a1d2c3b4e5f")!,
+        name: "Test policy",
+        target: Target(match: [.signed(signingID: "com.example.app", teamID: "ABCDE12345")]),
+        fileRules: [file],
+        networkRules: [NetworkRule(id: "r2", dest: Destination(hosts: ["example.com"]), action: .block)])
+
+    let roundTripped = try PolicyCodec.decode(PolicyCodec.encode(built))
+    #expect(roundTripped == built)
+    #expect(try PolicyCodec.decode(PolicyJSON.policy()) == built, "memberwise defaults differ from decoding defaults")
+}
+
+@Test func memberwiseInitDefaultsMatchDecodingDefaults() throws {
+    let p = Policy(
+        id: UUID(uuidString: "0b7e5f0c-3d52-4c1a-8f46-9a1d2c3b4e5f")!, name: "n",
+        target: Target(match: [.signed(signingID: "a", teamID: "B")]))
+    #expect(p.schemaVersion == 1)
+    #expect(p.revision == 1)
+    #expect(p.enabled)
+    #expect(!p.acknowledgePlatform)
+    #expect(p.fileRules.isEmpty)
+    #expect(p.networkRules.isEmpty)
+
+    let n = NetworkRule(id: "r", dest: Destination(), action: .block)
+    #expect(n.direction == .outbound)
+    #expect(!n.audit)
+    #expect(n.except == nil)
+    #expect(n.ask == nil)
+
+    let d = Destination()
+    #expect(d.hosts.isEmpty && d.cidrs.isEmpty && d.ports.isEmpty)
+    #expect(d.transport == .any)
+
+    let e = DestinationException()
+    #expect(e.hosts.isEmpty && e.cidrs.isEmpty && e.ports.isEmpty)
+}
+
+@Test func memberwiseInitWithEveryFieldSetRoundTrips() throws {
+    let file = try JSONDecoder().decode(
+        FileRule.self, from: Data(PolicyJSON.fileRule(id: "f1", paths: ["~/a/**"], except: ["~/a/ok/**"], ops: ["read", "exec"]).utf8))
+    let rule = NetworkRule(
+        id: "n1",
+        dest: Destination(hosts: ["*.example.com"], cidrs: ["10.0.0.0/8"], ports: [80, 443], transport: .udp),
+        except: DestinationException(hosts: ["a.example.com"], cidrs: ["10.1.0.0/16"], ports: [8080]),
+        direction: .inbound, action: .ask, ask: AskSettings(timeoutSeconds: 5, defaultAnswer: .allow), audit: true)
+    let built = Policy(
+        id: UUID(uuidString: "6f1c2e0a-5b3d-4e7a-9c11-2a8b7d4f0e33")!, name: "Full", revision: 42, enabled: false,
+        acknowledgePlatform: true,
+        target: Target(match: [.platform(signingID: "com.apple.curl"), .path("/opt/x", cdhash: nil)]),
+        fileRules: [file], networkRules: [rule])
+    #expect(try PolicyCodec.decode(PolicyCodec.encode(built)) == built)
+}
+
 // MARK: - Rejection table
 
 @Test(arguments: [

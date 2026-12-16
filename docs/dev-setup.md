@@ -115,7 +115,7 @@ After editing `project.xcproj` by hand, run `xcrun xcprojformatter --update Secu
 
    Steps 2–4 are disabled outside `/Applications`. Launch also registers the daemon and submits the extension activation when the app runs from `/Applications`.
 
-   The menu has Open Monitor, Setup…, Protection Status, Import Policy… and Quit.
+   The menu has Open Monitor, Setup…, Protection Status, Policies… and Quit.
 
    The daemon's launchd plist sets `RunAtLoad` and `KeepAlive`, so launchd starts it as soon as it is registered and approved, and restarts it if it exits.
 
@@ -184,6 +184,22 @@ Consequences:
 - An ask prompt raised in the data phase has about 10 s before the server drops the handshake. The answer is still cached, so the app's next attempt gets it. Known limit.
 - Peeking 1 inbound byte with the decision in `handleOutboundDataComplete(for:)` covers a peeked flow that never sends. Use no SNI in `handleInboundData`, since a TLS client always speaks first.
 
+## Authorization facts (verified 2026-12-10, sa-dbg, macOS 15 guest)
+
+Measured with a throwaway daemon build. It logged the result of `AuthorizationCopyInfo(authRef, kAuthorizationEnvironmentUsername, &info)` after `AuthorizationCopyRights` with `.interactionAllowed` on `com.igorpivnyk.SecurityAgent.modify-protection`. The app only pre-authorizes without UI and sends the external form; the daemon shows the admin prompt (`SecurityAgent/SecurityAgentDaemon/SystemAuthorizationChecker.swift`, `SecurityAgent/SecurityAgent/Services/AuthorizationClient.swift`).
+
+| Case | CopyRights | CopyInfo `username` |
+|---|---|---|
+| Admin `admin` approves with own password | 0 (`errAuthorizationSuccess`) | `admin` |
+| Standard `std` (uid 502, console user) approves with the admin's name and password | 0 | `admin` |
+| Cancel on the prompt | -60006 (`errAuthorizationCanceled`) | `admin` (still succeeds) |
+
+- A Cancel is a daemon-side denial. Read the name only when CopyRights succeeded.
+- `username` is the authenticating admin, not the caller. The caller's UID still comes from the XPC audit token.
+- Touch ID: not offered in the VM, not tested.
+
+Consequence for M2 Part B1: the audit entry records the caller's UID and name (audit token + `getpwuid_r`), plus `authenticated_as` from CopyInfo, taken only on success.
+
 ## End-to-end check (M1 + M2A)
 
 Run in the VM after step 5 (the app is in `/Applications`, the daemon and filter are active). Both scripts need root and print `PASS`/`FAIL` per check.
@@ -192,7 +208,7 @@ Run in the VM after step 5 (the app is in `/Applications`, the daemon and filter
 
 **By hand:**
 
-1. In the app menu, choose **Import Policy…** and import the four files in `Examples/policies`:
+1. In the app menu, choose **Policies…**, click **Import…** and import the four files in `Examples/policies`:
    - `block-curl-1.1.1.1.json`: block curl to 1.1.1.1 (CIDR).
    - `block-example-com.json`: block curl and nscurl to example.com (host).
    - `ask-default-block.json`: ask for curl and nc to 1.0.0.1 and 9.9.9.9 (Quad9), default block after 5 s.
@@ -233,8 +249,35 @@ Run in the VM after step 5 (the app is in `/Applications`, the daemon and filter
 
 - `m1-check` output: `<paste>`
 - Byte total: file size `<bytes>`, Monitor ↓ `<value>`, within 1 %: `<yes/no>`
-- Import Policy: Touch ID offered `<yes/no>`; behaviour `<describe>`
+- Policy import: Touch ID offered `<yes/no>`; behaviour `<describe>`
 - Admin prompts per import: `<count>`
+
+## Manual check (M2 Part B1)
+
+Run on sa-dev after the M1 + M2A check, with the app in `/Applications` and the daemon and filter active.
+
+1. Run `curl https://example.com`.
+2. In Monitor, select the example.com row on the **Network** tab and click **+ Rule from selection**. Choose **This host**, action **Block**, leave **Enforce now** off, click **Save** and authenticate.
+3. Open **Policies…** from the app menu. The rule shows **Audit**.
+4. Run `curl https://example.com` several times. Reopen the Policies window: **Would have blocked** grows. The window refreshes only on open and after its own changes.
+5. Click **Start enforcing**. `curl https://example.com` fails.
+6. Click **Back to audit**. `curl https://example.com` succeeds.
+7. Untick the policy's checkbox in the sidebar. Click the policy name: it only selects the policy, with no prompt.
+8. Click **Delete rule**.
+9. Click **Export…** and save the policy. Click **Import…** and open the saved file.
+10. Open **+ Rule from selection** again, choose **New policy**, click **Save** and cancel the admin prompt. The sheet stays open and the picker stays on **New policy**.
+11. Untick a policy checkbox and cancel the admin prompt. The checkbox returns to its stored state.
+
+Audit log: `/Library/Application Support/com.igorpivnyk.SecurityAgent/audit.sqlite` (set in `SecurityAgent/SecurityAgentDaemon/main.swift`).
+
+```sh
+sudo sqlite3 "/Library/Application Support/com.igorpivnyk.SecurityAgent/audit.sqlite" 'select seq,actor_uid,actor_name,authenticated_as,action,rev_before,rev_after,result from entries'
+```
+
+- Each successful change adds one `ok` row. Its `action` is `edit` (rule added or deleted), `enforce`, `audit`, `enable`, `disable`, `create` or `import`. Export and selecting a policy add none.
+- A cancelled authorization adds one `denied` row. Its `action` is the daemon method (`editPolicy`, `importPolicy` or `deletePolicy`). A second cancel of the same method within 60 s adds none.
+- `actor_name` is the caller. `authenticated_as` is the admin who typed the password.
+- Checked 2026-12-11 on sa-dev: a change approved by a second admin (`admin2`) while `admin` is logged in records `actor_name` `admin` and `authenticated_as` `admin2`.
 
 ## Known limits
 
@@ -245,6 +288,18 @@ Run in the VM after step 5 (the app is in `/Applications`, the daemon and filter
 - Hostnames are not peeked just for display; a peek happens only when a rule's verdict depends on the hostname.
 - A prompt raised in the data phase has about 10 s before the server drops the handshake. The answer is cached for the next attempt.
 - Flows in the first seconds after boot pass unfiltered.
+- Match counts judge each history row by its endpoint label; rows do not keep the resolved IP. `history(.day)` returns the 20 000 most recently seen keys at most, so counts can be low on a busy history.
+- Host rules never count host rows on port 53, since the evaluator ignores the hostname there.
+- Rows whose endpoint is an IP offer no host rule from selection.
+- The domain choice has no public-suffix list: for `a.co.uk` it offers `co.uk` and `*.co.uk`.
+- `ruleHits` checks no authorization, so any caller reads the rule hit counts.
+- Hit clearing on a rule change and hit writes from reports are separate calls. A report already in flight can add hits to a re-added rule.
+- A daemon crash between the store write and the audit entry leaves a stored change without an entry.
+- The Policies window refreshes only on open and after its own changes.
+- If the audit log is corrupt, it is moved aside and a fresh one started. If the `auditLogReset` append then fails, or the daemon dies first, the reset has no entry. The moved-aside file is kept.
+- If `PolicyStore.put` throws after the atomic write landed (setting file attributes), the change is not undone: it keeps only a `failed` entry and is published by the next change or start.
+- Delete rule and Delete policy ask for no confirmation beyond the admin prompt.
+- Rule from selection targets the flow's app. On sa-dev a `curl` row in Terminal targeted `curl` (checked 2026-12-11).
 
 ## VM checklist
 

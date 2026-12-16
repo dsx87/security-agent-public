@@ -462,6 +462,143 @@ private func sibling(_ url: URL, _ suffix: String) -> URL {
     #expect(try sqlRows(url, "SELECT audit FROM rule_hits") == [[.int(Int64.max)]])
 }
 
+@Test func ruleHitsReturnsCountersAndLastAt() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let store = try HistoryStore(url: historyURL(dir))
+    let ruleA = ruleRef(1, rule: "r1")
+    let ruleB = ruleRef(1, rule: "r2")
+    let otherPolicy = ruleRef(2, name: "Policy B", rule: "r1")
+    // Recorded out of key order, so the result order cannot be insertion order.
+    try store.record(
+        makeReport(
+            hour0 + 100,
+            decisions: [decision(hour0 + 90, rule: otherPolicy), decision(hour0 + 91, rule: ruleB),
+                        decision(hour0 + 92, kind: .askBlocked, rule: ruleA)],
+            audit: [AuditCount(rule: ruleB, count: 4)]),
+        now: ts(hour0 + 100))
+    try store.record(
+        makeReport(hour0 + 200.5, decisions: [decision(hour0 + 190, rule: ruleA)], audit: [AuditCount(rule: ruleA, count: 2)]),
+        now: ts(hour0 + 201))
+    #expect(try store.ruleHits() == [
+        RuleHits(policyID: uuid(1), ruleID: "r1", enforced: 2, audit: 2, lastAt: ts(hour0 + 200.5)),
+        RuleHits(policyID: uuid(1), ruleID: "r2", enforced: 1, audit: 4, lastAt: ts(hour0 + 100)),
+        RuleHits(policyID: uuid(2), ruleID: "r1", enforced: 1, audit: 0, lastAt: ts(hour0 + 100)),
+    ])
+}
+
+@Test func ruleHitsAreOrderedByPolicyIDThenRuleID() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let store = try HistoryStore(url: historyURL(dir))
+    let rules = [ruleRef(3, rule: "b"), ruleRef(2, rule: "c"), ruleRef(3, rule: "a"), ruleRef(1, rule: "z"), ruleRef(2, rule: "a")]
+    try store.record(makeReport(hour0, audit: rules.map { AuditCount(rule: $0, count: 1) }), now: ts(hour0))
+    #expect(try store.ruleHits().map { "\($0.policyID.uuidString.suffix(1))\($0.ruleID)" } == ["1z", "2a", "2c", "3a", "3b"])
+}
+
+@Test func ruleHitsSurvivePrune() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let store = try HistoryStore(url: historyURL(dir))
+    let key = flowKey()
+    try store.record(
+        makeReport(
+            hour0 + 10,
+            deltas: [delta(key, flowStats(out: 1, blocked: 1, first: hour0, last: hour0))],
+            decisions: [decision(hour0, key)],
+            audit: [AuditCount(rule: ruleRef(1, rule: "audit-rule"), count: 4)]),
+        now: ts(hour0 + 10))
+    let before = try store.ruleHits()
+    #expect(before.count == 2)
+    try store.prune(now: ts(hour0 + 30 * 86_400))
+    #expect(try store.ruleHits() == before)
+    #expect(before.map(\.ruleID) == ["audit-rule", "r1"])
+    #expect(before.map(\.audit) == [4, 0])
+    #expect(before.map(\.enforced) == [0, 1])
+}
+
+@Test func ruleHitsEmpty() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let store = try HistoryStore(url: historyURL(dir))
+    #expect(try store.ruleHits() == [])
+    try store.record(makeReport(hour0), now: ts(hour0))
+    #expect(try store.ruleHits() == [], "a report with no decisions or audit counts adds no rule rows")
+}
+
+@Test func ruleHitsClampAtTheLargestCounterValue() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let store = try HistoryStore(url: historyURL(dir))
+    try store.record(makeReport(hour0, audit: [AuditCount(rule: ruleRef(), count: UInt64.max)]), now: ts(hour0))
+    #expect(try store.ruleHits().map(\.audit) == [UInt64(Int64.max)])
+}
+
+@Test func forgetRuleHitsDeletesOnlyNamedRules() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let store = try HistoryStore(url: historyURL(dir))
+    let audit = [
+        AuditCount(rule: ruleRef(1, rule: "r1"), count: 1), AuditCount(rule: ruleRef(1, rule: "r2"), count: 2),
+        AuditCount(rule: ruleRef(1, rule: "r3"), count: 3), AuditCount(rule: ruleRef(2, rule: "r1"), count: 4),
+        AuditCount(rule: ruleRef(2, rule: "r2"), count: 5),
+    ]
+    try store.record(makeReport(hour0, audit: audit), now: ts(hour0))
+    try store.forgetRuleHits(policyID: uuid(1), ruleIDs: ["r1", "r3"])
+    #expect(try store.ruleHits().map { "\($0.policyID.uuidString.suffix(1))\($0.ruleID)=\($0.audit)" }
+        == ["1r2=2", "2r1=4", "2r2=5"])
+}
+
+@Test func forgetRuleHitsOfUnknownIDsChangesNothing() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let store = try HistoryStore(url: historyURL(dir))
+    try store.forgetRuleHits(policyID: uuid(1), ruleIDs: ["r1"])
+    #expect(try store.ruleHits() == [])
+    try store.record(
+        makeReport(hour0, audit: [AuditCount(rule: ruleRef(1, rule: "r1"), count: 1)]), now: ts(hour0))
+    let before = try store.ruleHits()
+    try store.forgetRuleHits(policyID: uuid(1), ruleIDs: ["missing", "R1", "r1 ", ""])
+    try store.forgetRuleHits(policyID: uuid(9), ruleIDs: ["r1"])
+    try store.forgetRuleHits(policyID: uuid(1), ruleIDs: [])
+    #expect(try store.ruleHits() == before)
+}
+
+@Test func forgetRuleHitsTwiceOrWithDuplicateIDsIsHarmless() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let store = try HistoryStore(url: historyURL(dir))
+    try store.record(
+        makeReport(hour0, audit: [AuditCount(rule: ruleRef(1, rule: "r1"), count: 1), AuditCount(rule: ruleRef(1, rule: "r2"), count: 2)]),
+        now: ts(hour0))
+    try store.forgetRuleHits(policyID: uuid(1), ruleIDs: ["r1", "r1"])
+    try store.forgetRuleHits(policyID: uuid(1), ruleIDs: ["r1"])
+    #expect(try store.ruleHits().map(\.ruleID) == ["r2"])
+}
+
+@Test func forgottenRuleHitsStartCountingFromZeroAgain() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let store = try HistoryStore(url: historyURL(dir))
+    let rule = ruleRef(1, rule: "r1")
+    try store.record(makeReport(hour0, audit: [AuditCount(rule: rule, count: 9)]), now: ts(hour0))
+    try store.forgetRuleHits(policyID: uuid(1), ruleIDs: ["r1"])
+    try store.record(makeReport(hour0 + 60, audit: [AuditCount(rule: rule, count: 2)]), now: ts(hour0 + 60))
+    #expect(try store.ruleHits() == [RuleHits(policyID: uuid(1), ruleID: "r1", enforced: 0, audit: 2, lastAt: ts(hour0 + 60))])
+}
+
+@Test func forgetRuleHitsTreatsQuotesAndUnicodeInRuleIDsAsData() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let store = try HistoryStore(url: historyURL(dir))
+    let odd = "r'1\"; DROP TABLE rule_hits;-- 🙂"
+    try store.record(
+        makeReport(hour0, audit: [AuditCount(rule: ruleRef(1, rule: odd), count: 1), AuditCount(rule: ruleRef(1, rule: "keep"), count: 1)]),
+        now: ts(hour0))
+    try store.forgetRuleHits(policyID: uuid(1), ruleIDs: [odd])
+    #expect(try store.ruleHits().map(\.ruleID) == ["keep"])
+}
+
 // MARK: - Per-origin key folding
 
 @Test func keysBeyondTheLimitFoldIntoOther() throws {

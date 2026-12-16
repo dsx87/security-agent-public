@@ -336,21 +336,21 @@ func deleteOfAMalformedIDIsInvalidInputAndChangesNothing(id: String) throws {
 @Test func viewerWithoutAllUsersIsTheCallerAndDoesNotConsultAuthorization() throws {
     let h = try Harness(modify: false, readAll: false)
     defer { h.dir.remove() }
-    #expect(try h.commands.viewer(callerUID: 501, allUsers: false, authorization: authForm).get() == .user(501))
+    #expect(try h.commands.viewer(caller: caller(501), allUsers: false, authorization: authForm).get() == .user(501))
     #expect(h.auth.calls.isEmpty)
 }
 
 @Test func viewerForRootWithoutAllUsersIsStillAUserViewer() throws {
     let h = try Harness()
     defer { h.dir.remove() }
-    #expect(try h.commands.viewer(callerUID: 0, allUsers: false, authorization: authForm).get() == .user(0))
+    #expect(try h.commands.viewer(caller: caller(0), allUsers: false, authorization: authForm).get() == .user(0))
     #expect(h.auth.calls.isEmpty)
 }
 
 @Test func allUsersNeedsReadAllRight() throws {
     let h = try Harness(readAll: false)
     defer { h.dir.remove() }
-    let result = h.commands.viewer(callerUID: 501, allUsers: true, authorization: authForm)
+    let result = h.commands.viewer(caller: caller(501), allUsers: true, authorization: authForm)
     #expect(throws: XPCError.self) { try result.get() }
     if case .failure(let error) = result { #expect(error.code == .notAuthorized) } else { Issue.record("expected failure") }
 }
@@ -358,7 +358,7 @@ func deleteOfAMalformedIDIsInvalidInputAndChangesNothing(id: String) throws {
 @Test func allUsersWithOnlyTheModifyRightIsNotAuthorized() throws {
     let h = try Harness(modify: true, readAll: false)
     defer { h.dir.remove() }
-    if case .failure(let error) = h.commands.viewer(callerUID: 0, allUsers: true, authorization: authForm) {
+    if case .failure(let error) = h.commands.viewer(caller: caller(0), allUsers: true, authorization: authForm) {
         #expect(error.code == .notAuthorized)
     } else {
         Issue.record("expected failure")
@@ -369,7 +369,7 @@ func deleteOfAMalformedIDIsInvalidInputAndChangesNothing(id: String) throws {
 @Test func authorizedAllUsersIsAdminAndChecksTheReadAllRightOnce() throws {
     let h = try Harness(modify: false, readAll: true)
     defer { h.dir.remove() }
-    #expect(try h.commands.viewer(callerUID: 501, allUsers: true, authorization: authForm).get() == .admin)
+    #expect(try h.commands.viewer(caller: caller(501), allUsers: true, authorization: authForm).get() == .admin)
     #expect(h.auth.calls == [FakeAuthorization.Call(externalForm: authForm, right: ids.readAllRight)])
 }
 
@@ -377,7 +377,7 @@ func deleteOfAMalformedIDIsInvalidInputAndChangesNothing(id: String) throws {
     let h = try Harness()
     defer { h.dir.remove() }
     h.live.merge([delta(flowKey(uid: 501), flowStats(out: 1)), delta(flowKey(uid: 0), flowStats(out: 2))])
-    let viewer = try h.commands.viewer(callerUID: 501, allUsers: true, authorization: authForm).get()
+    let viewer = try h.commands.viewer(caller: caller(501), allUsers: true, authorization: authForm).get()
     #expect(h.live.rows(for: viewer).count == 2)
 }
 
@@ -385,7 +385,7 @@ func deleteOfAMalformedIDIsInvalidInputAndChangesNothing(id: String) throws {
     let h = try Harness()
     defer { h.dir.remove() }
     h.live.merge([delta(flowKey(uid: 501), flowStats(out: 1)), delta(flowKey(uid: 0), flowStats(out: 2))])
-    let viewer = try h.commands.viewer(callerUID: 501, allUsers: false, authorization: authForm).get()
+    let viewer = try h.commands.viewer(caller: caller(501), allUsers: false, authorization: authForm).get()
     #expect(h.live.rows(for: viewer).map(\.key.origin.process.uid) == [501])
 }
 
@@ -424,7 +424,7 @@ func deleteFromAnUnwritablePoliciesDirectoryIsStorageFailedAndPublishesNothing()
     let count = 50
     let results = await withTaskGroup(of: Int?.self) { group in
         for _ in 0..<count {
-            group.addTask { okValue(commands.importPolicy(json: data, authorization: authForm))?.revision }
+            group.addTask { okValue(commands.importPolicy(json: data, authorization: authForm, caller: caller(501)))?.revision }
         }
         var out: [Int?] = []
         for await result in group { out.append(result) }
@@ -452,7 +452,7 @@ func deleteFromAnUnwritablePoliciesDirectoryIsStorageFailedAndPublishesNothing()
     let ok = await withTaskGroup(of: Bool.self) { group in
         for n in 1...count {
             let data = policyJSON(id: testID(n), name: String(format: "Name %03d", n))
-            group.addTask { okValue(commands.importPolicy(json: data, authorization: authForm)) != nil }
+            group.addTask { okValue(commands.importPolicy(json: data, authorization: authForm, caller: caller(501))) != nil }
         }
         var all = true
         for await result in group { all = all && result }
@@ -476,10 +476,11 @@ func deleteFromAnUnwritablePoliciesDirectoryIsStorageFailedAndPublishesNothing()
     for n in 1...10 { _ = h.importPolicy(policyJSON(id: testID(n), name: String(format: "Name %03d", n))) }
     await withTaskGroup(of: Void.self) { group in
         for n in 1...10 {
-            group.addTask { _ = commands.deletePolicy(id: testID(n), authorization: authForm) }
+            group.addTask { _ = commands.deletePolicy(id: testID(n), authorization: authForm, caller: caller(501)) }
             group.addTask {
                 _ = commands.importPolicy(
-                    json: policyJSON(id: testID(n + 10), name: String(format: "Name %03d", n + 10)), authorization: authForm)
+                    json: policyJSON(id: testID(n + 10), name: String(format: "Name %03d", n + 10)), authorization: authForm,
+                    caller: caller(501))
             }
         }
     }
@@ -555,4 +556,658 @@ func deleteFromAnUnwritablePoliciesDirectoryIsStorageFailedAndPublishesNothing()
             }
         }
     }
+}
+
+// MARK: - Audit and edit helpers
+
+private let policyID = UUID(uuidString: testID(1)) ?? UUID()
+private let otherPolicyID = UUID(uuidString: testID(2)) ?? UUID()
+private let denied = Data("{}".utf8)
+
+/// The summary an entry's detail must carry, built by hand so the expectation does not come from `PolicyChange`.
+private func summary(
+    _ name: String = "Alpha", added: [String] = [], removed: [String] = [], changed: [String] = [],
+    enabled: Bool? = nil, auditToEnforce: [String] = [], enforceToAudit: [String] = []
+) -> PolicyChangeSummary {
+    PolicyChangeSummary(
+        addedRules: added, removedRules: removed, changedRules: changed, enabled: enabled,
+        auditToEnforce: auditToEnforce, enforceToAudit: enforceToAudit, targetChanged: false, name: name)
+}
+
+private func netRule(_ id: String, action: NetworkAction = .block, ask: AskSettings? = nil) -> NetworkRule {
+    NetworkRule(id: id, dest: Destination(hosts: ["example.org"], ports: [443], transport: .tcp), action: action, ask: ask)
+}
+
+private func newPolicy(_ id: UUID = otherPolicyID, name: String = "Beta", rules: [NetworkRule] = []) -> Policy {
+    Policy(
+        id: id, name: name, target: Target(match: [.signed(signingID: "com.example.beta", teamID: "ABCDE12345")]),
+        networkRules: rules)
+}
+
+/// The `ok` entry at `index`, field by field. `AuditDraft` is not Equatable.
+private func expectOK(
+    _ h: Harness, _ index: Int, action: String, target: UUID, before: Int?, after: Int?, detail: PolicyChangeSummary,
+    actor: AuditActor = AuditActor(uid: 501, name: "user501", authenticatedAs: "admin"), context: String = ""
+) throws {
+    let entries = h.audit.entries
+    guard entries.indices.contains(index) else {
+        Issue.record("no entry \(index) (\(entries.count) written) \(context)")
+        return
+    }
+    let draft = entries[index].draft
+    #expect(draft.result == .ok, "\(context)")
+    #expect(draft.action == action, "\(context)")
+    #expect(draft.target.flatMap { UUID(uuidString: $0) } == target, "\(context)")
+    #expect(draft.revBefore == before, "\(context)")
+    #expect(draft.revAfter == after, "\(context)")
+    #expect(draft.detail == (try detail.encoded()), "\(context): \(String(decoding: draft.detail, as: UTF8.self))")
+    #expect(draft.actor == actor, "\(context)")
+    #expect(entries[index].at == h.clock.now, "\(context)")
+}
+
+private func expectDenied(
+    _ h: Harness, _ index: Int, action: String, uid: UInt32?, name: String?, at date: Date = TestClock.start,
+    context: String = ""
+) {
+    let entries = h.audit.entries
+    guard entries.indices.contains(index) else {
+        Issue.record("no entry \(index) (\(entries.count) written) \(context)")
+        return
+    }
+    let draft = entries[index].draft
+    #expect(draft.result == .denied, "\(context)")
+    #expect(draft.action == action, "\(context)")
+    #expect(draft.target == nil, "\(context)")
+    #expect(draft.revBefore == nil && draft.revAfter == nil, "\(context)")
+    #expect(draft.detail == denied, "\(context)")
+    #expect(draft.actor == AuditActor(uid: uid, name: name, authenticatedAs: nil), "\(context)")
+    #expect(entries[index].at == date, "\(context)")
+}
+
+private func seeded(modify: Bool = true) throws -> Harness {
+    let h = try Harness(modify: modify)
+    if modify {
+        #expect(okValue(h.importPolicy(policyJSON())) != nil)
+    } else {
+        try h.store.put(makePolicy())
+    }
+    return h
+}
+
+// MARK: - Every mutation is audited
+
+@Test func everyMutationWritesOneEntry() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    var count = 0
+    func step(
+        _ label: String, action: String, target: UUID, before: Int?, after: Int?, detail: PolicyChangeSummary,
+        succeeded: Bool
+    ) throws {
+        #expect(succeeded, "\(label) succeeds")
+        count += 1
+        #expect(h.audit.entries.count == count, "\(label): exactly one entry")
+        #expect(h.published.all.count == count, "\(label): exactly one snapshot")
+        try expectOK(h, count - 1, action: action, target: target, before: before, after: after, detail: detail, context: label)
+        h.clock.advance(by: 1)
+    }
+
+    try step(
+        "import new", action: "import", target: policyID, before: nil, after: 1,
+        detail: summary(added: ["r1", "r2"], enabled: true), succeeded: okValue(h.importPolicy(policyJSON())) != nil)
+    try step(
+        "import replace", action: "import", target: policyID, before: 1, after: 2, detail: summary(changed: ["r2"]),
+        succeeded: okValue(h.importPolicy(policyJSON(revision: 99, ports: "[80]"))) != nil)
+    try step(
+        "disable", action: "disable", target: policyID, before: 2, after: 3, detail: summary(enabled: false),
+        succeeded: okValue(h.editPolicy(.setEnabled(policy: policyID, enabled: false))) != nil)
+    try step(
+        "enable", action: "enable", target: policyID, before: 3, after: 4, detail: summary(enabled: true),
+        succeeded: okValue(h.editPolicy(.setEnabled(policy: policyID, enabled: true))) != nil)
+    try step(
+        "audit", action: "audit", target: policyID, before: 4, after: 5, detail: summary(enforceToAudit: ["r2"]),
+        succeeded: okValue(h.editPolicy(.setRuleAudit(policy: policyID, rule: "r2", audit: true))) != nil)
+    try step(
+        "enforce", action: "enforce", target: policyID, before: 5, after: 6, detail: summary(auditToEnforce: ["r2"]),
+        succeeded: okValue(h.editPolicy(.setRuleAudit(policy: policyID, rule: "r2", audit: false))) != nil)
+    try step(
+        "add network rule", action: "edit", target: policyID, before: 6, after: 7, detail: summary(added: ["r9"]),
+        succeeded: okValue(h.editPolicy(.addNetworkRule(policy: policyID, rule: netRule("r9")))) != nil)
+    try step(
+        "delete network rule", action: "edit", target: policyID, before: 7, after: 8, detail: summary(removed: ["r9"]),
+        succeeded: okValue(h.editPolicy(.deleteRule(policy: policyID, rule: "r9"))) != nil)
+    try step(
+        "delete file rule", action: "edit", target: policyID, before: 8, after: 9, detail: summary(removed: ["r1"]),
+        succeeded: okValue(h.editPolicy(.deleteRule(policy: policyID, rule: "r1"))) != nil)
+    let beta = try makePolicy(id: testID(2), name: "Beta")
+    try step(
+        "create", action: "create", target: otherPolicyID, before: nil, after: 1,
+        detail: summary("Beta", added: ["r1", "r2"], enabled: true),
+        succeeded: okValue(h.editPolicy(.createPolicy(beta))) != nil)
+    try step(
+        "delete", action: "delete", target: policyID, before: 9, after: nil,
+        detail: summary(removed: ["r2"]), succeeded: okValue(h.deletePolicy(testID(1))) != nil)
+    try step(
+        "delete the created policy", action: "delete", target: otherPolicyID, before: 1, after: nil,
+        detail: summary("Beta", removed: ["r1", "r2"]), succeeded: okValue(h.deletePolicy(testID(2))) != nil)
+    #expect(try h.store.all().isEmpty)
+}
+
+@Test func importDetailIsTheSortedKeySummaryJSONWithThePolicyName() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    _ = h.importPolicy(policyJSON(name: "Alpha"))
+    let expected =
+        #"{"addedRules":["r1","r2"],"auditToEnforce":[],"changedRules":[],"enabled":true,"enforceToAudit":[],"#
+        + #""name":"Alpha","removedRules":[],"targetChanged":false}"#
+    #expect(h.audit.entries.map { String(decoding: $0.draft.detail, as: UTF8.self) } == [expected])
+}
+
+@Test func deleteDetailCarriesThePolicyName() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    #expect(okValue(h.deletePolicy(testID(1))) != nil)
+    let detail = String(decoding: try #require(h.audit.entries.last).draft.detail, as: UTF8.self)
+    #expect(detail.contains(#""name":"Alpha""#), "\(detail)")
+}
+
+@Test func editReturnsTheStoredPolicyAndPublishesIt() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    let edited = try #require(okValue(h.editPolicy(.setRuleAudit(policy: policyID, rule: "r2", audit: true))))
+    #expect(edited.revision == 2)
+    #expect(edited.networkRules.map(\.audit) == [true])
+    #expect(try h.store.all() == [edited])
+    #expect(h.published.all.last == PolicySnapshot(revision: 2, policies: [edited]))
+}
+
+@Test func disablingByEditRemovesThePolicyFromTheNextSnapshot() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    #expect(okValue(h.editPolicy(.setEnabled(policy: policyID, enabled: false)))?.enabled == false)
+    #expect(h.published.all.last == PolicySnapshot(revision: 2, policies: []))
+    #expect(try h.store.all().map(\.enabled) == [false])
+}
+
+@Test func createPolicyStoresAndPublishesTheNewPolicy() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    let created = try #require(okValue(h.editPolicy(.createPolicy(newPolicy(rules: [netRule("n1")])))))
+    #expect(created.id == otherPolicyID)
+    #expect(created.revision == 1)
+    #expect(try h.store.all() == [created])
+    #expect(h.published.all == [PolicySnapshot(revision: 1, policies: [created])])
+}
+
+@Test func askRuleAcceptsTheBoundaryTimeouts() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    for (index, seconds) in [5, 60].enumerated() {
+        let rule = netRule("ask\(index)", action: .ask, ask: AskSettings(timeoutSeconds: seconds, defaultAnswer: .block))
+        #expect(okValue(h.editPolicy(.addNetworkRule(policy: policyID, rule: rule))) != nil, "timeout \(seconds)")
+    }
+}
+
+// MARK: - Edit authorization
+
+@Test func editRequiresTheModifyRightAndChecksItWithTheCallersForm() throws {
+    let h = try seeded(modify: false)
+    defer { h.dir.remove() }
+    h.auth.setGranted([ids.readAllRight])
+    let before = observe(h)
+    #expect(failureValue(h.editPolicy(.setEnabled(policy: policyID, enabled: false)))?.code == .notAuthorized)
+    #expect(h.auth.calls == [FakeAuthorization.Call(externalForm: authForm, right: ids.modifyRight)])
+    #expect(observe(h) == before)
+}
+
+@Test func unauthorizedEditOfGarbageIsNotAuthorizedRatherThanInvalidInput() throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    #expect(failureValue(h.editPolicy(data: json("not json")))?.code == .notAuthorized)
+    #expect(failureValue(h.editPolicy(data: Data(), as: caller(502)))?.code == .notAuthorized)
+}
+
+// MARK: - Audit failure undoes the store write
+
+enum Mutation: String, CaseIterable, Sendable {
+    case importNew, importReplace, delete, setEnabled, setRuleAudit, deleteRule, addRule, createPolicy
+
+    /// The failure the command replies with, or nil when it succeeds.
+    func run(_ h: Harness) -> XPCError? {
+        switch self {
+        case .importNew: failureValue(h.importPolicy(policyJSON(id: testID(2), name: "Bravo")))
+        case .importReplace: failureValue(h.importPolicy(policyJSON(name: "Renamed", revision: 40)))
+        case .delete: failureValue(h.deletePolicy(testID(1)))
+        case .setEnabled: failureValue(h.editPolicy(.setEnabled(policy: policyID, enabled: false)))
+        case .setRuleAudit: failureValue(h.editPolicy(.setRuleAudit(policy: policyID, rule: "r2", audit: true)))
+        case .deleteRule: failureValue(h.editPolicy(.deleteRule(policy: policyID, rule: "r1")))
+        case .addRule: failureValue(h.editPolicy(.addNetworkRule(policy: policyID, rule: netRule("r9"))))
+        case .createPolicy: failureValue(h.editPolicy(.createPolicy(newPolicy())))
+        }
+    }
+}
+
+@Test(arguments: Mutation.allCases)
+func auditFailureUndoesTheStoreWrite(_ mutation: Mutation) throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    let before = observe(h)
+    let entriesBefore = h.audit.entries.count
+    let callsBefore = h.changes.calls.count
+    h.audit.setFailing(true)
+    #expect(mutation.run(h)?.code == .storageFailed, "\(mutation)")
+    #expect(observe(h) == before, "\(mutation)")
+    #expect(try h.store.all() == [try makePolicy()], "\(mutation)")
+    #expect(h.audit.entries.count == entriesBefore, "\(mutation)")
+    #expect(h.changes.calls.count == callsBefore, "\(mutation): rulesChanged not called")
+
+    h.audit.setFailing(false)
+    let next = try #require(okValue(h.importPolicy(policyJSON(revision: 77))), "\(mutation)")
+    #expect(next.revision == 2, "\(mutation): the failed change consumed no revision")
+    #expect(h.published.all.map(\.revision) == [1, 2], "\(mutation): the failed change consumed no snapshot number")
+}
+
+@Test func auditFailureOnTheFirstEverImportLeavesNoFileBehind() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    let before = observe(h)
+    h.audit.setFailing(true)
+    #expect(failureValue(h.importPolicy(policyJSON()))?.code == .storageFailed)
+    #expect(observe(h) == before)
+    #expect(policyFiles(in: h.dir.url).isEmpty)
+}
+
+// MARK: - Denied authorizations
+
+@Test func deniedEditRecordsAndChangesNothing() throws {
+    let h = try seeded(modify: false)
+    defer { h.dir.remove() }
+    let before = observe(h)
+    let spoofed = AuditActor(uid: 501, name: "alice", authenticatedAs: "mallory")
+    let response = h.editPolicy(.setEnabled(policy: policyID, enabled: false), as: spoofed)
+    #expect(failureValue(response)?.code == .notAuthorized)
+    #expect(observe(h) == before)
+    #expect(h.audit.entries.count == 1)
+    expectDenied(h, 0, action: "editPolicy", uid: 501, name: "alice")
+    #expect(h.changes.calls.isEmpty)
+}
+
+@Test func deniedEditWithGarbageOrOversizedDataIsRecordedWithoutThePayload() throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    let huge = Data(repeating: 0x41, count: PolicyCodec.maxBytes + 1)
+    #expect(failureValue(h.editPolicy(data: json("not json"), as: caller(601)))?.code == .notAuthorized)
+    #expect(failureValue(h.editPolicy(data: huge, as: caller(602)))?.code == .notAuthorized)
+    #expect(h.audit.entries.count == 2)
+    expectDenied(h, 0, action: "editPolicy", uid: 601, name: "user601")
+    expectDenied(h, 1, action: "editPolicy", uid: 602, name: "user602")
+}
+
+@Test func deniedImportAndDeleteRecordTheirMethodNames() throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    #expect(failureValue(h.importPolicy(policyJSON()))?.code == .notAuthorized)
+    #expect(failureValue(h.deletePolicy("not-a-uuid"))?.code == .notAuthorized)
+    #expect(h.audit.entries.count == 2)
+    expectDenied(h, 0, action: "importPolicy", uid: 501, name: "user501")
+    expectDenied(h, 1, action: "deletePolicy", uid: 501, name: "user501")
+}
+
+@Test func deniedEntriesThrottledPerUIDAndAction() throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    let start = TestClock.start
+    let ask = { (uid: UInt32) in _ = h.importPolicy(policyJSON(), as: caller(uid)) }
+
+    ask(501)
+    h.clock.set(start.addingTimeInterval(59.999))
+    ask(501)
+    #expect(h.audit.entries.count == 1, "inside 60 s: dropped")
+
+    h.clock.set(start.addingTimeInterval(60))
+    ask(501)
+    #expect(h.audit.entries.count == 2, "at 60 s: recorded again")
+    expectDenied(h, 1, action: "importPolicy", uid: 501, name: "user501", at: start.addingTimeInterval(60))
+
+    h.clock.set(start.addingTimeInterval(119))
+    ask(501)
+    #expect(h.audit.entries.count == 2, "the window runs from the last recorded entry")
+    h.clock.set(start.addingTimeInterval(120))
+    ask(501)
+    #expect(h.audit.entries.count == 3)
+
+    ask(502)
+    #expect(h.audit.entries.count == 4, "another UID is recorded")
+    expectDenied(h, 3, action: "importPolicy", uid: 502, name: "user502", at: start.addingTimeInterval(120))
+
+    #expect(failureValue(h.deletePolicy(testID(1)))?.code == .notAuthorized)
+    #expect(h.audit.entries.count == 5, "another action is recorded")
+    expectDenied(h, 4, action: "deletePolicy", uid: 501, name: "user501", at: start.addingTimeInterval(120))
+    _ = h.editPolicy(.setEnabled(policy: policyID, enabled: true))
+    #expect(h.audit.entries.count == 6, "editPolicy is a third action")
+}
+
+@Test func concurrentDenialsInsideOneWindowWriteOneEntry() async throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    let commands = h.commands
+    let data = policyJSON()
+    await withTaskGroup(of: Void.self) { group in
+        for _ in 0..<50 {
+            group.addTask { _ = commands.importPolicy(json: data, authorization: authForm, caller: caller(501)) }
+        }
+    }
+    #expect(h.audit.entries.count == 1)
+}
+
+@Test func deniedReadAllRecorded() throws {
+    let h = try Harness(readAll: false)
+    defer { h.dir.remove() }
+    let spoofed = AuditActor(uid: 501, name: "alice", authenticatedAs: "mallory")
+    if case .failure(let error) = h.commands.viewer(caller: spoofed, allUsers: true, authorization: authForm) {
+        #expect(error.code == .notAuthorized)
+    } else {
+        Issue.record("expected failure")
+    }
+    #expect(h.audit.entries.count == 1)
+    expectDenied(h, 0, action: "readAllActivity", uid: 501, name: "alice")
+}
+
+@Test func emptyAuthorizationProbeForAllUsersRecordsNothingAndStartsNoThrottle() throws {
+    let h = try Harness(readAll: false)
+    defer { h.dir.remove() }
+    for _ in 0..<3 {
+        if case .failure(let error) = h.commands.viewer(caller: caller(501), allUsers: true, authorization: Data()) {
+            #expect(error.code == .notAuthorized)
+        } else {
+            Issue.record("expected failure")
+        }
+    }
+    #expect(h.audit.entries.isEmpty)
+    _ = h.commands.viewer(caller: caller(501), allUsers: true, authorization: authForm)
+    #expect(h.audit.entries.count == 1, "a real denial at the same instant is still recorded")
+    _ = h.commands.viewer(caller: caller(501), allUsers: true, authorization: Data())
+    #expect(h.audit.entries.count == 1)
+}
+
+@Test func emptyAuthorizationDeniedImportRecordsNothing() throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    #expect(failureValue(h.commands.importPolicy(json: policyJSON(), authorization: Data(), caller: caller(501)))?.code == .notAuthorized)
+    #expect(h.audit.entries.isEmpty)
+}
+
+@Test func ownUserViewerRecordsNothing() throws {
+    let h = try Harness(modify: false, readAll: false)
+    defer { h.dir.remove() }
+    #expect(try h.commands.viewer(caller: caller(501), allUsers: false, authorization: authForm).get() == .user(501))
+    #expect(h.audit.entries.isEmpty)
+}
+
+@Test(arguments: [false, true])
+func viewerWithoutACallerUIDIsNotAuthorized(allUsers: Bool) throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    let result = h.commands.viewer(
+        caller: AuditActor(uid: nil, name: nil, authenticatedAs: nil), allUsers: allUsers, authorization: authForm)
+    if case .failure(let error) = result {
+        #expect(error.code == .notAuthorized)
+    } else {
+        Issue.record("expected failure, got \(result)")
+    }
+    #expect(h.auth.calls.isEmpty)
+    #expect(h.audit.entries.isEmpty)
+}
+
+@Test func deniedAppendFailureStillNotAuthorized() throws {
+    let h = try seeded(modify: false)
+    defer { h.dir.remove() }
+    h.auth.setGranted([])
+    h.audit.setFailing(true)
+    let before = observe(h)
+    #expect(failureValue(h.importPolicy(policyJSON(), as: caller(501)))?.code == .notAuthorized)
+    #expect(failureValue(h.deletePolicy(testID(1), as: caller(502)))?.code == .notAuthorized)
+    #expect(failureValue(h.editPolicy(.setEnabled(policy: policyID, enabled: false), as: caller(503)))?.code == .notAuthorized)
+    if case .failure(let error) = h.commands.viewer(caller: caller(504), allUsers: true, authorization: authForm) {
+        #expect(error.code == .notAuthorized)
+    } else {
+        Issue.record("expected failure")
+    }
+    #expect(h.audit.entries.isEmpty)
+    #expect(observe(h) == before)
+}
+
+// MARK: - Invalid edits
+
+@Test func editRejectsInvalidResult() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    let tooSlow = AskSettings(timeoutSeconds: 61, defaultAnswer: .block)
+    let tooFast = AskSettings(timeoutSeconds: 4, defaultAnswer: .block)
+    let cases: [(String, PolicyEdit)] = [
+        ("enforce a file rule", .setRuleAudit(policy: policyID, rule: "r1", audit: false)),
+        ("audit a file rule", .setRuleAudit(policy: policyID, rule: "r1", audit: true)),
+        ("duplicate network rule id", .addNetworkRule(policy: policyID, rule: netRule("r2"))),
+        ("network rule id of a file rule", .addNetworkRule(policy: policyID, rule: netRule("r1"))),
+        ("ask without settings", .addNetworkRule(policy: policyID, rule: netRule("r9", action: .ask))),
+        ("ask timeout above 60", .addNetworkRule(policy: policyID, rule: netRule("r9", action: .ask, ask: tooSlow))),
+        ("ask timeout below 5", .addNetworkRule(policy: policyID, rule: netRule("r9", action: .ask, ask: tooFast))),
+        ("unknown policy: enable", .setEnabled(policy: otherPolicyID, enabled: false)),
+        ("unknown policy: audit", .setRuleAudit(policy: otherPolicyID, rule: "r2", audit: true)),
+        ("unknown policy: delete rule", .deleteRule(policy: otherPolicyID, rule: "r2")),
+        ("unknown policy: add rule", .addNetworkRule(policy: otherPolicyID, rule: netRule("r9"))),
+        ("unknown rule: audit", .setRuleAudit(policy: policyID, rule: "nope", audit: true)),
+        ("unknown rule: delete", .deleteRule(policy: policyID, rule: "nope")),
+        ("rule ids are case sensitive", .deleteRule(policy: policyID, rule: "R2")),
+        ("created policy with an invalid rule", .createPolicy(newPolicy(rules: [netRule("x", action: .ask)]))),
+        ("created policy without a name", .createPolicy(newPolicy(name: ""))),
+    ]
+    for (label, edit) in cases {
+        let before = observe(h)
+        let entries = h.audit.entries.count
+        let calls = h.changes.calls.count
+        #expect(failureValue(h.editPolicy(edit))?.code == .invalidInput, "\(label)")
+        #expect(observe(h) == before, "\(label): nothing changed")
+        #expect(h.audit.entries.count == entries, "\(label): no entry")
+        #expect(h.changes.calls.count == calls, "\(label): rulesChanged not called")
+    }
+    #expect(try h.store.all() == [try makePolicy()])
+}
+
+@Test(arguments: [Data(), Data("not json".utf8), Data(#"{"setEnabled":{}}"#.utf8), Data("[]".utf8), Data("null".utf8)])
+func undecodableEditIsInvalidInputAndChangesNothing(data: Data) throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    let before = observe(h)
+    let entries = h.audit.entries.count
+    #expect(failureValue(h.editPolicy(data: data))?.code == .invalidInput)
+    #expect(observe(h) == before)
+    #expect(h.audit.entries.count == entries)
+}
+
+@Test func oversizedEditRejectedBeforeDecoding() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    let edit = XPCCodec.encode(PolicyEdit.setEnabled(policy: policyID, enabled: false))
+    let before = observe(h)
+    let entries = h.audit.entries.count
+    #expect(failureValue(h.editPolicy(data: padded(edit, to: PolicyCodec.maxBytes + 1)))?.code == .invalidInput)
+    #expect(observe(h) == before, "a valid edit past the limit is not applied")
+    #expect(h.audit.entries.count == entries)
+
+    let atLimit = padded(edit, to: PolicyCodec.maxBytes)
+    #expect(atLimit.count == PolicyCodec.maxBytes)
+    #expect(okValue(h.editPolicy(data: atLimit))?.enabled == false, "exactly the limit is accepted")
+}
+
+@Test func createPolicyRejectsExistingID() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    let before = observe(h)
+    let entries = h.audit.entries.count
+    let clash = newPolicy(policyID, name: "Impostor")
+    #expect(failureValue(h.editPolicy(.createPolicy(clash)))?.code == .invalidInput)
+    #expect(observe(h) == before)
+    #expect(h.audit.entries.count == entries)
+    #expect(try h.store.all().map(\.name) == ["Alpha"])
+}
+
+// MARK: - Storage failure
+
+@Test(.enabled(if: getuid() != 0, notRootReason))
+func storageFailureRecordsFailed() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    try setMode(0o500, h.dir.sub("policies"))
+    let before = observe(h)
+    let seedEntries = h.audit.entries.count
+    let callsBefore = h.changes.calls.count
+    let spoofed = AuditActor(uid: 501, name: "user501", authenticatedAs: "mallory")
+    let operations: [(label: String, action: String, target: UUID, run: () -> XPCError?)] = [
+        ("import new", "import", otherPolicyID, { failureValue(h.importPolicy(policyJSON(id: testID(2), name: "Bravo"), as: spoofed)) }),
+        ("import replace", "import", policyID, { failureValue(h.importPolicy(policyJSON(name: "Renamed"), as: spoofed)) }),
+        ("delete", "delete", policyID, { failureValue(h.deletePolicy(testID(1), as: spoofed)) }),
+        ("edit", "disable", policyID, { failureValue(h.editPolicy(.setEnabled(policy: policyID, enabled: false), as: spoofed)) }),
+    ]
+    for (index, operation) in operations.enumerated() {
+        #expect(operation.run()?.code == .storageFailed, "\(operation.label)")
+        let entries = h.audit.entries
+        #expect(entries.count == seedEntries + index + 1, "\(operation.label): one entry")
+        guard let draft = entries.last?.draft else { continue }
+        #expect(draft.result == .failed, "\(operation.label)")
+        #expect(draft.action == operation.action, "\(operation.label)")
+        #expect(draft.target.flatMap { UUID(uuidString: $0) } == operation.target, "\(operation.label)")
+        #expect(draft.actor == AuditActor(uid: 501, name: "user501", authenticatedAs: "admin"), "\(operation.label)")
+        let detail = try? JSONSerialization.jsonObject(with: draft.detail) as? [String: Any]
+        #expect((detail?["operation"] as? String)?.isEmpty == false, "\(operation.label): detail names the operation")
+    }
+    #expect(observe(h) == before)
+    #expect(h.changes.calls.count == callsBefore)
+
+    h.audit.setFailing(true)
+    #expect(failureValue(h.importPolicy(policyJSON(name: "Renamed")))?.code == .storageFailed, "a failing `failed` append still replies")
+    #expect(h.audit.entries.count == seedEntries + operations.count)
+}
+
+@Test(.enabled(if: getuid() != 0, notRootReason))
+func invalidInputIsNotRecordedAsFailed() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    try setMode(0o500, h.dir.sub("policies"))
+    let entries = h.audit.entries.count
+    #expect(failureValue(h.editPolicy(.deleteRule(policy: policyID, rule: "nope")))?.code == .invalidInput)
+    #expect(failureValue(h.importPolicy(json("garbage")))?.code == .invalidInput)
+    #expect(failureValue(h.deletePolicy(testID(9)))?.code == .invalidInput)
+    #expect(h.audit.entries.count == entries)
+}
+
+// MARK: - rulesChanged
+
+@Test func rulesChangedCalledOnAddAndRemove() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    var calls = 0
+    var snapshots = 0
+    func step(_ label: String, expecting ids: [String]?, policy: UUID = policyID, _ succeeded: Bool) {
+        #expect(succeeded, "\(label) succeeds")
+        snapshots += 1
+        #expect(h.published.all.count == snapshots, "\(label): published")
+        if let ids {
+            calls += 1
+            #expect(h.changes.calls.count == calls, "\(label): one call")
+            guard let call = h.changes.calls.last else { return }
+            #expect(call.policyID == policy, "\(label)")
+            #expect(call.ruleIDs.sorted() == ids, "\(label): \(call.ruleIDs)")
+            #expect(call.publishedCount == snapshots, "\(label): called after the publish")
+        } else {
+            #expect(h.changes.calls.count == calls, "\(label): no call")
+        }
+    }
+
+    step("import new", expecting: ["r1", "r2"], okValue(h.importPolicy(policyJSON())) != nil)
+    step("identical re-import", expecting: nil, okValue(h.importPolicy(policyJSON())) != nil)
+    step("re-import changing only a rule's ports", expecting: nil, okValue(h.importPolicy(policyJSON(ports: "[80]"))) != nil)
+    step("re-import swapping r2 for r3", expecting: ["r2", "r3"], okValue(h.importPolicy(policyJSON(secondRuleID: "r3"))) != nil)
+    step("disable", expecting: nil, okValue(h.editPolicy(.setEnabled(policy: policyID, enabled: false))) != nil)
+    step("audit flip", expecting: nil, okValue(h.editPolicy(.setRuleAudit(policy: policyID, rule: "r3", audit: true))) != nil)
+    step("add rule", expecting: ["r9"], okValue(h.editPolicy(.addNetworkRule(policy: policyID, rule: netRule("r9")))) != nil)
+    step("delete network rule", expecting: ["r9"], okValue(h.editPolicy(.deleteRule(policy: policyID, rule: "r9"))) != nil)
+    step("delete file rule", expecting: ["r1"], okValue(h.editPolicy(.deleteRule(policy: policyID, rule: "r1"))) != nil)
+    let beta = newPolicy(rules: [netRule("b1"), netRule("b2")])
+    step("create", expecting: ["b1", "b2"], policy: otherPolicyID, okValue(h.editPolicy(.createPolicy(beta))) != nil)
+    step("delete the created policy", expecting: ["b1", "b2"], policy: otherPolicyID, okValue(h.deletePolicy(testID(2))) != nil)
+    step("delete the policy", expecting: ["r3"], okValue(h.deletePolicy(testID(1))) != nil)
+}
+
+@Test func rulesChangedIsNotCalledWhenAnAuthorizationOrAuditFails() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    let calls = h.changes.calls
+    h.audit.setFailing(true)
+    _ = h.editPolicy(.deleteRule(policy: policyID, rule: "r1"))
+    _ = h.deletePolicy(testID(1))
+    _ = h.importPolicy(policyJSON(secondRuleID: "r3"))
+    h.audit.setFailing(false)
+    h.auth.setGranted([])
+    _ = h.editPolicy(.deleteRule(policy: policyID, rule: "r1"))
+    _ = h.deletePolicy(testID(1))
+    #expect(h.changes.calls == calls)
+}
+
+// MARK: - Revisions and actors
+
+@Test func revisionSaturates() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.importPolicy(policyJSON(revision: Int.max - 1)))?.revision == Int.max - 1)
+    #expect(okValue(h.editPolicy(.setEnabled(policy: policyID, enabled: false)))?.revision == Int.max)
+    #expect(okValue(h.editPolicy(.setEnabled(policy: policyID, enabled: true)))?.revision == Int.max)
+    #expect(okValue(h.editPolicy(.deleteRule(policy: policyID, rule: "r1")))?.revision == Int.max)
+    #expect(try h.store.all().map(\.revision) == [Int.max])
+    try expectOK(
+        h, 1, action: "disable", target: policyID, before: Int.max - 1, after: Int.max, detail: summary(enabled: false))
+    try expectOK(h, 2, action: "enable", target: policyID, before: Int.max, after: Int.max, detail: summary(enabled: true))
+    try expectOK(h, 3, action: "edit", target: policyID, before: Int.max, after: Int.max, detail: summary(removed: ["r1"]))
+}
+
+@Test func actorFieldsStored() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    let spoofed = AuditActor(uid: 1234, name: "alice", authenticatedAs: "mallory")
+    let expected = AuditActor(uid: 1234, name: "alice", authenticatedAs: "admin")
+    #expect(okValue(h.importPolicy(policyJSON(), as: spoofed)) != nil)
+    #expect(okValue(h.editPolicy(.setEnabled(policy: policyID, enabled: false), as: spoofed)) != nil)
+    #expect(okValue(h.deletePolicy(testID(1), as: spoofed)) != nil)
+    #expect(h.audit.entries.map(\.draft.actor) == [expected, expected, expected])
+
+    let nameless = AuditActor(uid: 7, name: nil, authenticatedAs: nil)
+    #expect(okValue(h.importPolicy(policyJSON(), as: nameless)) != nil)
+    #expect(h.audit.entries.last?.draft.actor == AuditActor(uid: 7, name: nil, authenticatedAs: "admin"))
+}
+
+@Test func entriesAreStampedWithTheCommandClock() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    let later = Date(timeIntervalSince1970: 1_900_000_000)
+    h.clock.set(later)
+    _ = h.importPolicy(policyJSON())
+    #expect(h.audit.entries.map(\.at) == [later])
+}
+
+@Test func deniedThrottleFollowsTheMonotonicClockNotTheWallClock() throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    #expect(failureValue(h.importPolicy(policyJSON()))?.code == .notAuthorized)
+    #expect(h.audit.entries.count == 1)
+
+    h.clock.advanceMonotonic(by: 10)
+    h.clock.advanceWall(by: 3_600)
+    #expect(failureValue(h.importPolicy(policyJSON()))?.code == .notAuthorized)
+    #expect(h.audit.entries.count == 1, "10 s of monotonic time: dropped although the wall clock jumped an hour")
+
+    h.clock.advanceMonotonic(by: 50)
+    h.clock.advanceWall(by: -3_600)
+    #expect(failureValue(h.importPolicy(policyJSON()))?.code == .notAuthorized)
+    #expect(h.audit.entries.count == 2, "60 s of monotonic time: recorded although the wall clock went back")
+    #expect(h.audit.entries.last?.at == h.clock.now, "entries still carry the wall time")
 }

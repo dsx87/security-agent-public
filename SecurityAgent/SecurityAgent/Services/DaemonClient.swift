@@ -53,6 +53,18 @@ import PolicyModel
         }
     }
 
+    func editPolicy(_ edit: PolicyEdit) async throws(XPCError) -> Policy {
+        let authorization = try await authorize(ids.modifyRight)
+        let data = XPCCodec.encode(edit)
+        return try await call(Policy.self) { service, reply in
+            service.editPolicy(data, authorization: authorization, reply: reply)
+        }
+    }
+
+    func ruleHits() async throws(XPCError) -> [RuleHits] {
+        try await call([RuleHits].self) { service, reply in service.ruleHits(reply) }
+    }
+
     /// Delivers the initial full snapshot and then every pushed update to `onUpdate`.
     func subscribeLive(allUsers: Bool, onUpdate: @escaping @MainActor (LiveUpdate) -> Void) async throws(XPCError) {
         let full = try await readCall(LiveUpdate.self, allUsers: allUsers) { service, authorization, reply in

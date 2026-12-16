@@ -20,10 +20,10 @@ final class FakeAuthorization: AuthorizationChecking, Sendable {
 
     init(granted: Set<String>) { state = Mutex(State(granted: granted)) }
 
-    func isAuthorized(externalForm: Data, right: String) -> Bool {
+    func authorize(externalForm: Data, right: String) -> AuthorizationGrant? {
         state.withLock {
             $0.calls.append(Call(externalForm: externalForm, right: right))
-            return $0.granted.contains(right)
+            return $0.granted.contains(right) ? AuthorizationGrant(authenticatedAs: "admin") : nil
         }
     }
 
@@ -41,6 +41,84 @@ final class PublishedSnapshots: Sendable {
     }
 }
 
+final class RecordedAudit: AuditRecording {
+    private struct State {
+        var entries: [(draft: AuditDraft, at: Date)] = []
+        var failing = false
+    }
+
+    private let state = Mutex(State())
+
+    func append(_ draft: AuditDraft, at: Date) throws {
+        try state.withLock {
+            if $0.failing { throw AuditLogError.unavailable }
+            $0.entries.append((draft, at))
+        }
+    }
+
+    var entries: [(draft: AuditDraft, at: Date)] { state.withLock { $0.entries } }
+    func setFailing(_ failing: Bool) { state.withLock { $0.failing = failing } }
+}
+
+/// A settable clock for `DaemonCommands`; starts at a fixed instant so entries never depend on the wall clock.
+final class TestClock: Sendable {
+    static let start = Date(timeIntervalSince1970: 1_700_000_000)
+
+    private struct State {
+        var wall = TestClock.start
+        var monotonicOffset: TimeInterval = 0
+    }
+
+    private let state = Mutex(State())
+    private let monotonicStart = ContinuousClock.now
+
+    var now: Date { state.withLock { $0.wall } }
+    /// Moves in step with `now` under `set` and `advance`; `advanceWall` and `advanceMonotonic` move one alone.
+    var monotonic: ContinuousClock.Instant {
+        monotonicStart.advanced(by: .seconds(state.withLock { $0.monotonicOffset }))
+    }
+    func set(_ date: Date) {
+        state.withLock {
+            $0.wall = date
+            $0.monotonicOffset = date.timeIntervalSince(TestClock.start)
+        }
+    }
+    func advance(by seconds: TimeInterval) {
+        state.withLock {
+            $0.wall = $0.wall.addingTimeInterval(seconds)
+            $0.monotonicOffset += seconds
+        }
+    }
+    func advanceWall(by seconds: TimeInterval) { state.withLock { $0.wall = $0.wall.addingTimeInterval(seconds) } }
+    func advanceMonotonic(by seconds: TimeInterval) { state.withLock { $0.monotonicOffset += seconds } }
+}
+
+/// Records every `rulesChanged` call with how many snapshots had been published at that moment.
+final class RulesChangedRecorder: Sendable {
+    struct Call: Equatable {
+        let policyID: UUID
+        let ruleIDs: [String]
+        let publishedCount: Int
+    }
+
+    private let storage = Mutex<[Call]>([])
+    private let published: PublishedSnapshots
+
+    init(published: PublishedSnapshots) { self.published = published }
+
+    var calls: [Call] { storage.withLock { $0 } }
+    var callback: @Sendable (UUID, [String]) -> Void {
+        { [self] id, rules in
+            let count = published.all.count
+            storage.withLock { $0.append(Call(policyID: id, ruleIDs: rules, publishedCount: count)) }
+        }
+    }
+}
+
+func caller(_ uid: UInt32) -> AuditActor {
+    AuditActor(uid: uid, name: "user\(uid)", authenticatedAs: nil)
+}
+
 struct Harness {
     static let ids = AgentIdentifiers(teamID: "ABCDE12345", prefix: "com.test.agent")
 
@@ -50,6 +128,9 @@ struct Harness {
     let live: LiveState
     let auth: FakeAuthorization
     let published: PublishedSnapshots
+    let audit: RecordedAudit
+    let clock: TestClock
+    let changes: RulesChangedRecorder
     let commands: DaemonCommands
 
     init(modify: Bool = true, readAll: Bool = true, live: LiveState = LiveState()) throws {
@@ -62,15 +143,30 @@ struct Harness {
         if readAll { granted.insert(Self.ids.readAllRight) }
         auth = FakeAuthorization(granted: granted)
         published = PublishedSnapshots()
+        audit = RecordedAudit()
+        let clock = TestClock()
+        self.clock = clock
+        let changes = RulesChangedRecorder(published: published)
+        self.changes = changes
         commands = DaemonCommands(
-            store: store, snapshots: snapshots, live: live, auth: auth, ids: Self.ids, publish: published.publish)
+            store: store, snapshots: snapshots, live: live, auth: auth, ids: Self.ids,
+            publish: published.publish, audit: audit, now: { clock.now }, clock: { clock.monotonic },
+            rulesChanged: changes.callback)
     }
 
-    func importPolicy(_ data: Data) -> XPCResponse<Policy> {
-        commands.importPolicy(json: data, authorization: authForm)
+    func importPolicy(_ data: Data, as actor: AuditActor = caller(501)) -> XPCResponse<Policy> {
+        commands.importPolicy(json: data, authorization: authForm, caller: actor)
     }
 
-    func deletePolicy(_ id: String) -> XPCResponse<Empty> {
-        commands.deletePolicy(id: id, authorization: authForm)
+    func deletePolicy(_ id: String, as actor: AuditActor = caller(501)) -> XPCResponse<Empty> {
+        commands.deletePolicy(id: id, authorization: authForm, caller: actor)
+    }
+
+    func editPolicy(_ edit: PolicyEdit, as actor: AuditActor = caller(501)) -> XPCResponse<Policy> {
+        editPolicy(data: XPCCodec.encode(edit), as: actor)
+    }
+
+    func editPolicy(data: Data, as actor: AuditActor = caller(501)) -> XPCResponse<Policy> {
+        commands.editPolicy(data, authorization: authForm, caller: actor)
     }
 }

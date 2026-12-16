@@ -5,6 +5,7 @@ import SwiftUI
 
 struct MonitorView: View {
     @Bindable var model: MonitorModel
+    @State private var ruleSheet: RuleFromSelectionModel?
 
     var body: some View {
         VSplitView {
@@ -18,7 +19,14 @@ struct MonitorView: View {
             }
             .frame(minHeight: 160)
             TabView {
-                Tab("Network", systemImage: "network") { NetworkTab(rows: model.networkRows) }
+                Tab("Network", systemImage: "network") {
+                    NetworkTab(rows: model.networkRows, selection: $model.networkSelection) {
+                        Button("+ Rule from selection") {
+                            if let draft = model.ruleDraft { ruleSheet = model.ruleSheet(draft) }
+                        }
+                        .disabled(model.ruleDraft == nil)
+                    }
+                }
                 Tab("Process info", systemImage: "info.circle") { ProcessInfoTab(identities: model.selectedIdentities) }
             }
             .frame(minHeight: 160)
@@ -50,17 +58,20 @@ struct MonitorView: View {
                     .disabled(model.isSubscribing)
             }
         }
+        .sheet(item: $ruleSheet) { RuleFromSelectionSheet(model: $0) }
         .frame(minWidth: 720, minHeight: 480)
         .task(id: model.range) { await model.start() }
         .onDisappear { model.stop() }
     }
 }
 
-private struct NetworkTab: View {
+private struct NetworkTab<Actions: View>: View {
     let rows: [LiveRow]
+    @Binding var selection: FlowKey?
+    @ViewBuilder let actions: Actions
 
     var body: some View {
-        Table(rows) {
+        Table(rows, selection: $selection) {
             TableColumn("Destination") { Text($0.key.endpoint) }
             TableColumn("Port/Proto") { Text(verbatim: "\($0.key.port)/\($0.key.transport.rawValue)") }
             TableColumn("Direction") { Text($0.key.direction.rawValue) }
@@ -70,6 +81,13 @@ private struct NetworkTab: View {
             TableColumn("Allowed") { Text($0.stats.allowedFlows, format: .number) }
             TableColumn("Blocked") { Text($0.stats.blockedFlows, format: .number) }
             TableColumn("Would block") { Text($0.stats.wouldBlockFlows, format: .number) }
+        }
+        .safeAreaInset(edge: .bottom) {
+            HStack {
+                Spacer()
+                actions
+            }
+            .padding(8)
         }
     }
 

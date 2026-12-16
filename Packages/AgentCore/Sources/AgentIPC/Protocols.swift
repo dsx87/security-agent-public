@@ -10,6 +10,8 @@ import Foundation
     func importPolicy(_ json: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
     /// Replies `XPCResponse<Empty>`.
     func deletePolicy(_ id: String, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
+    /// `data` is a `PolicyEdit`; replies `XPCResponse<Policy>` with the stored policy.
+    func editPolicy(_ data: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
     /// Replies `XPCResponse<LiveUpdate>`. `authorization` is empty unless `allUsers`.
     func subscribeLive(allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
     func unsubscribeLive()
@@ -20,6 +22,8 @@ import Foundation
     /// `range` is a `HistoryRange` raw value; replies `XPCResponse<[LiveRow]>`. `authorization` is empty unless
     /// `allUsers`.
     func history(_ range: String, allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
+    /// Replies `XPCResponse<[RuleHits]>`, empty when the daemon has no history.
+    func ruleHits(_ reply: @escaping @Sendable (Data) -> Void)
 }
 
 /// Daemon → host app, exported by the app on the same connection.
