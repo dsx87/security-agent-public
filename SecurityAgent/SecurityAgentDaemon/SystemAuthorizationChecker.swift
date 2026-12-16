@@ -11,7 +11,7 @@ final class SystemAuthorizationChecker: AuthorizationChecking {
 
     init(ids: AgentIdentifiers) {
         let rights = [
-            (ids.modifyRight, "SecurityAgent wants to change protection policies."),
+            (ids.modifyRight, "SecurityAgent wants to change its protection settings."),
             (ids.readAllRight, "SecurityAgent wants to show network activity of all users."),
         ]
         definedRights = Set(rights.compactMap { right, description in
