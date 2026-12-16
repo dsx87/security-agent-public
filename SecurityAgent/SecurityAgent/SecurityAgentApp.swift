@@ -10,7 +10,9 @@ import SwiftUI
     private let protection: ProtectionStatus
     private let monitor: MonitorModel
     private let policies: PoliciesModel
+    private let settings: SettingsModel
     private let askPanel: AskPanel
+    private let blockNotifications: BlockNotifications
 
     init() {
         guard let ids = AgentIdentifiers.fromMainBundle() else {
@@ -23,10 +25,13 @@ import SwiftUI
         protection = ProtectionStatus(steps: steps, client: client)
         monitor = MonitorModel(client: client)
         policies = PoliciesModel(client: client, ids: ids)
+        settings = SettingsModel(client: client)
         askPanel = AskPanel(client: client)
+        blockNotifications = BlockNotifications(client: client, ids: ids)
         // Runs at launch, not when a window or the menu is first shown.
         steps.performLaunchMaintenance()
         protection.startMonitoring()
+        blockNotifications.start()
         askPanel.start()
     }
 
@@ -47,6 +52,10 @@ import SwiftUI
             PoliciesView(model: policies)
         }
         .defaultLaunchBehavior(.suppressed)
+        Window("Settings", id: WindowID.settings) {
+            SettingsView(model: settings, client: client, ids: ids)
+        }
+        .defaultLaunchBehavior(.suppressed)
         MenuBarExtra {
             AppMenu()
         } label: {
@@ -55,11 +64,12 @@ import SwiftUI
     }
 }
 
-private enum WindowID {
+enum WindowID {
     static let monitor = "monitor"
     static let policies = "policies"
     static let setup = "setup"
     static let protection = "protection"
+    static let settings = "settings"
 }
 
 /// A view, so the icon follows `ProtectionStatus` through observation tracking. It is the only view
@@ -90,6 +100,7 @@ private struct AppMenu: View {
         Button("Setup…") { show(WindowID.setup) }
         Button("Protection Status") { show(WindowID.protection) }
         Button("Policies…") { show(WindowID.policies) }
+        Button("Settings…") { show(WindowID.settings) }
         Divider()
         Button("Quit") { NSApp.terminate(nil) }
     }

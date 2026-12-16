@@ -45,15 +45,18 @@ private final class DaemonSide: NSObject, FilterEventsProtocol {
     func askOpened(_ data: Data) { opened.append(data) }
     func askClosed(_ id: String) { closed.append(id) }
     func filterStopping(_ reason: String) { stopReasons.append(reason) }
+    func filterStarting() {}
 }
 
 private final class HostApp: NSObject, HostAppCallbackProtocol {
     var updates: [Data] = []
     var opened: [Data] = []
     var closed: [String] = []
+    var blockedBatches: [Data] = []
     func liveUpdate(_ data: Data) { updates.append(data) }
     func askOpened(_ data: Data) { opened.append(data) }
     func askClosed(_ id: String) { closed.append(id) }
+    func blocked(_ data: Data) { blockedBatches.append(data) }
 }
 
 private final class Daemon: NSObject, DaemonServiceProtocol {
@@ -110,6 +113,18 @@ private final class Daemon: NSObject, DaemonServiceProtocol {
     }
     func ruleHits(_ reply: @escaping @Sendable (Data) -> Void) {
         reply(XPCCodec.encode(XPCResponse<[RuleHits]>.ok([])))
+    }
+    func auditEntries(allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        reply(XPCCodec.encode(XPCResponse<[AuditEntry]>.ok([])))
+    }
+    func setHistoryRetention(_ hours: Int, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        reply(XPCCodec.encode(XPCResponse<Empty>.ok(Empty())))
+    }
+    func uninstall(authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        reply(XPCCodec.encode(XPCResponse<Empty>.ok(Empty())))
+    }
+    func cancelUninstall(_ reply: @escaping @Sendable (Data) -> Void) {
+        reply(XPCCodec.encode(XPCResponse<Empty>.ok(Empty())))
     }
 }
 
@@ -212,6 +227,26 @@ private final class Reply: Sendable {
     callback.askClosed("")
     #expect(try #require(decoded(AskPrompt.self, try unwrap(app.opened.first))) == prompt)
     #expect(app.closed == [prompt.id.uuidString, ""])
+}
+
+@Test func hostAppCallbackCarriesBlockedDecisions() throws {
+    let app = HostApp()
+    let callback: any HostAppCallbackProtocol = app
+    let events = [
+        decisionEvent("a.example"),
+        decisionEvent("b.example", at: ts(1_700_000_001.75), rule: ruleRef(2, name: "Other", rule: "r9")),
+    ]
+    callback.blocked(XPCCodec.encode(events))
+    callback.blocked(XPCCodec.encode([DecisionEvent]()))
+    #expect(app.blockedBatches.count == 2)
+    #expect(try #require(decoded([DecisionEvent].self, try unwrap(app.blockedBatches.first))) == events)
+    #expect(try #require(decoded([DecisionEvent].self, app.blockedBatches[1])).isEmpty)
+    #expect(app.opened.isEmpty && app.closed.isEmpty && app.updates.isEmpty)
+}
+
+@Test func hostAppCallbackProtocolDeclaresBlockedWithOneDataArgument() {
+    let description = protocol_getMethodDescription(HostAppCallbackProtocol.self, Selector(("blocked:")), true, true)
+    #expect(description.name != nil)
 }
 
 @Test func daemonServiceMethodsTakeDataBoolAndStringAndReplyWithData() throws {

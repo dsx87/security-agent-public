@@ -33,9 +33,13 @@ do {
     exit(EXIT_FAILURE)
 }
 
+let settings = SettingsStore(directory: stateDirectory)
+
 let history: HistoryStore?
 do {
-    history = try HistoryStore(url: stateDirectory.appendingPathComponent("history.sqlite"))
+    history = try HistoryStore(
+        url: stateDirectory.appendingPathComponent("history.sqlite"),
+        retention: TimeInterval(settings.historyRetentionHours) * 3600)
 } catch {
     daemonLog.error("could not open the history database; running without history")
     daemonLog.debug("history open failure: \(String(describing: error), privacy: .private)")
@@ -50,6 +54,9 @@ do {
     daemonLog.debug("audit log open failure: \(String(describing: error), privacy: .private)")
     auditLog = nil
 }
+
+let events = ProtectionEvents(log: auditLog ?? UnavailableAuditLog(), now: { Date() })
+events.daemonStarted(version: version)
 
 let pruneTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
 pruneTimer.schedule(deadline: .now(), repeating: .seconds(600))
@@ -74,7 +81,7 @@ pruneTimer.activate()
 let live = LiveState()
 let prompts = PromptHub()
 let auth = SystemAuthorizationChecker(ids: ids)
-let link = ExtensionLink(ids: ids, snapshots: snapshots, live: live, history: history, prompts: prompts)
+let link = ExtensionLink(ids: ids, snapshots: snapshots, live: live, history: history, prompts: prompts, events: events)
 let commands = DaemonCommands(
     store: store, snapshots: snapshots, live: live, auth: auth, ids: ids,
     publish: { [link] _ in link.snapshotPublished() }, audit: auditLog ?? UnavailableAuditLog(), now: { Date() },
@@ -85,7 +92,8 @@ let commands = DaemonCommands(
             daemonLog.error("could not clear rule hits")
             daemonLog.debug("rule hits clear failure: \(String(describing: error), privacy: .private)")
         }
-    })
+    },
+    settings: settings, retentionChanged: { [history] hours in history?.setRetention(TimeInterval(hours) * 3600) })
 let listenerDelegate = DaemonListenerDelegate(
     commands: commands, live: live, link: link, prompts: prompts, history: history, ids: ids, version: version)
 let listener = NSXPCListener(machServiceName: ids.daemonMachService)
@@ -96,6 +104,15 @@ signal(SIGTERM, SIG_IGN)
 let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 termination.setEventHandler {
     daemonLog.info("daemon stopping: SIGTERM")
+    events.daemonStopping()
+    if commands.pendingUninstall {
+        do {
+            try StateDirectory.sweep(stateDirectory)
+        } catch {
+            daemonLog.error("could not delete the state directory for uninstall")
+            daemonLog.debug("state directory sweep failure: \(String(describing: error), privacy: .private)")
+        }
+    }
     exit(EXIT_SUCCESS)
 }
 termination.activate()

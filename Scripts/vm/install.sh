@@ -78,6 +78,7 @@ EOF
 
 cat <<EOF
 == Installed /Applications/SecurityAgent.app in $VM; it opens in 2 s.
+On a fresh VM, launch installs nothing: click Register, Activate and Enable in Setup.
 Approve in the VM GUI, if prompted:
   1. System Settings > General > Login Items & Extensions: allow the SecurityAgent daemon.
   2. Same pane: allow the SecurityAgent network extension.

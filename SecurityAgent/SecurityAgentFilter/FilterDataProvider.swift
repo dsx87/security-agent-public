@@ -45,6 +45,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         }
         // Flows before this point pass unfiltered; the VM check waits for this line after a reboot.
         filterLog.notice("content filter started")
+        Self.link.starting()
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
         timer.setEventHandler { Self.link.send(Self.engine.drainReport()) }
@@ -57,7 +58,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         filterLog.info("filter stopping, reason \(reason.rawValue)")
         drainTimer?.cancel()
         drainTimer = nil
-        Self.link.stopping("\(reason)", report: Self.engine.drainReport())
+        Self.link.stopping("reason \(reason.rawValue)", report: Self.engine.drainReport())
         completionHandler()
     }
 

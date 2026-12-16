@@ -60,10 +60,12 @@ final class InstallSteps: NSObject {
     }
 
     /// Re-submits the activation request (installs updates) and re-registers the daemon if needed.
-    /// Skipped outside /Applications: a registration there would point at the bundle about to move.
+    /// Skipped outside /Applications: a registration there would point at the bundle about to move. Skipped while
+    /// the daemon is not registered: nothing is installed (or it was uninstalled), and Onboarding does the first install.
     func performLaunchMaintenance() {
-        guard isInApplications else { return }
-        if daemonService.status != .enabled {
+        let status = daemonService.status
+        guard isInApplications, status != .notRegistered, status != .notFound else { return }
+        if status != .enabled {
             registerDaemon(openingSettings: false)
         }
         submitActivation()

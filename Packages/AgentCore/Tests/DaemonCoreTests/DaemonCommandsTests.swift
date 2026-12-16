@@ -1211,3 +1211,860 @@ func invalidInputIsNotRecordedAsFailed() throws {
     #expect(h.audit.entries.count == 2, "60 s of monotonic time: recorded although the wall clock went back")
     #expect(h.audit.entries.last?.at == h.clock.now, "entries still carry the wall time")
 }
+
+// MARK: - Audit entries
+
+private let systemActor = AuditActor(uid: nil, name: nil, authenticatedAs: nil)
+
+private func appendEntry(_ h: Harness, _ action: String, by actor: AuditActor) throws {
+    try h.audit.append(
+        AuditDraft(actor: actor, action: action, target: nil, revBefore: nil, revAfter: nil, result: .ok, detail: denied),
+        at: TestClock.start)
+}
+
+/// Appends one entry per `(action, uid)` in order; a nil uid is the daemon itself.
+private func seededLog(_ h: Harness, _ items: [(String, UInt32?)]) throws {
+    for (action, uid) in items {
+        try appendEntry(h, action, by: uid.map { caller($0) } ?? systemActor)
+    }
+}
+
+private let mixedLog: [(String, UInt32?)] = [
+    ("a501", 501), ("a502", 502), ("sys1", nil), ("a0", 0), ("b501", 501), ("sys2", nil), ("a503", 503),
+]
+
+@Test func userReadsOnlyOwnAndSystemEntriesNewestFirst() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    let entries = try #require(okValue(h.commands.auditEntries(caller: caller(501), allUsers: false, authorization: Data())))
+    #expect(entries.map(\.action) == ["sys2", "b501", "sys1", "a501"])
+    #expect(entries.map(\.seq) == [6, 5, 3, 1])
+    #expect(h.auth.calls.isEmpty, "an own-user read asks for no right")
+    #expect(h.audit.entries.count == mixedLog.count, "an own-user read records nothing")
+}
+
+@Test func userReadIgnoresAuthorizationData() throws {
+    let h = try Harness(readAll: false)
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    let entries = try #require(okValue(h.commands.auditEntries(caller: caller(502), allUsers: false, authorization: authForm)))
+    #expect(entries.map(\.action) == ["sys2", "sys1", "a502"])
+    #expect(h.auth.calls.isEmpty)
+}
+
+@Test func rootWithoutAllUsersSeesOnlyItsOwnAndSystemEntries() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    let entries = try #require(okValue(h.commands.auditEntries(caller: caller(0), allUsers: false, authorization: Data())))
+    #expect(entries.map(\.action) == ["sys2", "a0", "sys1"])
+}
+
+@Test func userWithNoEntriesOfTheirOwnSeesOnlySystemEntries() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    let entries = try #require(okValue(h.commands.auditEntries(caller: caller(999), allUsers: false, authorization: Data())))
+    #expect(entries.map(\.action) == ["sys2", "sys1"])
+    #expect(entries.allSatisfy { $0.actorUID == nil })
+}
+
+@Test func emptyLogRepliesWithAnEmptyList() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.commands.auditEntries(caller: caller(501), allUsers: false, authorization: Data()))?.isEmpty == true)
+    #expect(okValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm))?.isEmpty == true)
+}
+
+@Test func adminAllUsersReadSeesEveryEntryNewestFirst() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    let entries = try #require(okValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm)))
+    #expect(entries.map(\.action) == ["a503", "sys2", "b501", "a0", "sys1", "a502", "a501"])
+    #expect(h.auth.rightsAsked == [ids.readAllRight])
+    #expect(h.auth.calls.first?.externalForm == authForm)
+    #expect(h.audit.entries.count == mixedLog.count, "a granted read records nothing")
+}
+
+@Test func entriesCarryTheStoredFields() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    h.clock.set(Date(timeIntervalSince1970: 1_700_000_123))
+    let actor = AuditActor(uid: 501, name: "alice", authenticatedAs: "admin")
+    try h.audit.append(
+        AuditDraft(
+            actor: actor, action: "editPolicy", target: testID(1), revBefore: 2, revAfter: 3, result: .failed,
+            detail: json(#"{"k":1}"#)),
+        at: h.clock.now)
+    let entry = try #require(okValue(h.commands.auditEntries(caller: caller(501), allUsers: false, authorization: Data())).flatMap(\.first))
+    #expect(entry == AuditEntry(
+        seq: 1, at: Date(timeIntervalSince1970: 1_700_000_123), actorUID: 501, actorName: "alice", authenticatedAs: "admin",
+        action: "editPolicy", target: testID(1), revBefore: 2, revAfter: 3, result: .failed, detail: #"{"k":1}"#))
+}
+
+@Test(arguments: [false, true])
+func auditReadWithoutACallerUIDIsNotAuthorized(allUsers: Bool) throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    let response = h.commands.auditEntries(
+        caller: AuditActor(uid: nil, name: nil, authenticatedAs: nil), allUsers: allUsers, authorization: authForm)
+    #expect(failureValue(response)?.code == .notAuthorized)
+    #expect(h.auth.calls.isEmpty)
+    #expect(h.audit.entries.count == mixedLog.count, "nothing is recorded for a caller that cannot be identified")
+}
+
+@Test func allUsersNeedsAdminOnEveryCall() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+
+    #expect(okValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm))?.count == 7)
+    #expect(okValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm))?.count == 7)
+    #expect(h.auth.rightsAsked == [ids.readAllRight, ids.readAllRight], "each granted call is checked again")
+
+    h.auth.setGranted([])
+    let refused = h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm)
+    #expect(failureValue(refused)?.code == .notAuthorized, "the earlier grants give nothing")
+    let probe = h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: Data())
+    #expect(failureValue(probe)?.code == .notAuthorized, "an empty authorization is refused too")
+    #expect(h.auth.rightsAsked == Array(repeating: ids.readAllRight, count: 4))
+
+    h.auth.setGranted([ids.readAllRight])
+    let again = okValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm))
+    #expect(again?.count == 8, "the 7 seeded entries and the recorded denial")
+    #expect(again?.first?.action == "readAllActivity")
+    #expect(h.auth.rightsAsked.count == 5)
+}
+
+@Test func anAllUsersGrantForOneCallerDoesNotCarryToAnotherCaller() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    #expect(okValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm)) != nil)
+    h.auth.setGranted([])
+    #expect(failureValue(h.commands.auditEntries(caller: caller(502), allUsers: true, authorization: authForm))?.code == .notAuthorized)
+    let own = try #require(okValue(h.commands.auditEntries(caller: caller(502), allUsers: false, authorization: Data())))
+    #expect(own.map(\.action) == ["readAllActivity", "sys2", "sys1", "a502"], "the own-user view still works after a refusal")
+}
+
+@Test func modifyRightDoesNotGrantAnAllUsersRead() throws {
+    let h = try Harness(modify: true, readAll: false)
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    #expect(failureValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm))?.code == .notAuthorized)
+    #expect(h.auth.rightsAsked == [ids.readAllRight])
+}
+
+@Test func deniedAllUsersRecordsReadAllActivity() throws {
+    let h = try Harness(readAll: false)
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    let spoofed = AuditActor(uid: 501, name: "alice", authenticatedAs: "mallory")
+    let response = h.commands.auditEntries(caller: spoofed, allUsers: true, authorization: authForm)
+    #expect(failureValue(response)?.code == .notAuthorized)
+    #expect(h.audit.entries.count == mixedLog.count + 1)
+    expectDenied(h, mixedLog.count, action: "readAllActivity", uid: 501, name: "alice")
+}
+
+@Test func deniedAllUsersCallsAreThrottledToOneEntryPerMinutePerUID() throws {
+    let h = try Harness(readAll: false)
+    defer { h.dir.remove() }
+    let start = TestClock.start
+    let ask = { (uid: UInt32, data: Data) in
+        _ = h.commands.auditEntries(caller: caller(uid), allUsers: true, authorization: data)
+    }
+
+    ask(501, authForm)
+    h.clock.set(start.addingTimeInterval(59.999))
+    ask(501, authForm)
+    #expect(h.audit.entries.count == 1, "inside 60 s: dropped")
+
+    ask(502, authForm)
+    #expect(h.audit.entries.count == 2, "another UID is recorded")
+    expectDenied(h, 1, action: "readAllActivity", uid: 502, name: "user502", at: start.addingTimeInterval(59.999))
+
+    h.clock.set(start.addingTimeInterval(60))
+    ask(501, authForm)
+    #expect(h.audit.entries.count == 3, "at 60 s: recorded again")
+    expectDenied(h, 2, action: "readAllActivity", uid: 501, name: "user501", at: start.addingTimeInterval(60))
+
+    ask(501, Data())
+    #expect(h.audit.entries.count == 3, "an empty authorization is never recorded")
+}
+
+@Test func deniedReadsDoNotShareAThrottleWindowWithOtherActions() throws {
+    let h = try Harness(modify: false, readAll: false)
+    defer { h.dir.remove() }
+    _ = h.importPolicy(policyJSON())
+    _ = h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm)
+    #expect(h.audit.entries.map(\.draft.action) == ["importPolicy", "readAllActivity"])
+}
+
+@Test func deniedAllUsersEntryIsRecordedEvenWhenTheLogCannotBeRead() throws {
+    let h = try Harness(readAll: false)
+    defer { h.dir.remove() }
+    h.audit.setFailingReads(true)
+    #expect(failureValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm))?.code == .notAuthorized)
+    #expect(h.audit.entries.map(\.draft.action) == ["readAllActivity"])
+}
+
+@Test func deniedReadStillRepliesNotAuthorizedWhenTheDenialCannotBeRecorded() throws {
+    let h = try Harness(readAll: false)
+    defer { h.dir.remove() }
+    h.audit.setFailing(true)
+    #expect(failureValue(h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm))?.code == .notAuthorized)
+    #expect(h.audit.entries.isEmpty)
+}
+
+@Test func deniedAllUsersReadRevealsNothingButIsVisibleToTheCallerAfterwards() throws {
+    let h = try Harness(readAll: false)
+    defer { h.dir.remove() }
+    try seededLog(h, [("a502", 502)])
+    _ = h.commands.auditEntries(caller: caller(501), allUsers: true, authorization: authForm)
+    let own = try #require(okValue(h.commands.auditEntries(caller: caller(501), allUsers: false, authorization: Data())))
+    #expect(own.map(\.action) == ["readAllActivity"])
+    #expect(own.first?.result == .denied)
+    #expect(own.first?.actorUID == 501)
+    let other = try #require(okValue(h.commands.auditEntries(caller: caller(502), allUsers: false, authorization: Data())))
+    #expect(other.map(\.action) == ["a502"], "another user does not see the denial")
+}
+
+@Test(arguments: [false, true])
+func unavailableLogRepliesUnavailable(allUsers: Bool) throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    h.audit.setFailingReads(true)
+    let response = h.commands.auditEntries(caller: caller(501), allUsers: allUsers, authorization: allUsers ? authForm : Data())
+    #expect(failureValue(response)?.code == .unavailable)
+    #expect(h.audit.entries.count == mixedLog.count)
+}
+
+@Test func readRecoversWhenTheLogComesBack() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, [("a501", 501)])
+    h.audit.setFailingReads(true)
+    #expect(failureValue(h.commands.auditEntries(caller: caller(501), allUsers: false, authorization: Data()))?.code == .unavailable)
+    h.audit.setFailingReads(false)
+    #expect(okValue(h.commands.auditEntries(caller: caller(501), allUsers: false, authorization: Data()))?.map(\.action) == ["a501"])
+}
+
+@Test func unavailableLogDoesNotHideAnAuthorizationRefusal() throws {
+    let h = try Harness(readAll: false)
+    defer { h.dir.remove() }
+    h.audit.setFailingReads(true)
+    let nameless = AuditActor(uid: nil, name: nil, authenticatedAs: nil)
+    #expect(failureValue(h.commands.auditEntries(caller: nameless, allUsers: false, authorization: Data()))?.code == .notAuthorized)
+}
+
+@Test func concurrentReadsAllSucceedWithoutSharedGrants() async throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try seededLog(h, mixedLog)
+    let commands = h.commands
+    let counts = await withTaskGroup(of: Int?.self, returning: [Int?].self) { group in
+        for index in 0..<40 {
+            let allUsers = index % 2 == 0
+            group.addTask {
+                let response = commands.auditEntries(
+                    caller: caller(501), allUsers: allUsers, authorization: allUsers ? authForm : Data())
+                return okValue(response)?.count
+            }
+        }
+        return await group.reduce(into: []) { $0.append($1) }
+    }
+    #expect(counts.filter { $0 == 7 }.count == 20)
+    #expect(counts.filter { $0 == 4 }.count == 20)
+    #expect(h.auth.calls.count == 20, "every all-users call asked for the right")
+}
+
+// MARK: - History retention
+
+private let retentionAction = "setHistoryRetention"
+private let retentionTarget = "history_retention"
+
+private func retentionDetail(before: Int, after: Int) -> Data {
+    Data(#"{"after":\#(after),"before":\#(before)}"#.utf8)
+}
+
+private func expectRetentionEntry(
+    _ h: Harness, _ index: Int, before: Int, after: Int, context: String = "",
+    sourceLocation: SourceLocation = #_sourceLocation
+) {
+    let entries = h.audit.entries
+    guard entries.indices.contains(index) else {
+        Issue.record("no entry \(index) (\(entries.count) written) \(context)", sourceLocation: sourceLocation)
+        return
+    }
+    let draft = entries[index].draft
+    #expect(draft.result == .ok, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.action == retentionAction, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.target == retentionTarget, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.revBefore == nil && draft.revAfter == nil, "\(context)", sourceLocation: sourceLocation)
+    #expect(
+        draft.detail == retentionDetail(before: before, after: after),
+        "\(context): \(String(decoding: draft.detail, as: UTF8.self))", sourceLocation: sourceLocation)
+    #expect(
+        draft.actor == AuditActor(uid: 501, name: "user501", authenticatedAs: "admin"), "\(context)",
+        sourceLocation: sourceLocation)
+    #expect(entries[index].at == h.clock.now, "\(context)", sourceLocation: sourceLocation)
+}
+
+private func freshStoreHours(_ h: Harness) -> Int { SettingsStore(directory: h.dir.url).historyRetentionHours }
+
+@Test func retentionChangeWritesOneEntry() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.setHistoryRetention(6)) != nil)
+    #expect(h.audit.entries.count == 1)
+    expectRetentionEntry(h, 0, before: 24, after: 6)
+    #expect(h.retentions.all == [6])
+    #expect(h.settings.historyRetentionHours == 6)
+    #expect(freshStoreHours(h) == 6)
+    #expect(h.commands.historyRetentionHours == 6)
+}
+
+@Test func retentionChangeChecksTheModifyRightWithTheCallersAuthorizationForm() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    _ = h.setHistoryRetention(6)
+    #expect(h.auth.calls == [FakeAuthorization.Call(externalForm: authForm, right: ids.modifyRight)])
+}
+
+@Test func retentionChangesRecordTheValueBeforeEachChange() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.setHistoryRetention(6)) != nil)
+    h.clock.advance(by: 5)
+    #expect(okValue(h.setHistoryRetention(72)) != nil)
+    h.clock.advance(by: 5)
+    #expect(okValue(h.setHistoryRetention(1)) != nil)
+    #expect(h.audit.entries.count == 3)
+    #expect(h.audit.entries.map(\.draft.detail) == [
+        retentionDetail(before: 24, after: 6), retentionDetail(before: 6, after: 72),
+        retentionDetail(before: 72, after: 1),
+    ])
+    #expect(h.retentions.all == [6, 72, 1])
+    #expect(freshStoreHours(h) == 1)
+}
+
+@Test(arguments: [1, 72])
+func retentionAcceptsTheRangeBoundaries(hours: Int) throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.setHistoryRetention(hours)) != nil)
+    #expect(h.retentions.all == [hours])
+    #expect(freshStoreHours(h) == hours)
+}
+
+@Test func retentionChangeDoesNotTouchThePolicyState() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.importPolicy(policyJSON())) != nil)
+    let before = observe(h).files.filter { $0.key.hasPrefix("policies") }
+    let published = h.published.all.count
+    _ = h.setHistoryRetention(6)
+    #expect(observe(h).files.filter { $0.key.hasPrefix("policies") } == before)
+    #expect(h.published.all.count == published)
+    #expect(h.changes.calls.count == 1)
+}
+
+@Test(arguments: [0, 73, -1, 100, Int.max, Int.min])
+func retentionOutOfRangeChangesNothing(hours: Int) throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    let before = tree(h.dir.url)
+    #expect(failureValue(h.setHistoryRetention(hours))?.code == .invalidInput, "\(hours)")
+    #expect(h.audit.entries.isEmpty, "\(hours)")
+    #expect(h.retentions.all.isEmpty, "\(hours)")
+    #expect(h.settings.historyRetentionHours == 24, "\(hours)")
+    #expect(freshStoreHours(h) == 24, "\(hours)")
+    #expect(tree(h.dir.url) == before, "\(hours)")
+}
+
+@Test func retentionOutOfRangeAfterAChangeKeepsTheChangedValue() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    _ = h.setHistoryRetention(6)
+    #expect(failureValue(h.setHistoryRetention(73))?.code == .invalidInput)
+    #expect(h.audit.entries.count == 1)
+    #expect(h.retentions.all == [6])
+    #expect(freshStoreHours(h) == 6)
+}
+
+@Test(arguments: [6, 0, 73])
+func retentionDeniedRecordsAndChangesNothing(hours: Int) throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    let before = tree(h.dir.url)
+    #expect(failureValue(h.setHistoryRetention(hours))?.code == .notAuthorized, "\(hours)")
+    #expect(h.audit.entries.count == 1, "\(hours)")
+    expectDenied(h, 0, action: retentionAction, uid: 501, name: "user501", context: "\(hours)")
+    #expect(h.retentions.all.isEmpty, "\(hours)")
+    #expect(h.settings.historyRetentionHours == 24, "\(hours)")
+    #expect(tree(h.dir.url) == before, "\(hours)")
+}
+
+@Test func retentionWithOnlyTheReadAllRightIsNotAuthorized() throws {
+    let h = try Harness(modify: false, readAll: true)
+    defer { h.dir.remove() }
+    #expect(failureValue(h.setHistoryRetention(6))?.code == .notAuthorized)
+    #expect(h.retentions.all.isEmpty)
+    #expect(freshStoreHours(h) == 24)
+}
+
+@Test func retentionDeniedStillRepliesNotAuthorizedWhenTheDenialCannotBeRecorded() throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    h.audit.setFailing(true)
+    #expect(failureValue(h.setHistoryRetention(6))?.code == .notAuthorized)
+    #expect(h.retentions.all.isEmpty)
+    #expect(freshStoreHours(h) == 24)
+}
+
+@Test(.enabled(if: getuid() != 0, notRootReason))
+func retentionStoreFailureRecordsFailed() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try setMode(0o500, h.dir.url)
+    #expect(failureValue(h.setHistoryRetention(6))?.code == .storageFailed)
+    #expect(h.audit.entries.count == 1)
+    let draft = h.audit.entries[0].draft
+    #expect(draft.result == .failed)
+    #expect(draft.action == retentionAction)
+    #expect(draft.target == retentionTarget)
+    #expect(draft.actor == AuditActor(uid: 501, name: "user501", authenticatedAs: "admin"))
+    #expect(h.retentions.all.isEmpty)
+    #expect(h.settings.historyRetentionHours == 24)
+    try setMode(0o700, h.dir.url)
+    #expect(freshStoreHours(h) == 24)
+}
+
+@Test(.enabled(if: getuid() != 0, notRootReason))
+func retentionStoreFailureStillRepliesStorageFailedWhenTheFailedEntryCannotBeRecorded() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try setMode(0o500, h.dir.url)
+    h.audit.setFailing(true)
+    #expect(failureValue(h.setHistoryRetention(6))?.code == .storageFailed)
+    #expect(h.audit.entries.isEmpty)
+    #expect(h.retentions.all.isEmpty)
+    #expect(h.settings.historyRetentionHours == 24)
+}
+
+@Test func retentionAppendFailureRestoresSetting() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    h.audit.setFailing(true)
+    #expect(failureValue(h.setHistoryRetention(6))?.code == .storageFailed)
+    #expect(h.audit.entries.isEmpty)
+    #expect(h.settings.historyRetentionHours == 24)
+    #expect(freshStoreHours(h) == 24)
+    #expect(h.retentions.all.isEmpty)
+}
+
+@Test func retentionAppendFailureRestoresAPreviouslyChangedValue() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.setHistoryRetention(12)) != nil)
+    h.audit.setFailing(true)
+    #expect(failureValue(h.setHistoryRetention(6))?.code == .storageFailed)
+    #expect(h.settings.historyRetentionHours == 12)
+    #expect(freshStoreHours(h) == 12)
+    #expect(h.retentions.all == [12])
+    #expect(h.audit.entries.count == 1)
+    h.audit.setFailing(false)
+    #expect(okValue(h.setHistoryRetention(6)) != nil)
+    expectRetentionEntry(h, 1, before: 12, after: 6)
+    #expect(h.retentions.all == [12, 6])
+}
+
+@Test func retentionRepeatedSameValueIsRecordedEachTime() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.setHistoryRetention(6)) != nil)
+    #expect(okValue(h.setHistoryRetention(6)) != nil)
+    #expect(h.audit.entries.map(\.draft.detail) == [
+        retentionDetail(before: 24, after: 6), retentionDetail(before: 6, after: 6),
+    ])
+    #expect(h.retentions.all == [6, 6])
+}
+
+@Test func retentionSequencesNeverLeaveAnUnrecordedChange() throws {
+    var rng = SeededGenerator(seed: 0x5E77_1465)
+    let h = try Harness()
+    defer { h.dir.remove() }
+    var model = 24
+    var applied: [Int] = []
+    var recorded: [Data] = []
+    let values = [0, 1, 2, 6, 24, 48, 71, 72, 73, -5, 1000]
+    for step in 0..<150 {
+        let allowed = rng.int(0..<4) != 0
+        let auditFails = rng.int(0..<3) == 0
+        let hours = rng.pick(values)
+        h.auth.setGranted(allowed ? [ids.modifyRight] : [])
+        h.audit.setFailing(auditFails)
+        h.clock.advance(by: 61)
+        let before = h.audit.entries.filter { $0.draft.result == .ok }.count
+        let response = h.setHistoryRetention(hours)
+        let context = "seed 0x5E771465 step \(step): hours \(hours) allowed \(allowed) auditFails \(auditFails)"
+        let okEntries = h.audit.entries.filter { $0.draft.result == .ok }
+        if !allowed {
+            #expect(failureValue(response)?.code == .notAuthorized, "\(context)")
+        } else if !(1...72).contains(hours) {
+            #expect(failureValue(response)?.code == .invalidInput, "\(context)")
+        } else if auditFails {
+            #expect(failureValue(response)?.code == .storageFailed, "\(context)")
+        } else {
+            #expect(okValue(response) != nil, "\(context)")
+            recorded.append(retentionDetail(before: model, after: hours))
+            applied.append(hours)
+            model = hours
+        }
+        #expect(okEntries.count == before + (okValue(response) != nil ? 1 : 0), "\(context)")
+        #expect(okEntries.map(\.draft.detail) == recorded, "\(context)")
+        #expect(h.retentions.all == applied, "\(context)")
+        #expect(h.settings.historyRetentionHours == model, "\(context)")
+        #expect(freshStoreHours(h) == model, "\(context)")
+    }
+}
+
+// MARK: - Uninstall
+
+private let uninstallAction = "uninstall"
+private let cancelAction = "uninstallCancelled"
+
+private func expectUninstallEntry(
+    _ h: Harness, _ index: Int, action: String = uninstallAction, uid: UInt32 = 501, authenticated: Bool = true,
+    context: String = "", sourceLocation: SourceLocation = #_sourceLocation
+) {
+    let entries = h.audit.entries
+    guard entries.indices.contains(index) else {
+        Issue.record("no entry \(index) (\(entries.count) written) \(context)", sourceLocation: sourceLocation)
+        return
+    }
+    let draft = entries[index].draft
+    #expect(draft.result == .ok, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.action == action, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.target == nil, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.revBefore == nil && draft.revAfter == nil, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.detail == denied, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.actor.uid == uid && draft.actor.name == "user\(uid)", "\(context)", sourceLocation: sourceLocation)
+    if authenticated {
+        #expect(draft.actor.authenticatedAs == "admin", "\(context)", sourceLocation: sourceLocation)
+    }
+    #expect(entries[index].at == h.clock.now, "\(context)", sourceLocation: sourceLocation)
+}
+
+/// A state directory with a policy, a settings file and a stand-in audit file, to prove an uninstall leaves them alone.
+private func populated() throws -> Harness {
+    let h = try Harness()
+    #expect(okValue(h.importPolicy(policyJSON())) != nil)
+    #expect(okValue(h.setHistoryRetention(6)) != nil)
+    try Data("audit".utf8).write(to: h.dir.sub("audit.sqlite"))
+    try Data("history".utf8).write(to: h.dir.sub("history.sqlite"))
+    h.clock.advance(by: 61)
+    return h
+}
+
+@Test func uninstallRecordsEntryAndDeletesNothing() throws {
+    let h = try populated()
+    defer { h.dir.remove() }
+    let files = tree(h.dir.url)
+    let entriesBefore = h.audit.entries.count
+    let published = h.published.all.count
+    let policies = try h.store.all()
+    h.auth.clearCalls()
+    #expect(!h.commands.pendingUninstall)
+
+    #expect(okValue(h.uninstall(owner: 7)) != nil)
+
+    #expect(h.audit.entries.count == entriesBefore + 1)
+    expectUninstallEntry(h, entriesBefore)
+    #expect(h.commands.pendingUninstall)
+    #expect(tree(h.dir.url) == files)
+    #expect(try h.store.all() == policies)
+    #expect(h.settings.historyRetentionHours == 6)
+    #expect(freshStoreHours(h) == 6)
+    #expect(h.published.all.count == published, "uninstall must not publish a snapshot")
+    #expect(h.auth.calls == [FakeAuthorization.Call(externalForm: authForm, right: ids.modifyRight)])
+}
+
+@Test func uninstallDeniedChangesNothing() throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    try Data("audit".utf8).write(to: h.dir.sub("audit.sqlite"))
+    let files = tree(h.dir.url)
+
+    #expect(failureValue(h.uninstall(owner: 7, as: caller(501)))?.code == .notAuthorized)
+
+    #expect(h.audit.entries.count == 1)
+    expectDenied(h, 0, action: uninstallAction, uid: 501, name: "user501")
+    #expect(!h.commands.pendingUninstall)
+    #expect(tree(h.dir.url) == files)
+}
+
+@Test func uninstallWithOnlyTheReadAllRightIsNotAuthorized() throws {
+    let h = try Harness(modify: false, readAll: true)
+    defer { h.dir.remove() }
+    #expect(failureValue(h.uninstall(owner: 7))?.code == .notAuthorized)
+    #expect(!h.commands.pendingUninstall)
+}
+
+@Test func uninstallDeniedStillRepliesNotAuthorizedWhenTheDenialCannotBeRecorded() throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    h.audit.setFailing(true)
+    #expect(failureValue(h.uninstall(owner: 7))?.code == .notAuthorized)
+    #expect(!h.commands.pendingUninstall)
+}
+
+@Test func emptyAuthorizationDeniedUninstallRecordsNothingAndArmsNothing() throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    let response = h.commands.uninstall(caller: caller(501), owner: 7, authorization: Data())
+    #expect(failureValue(response)?.code == .notAuthorized)
+    #expect(h.audit.entries.isEmpty)
+    #expect(!h.commands.pendingUninstall)
+}
+
+@Test func deniedUninstallLeavesAnArmedUninstallOwnedByItsOriginalOwner() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 1)) != nil)
+    h.auth.setGranted([])
+    #expect(failureValue(h.uninstall(owner: 2))?.code == .notAuthorized)
+    #expect(h.commands.pendingUninstall)
+    h.commands.cancelUninstall(owner: 2)
+    #expect(h.commands.pendingUninstall, "the denied caller must not have become the owner")
+    h.commands.cancelUninstall(owner: 1)
+    #expect(!h.commands.pendingUninstall)
+}
+
+@Test func uninstallAppendFailureFailsAndArmsNothing() throws {
+    let h = try populated()
+    defer { h.dir.remove() }
+    let files = tree(h.dir.url)
+    let entriesBefore = h.audit.entries.count
+    h.audit.setFailing(true)
+
+    #expect(failureValue(h.uninstall(owner: 7))?.code == .storageFailed)
+
+    #expect(!h.commands.pendingUninstall)
+    #expect(h.audit.entries.count == entriesBefore)
+    #expect(tree(h.dir.url) == files)
+    h.audit.setFailing(false)
+    h.commands.cancelUninstall(owner: 7)
+    #expect(h.audit.entries.count == entriesBefore, "nothing was armed, so a cancel has nothing to record")
+}
+
+@Test func uninstallAppendFailureDoesNotMakeTheCallerTheOwner() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 1)) != nil)
+    h.audit.setFailing(true)
+    #expect(failureValue(h.uninstall(owner: 2))?.code == .storageFailed)
+    h.audit.setFailing(false)
+    h.commands.cancelUninstall(owner: 2)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction], "owner 2 was never armed")
+}
+
+@Test func uninstallSucceedsAgainAfterAFailedAppend() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    h.audit.setFailing(true)
+    #expect(failureValue(h.uninstall(owner: 7))?.code == .storageFailed)
+    h.audit.setFailing(false)
+    #expect(okValue(h.uninstall(owner: 7)) != nil)
+    #expect(h.commands.pendingUninstall)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction])
+}
+
+@Test func cancelClearsPendingAndRecords() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 7)) != nil)
+    h.clock.advance(by: 30)
+    h.auth.clearCalls()
+
+    h.commands.cancelUninstall(owner: 7)
+
+    #expect(!h.commands.pendingUninstall)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction, cancelAction])
+    expectUninstallEntry(h, 1, action: cancelAction, authenticated: false)
+    #expect(h.audit.entries[1].at > h.audit.entries[0].at)
+    #expect(h.auth.calls.isEmpty, "a cancel needs no authorization")
+}
+
+@Test func cancelIsRecordedUnderTheUninstallsCallerNotTheCancellingConnection() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 7, as: caller(503))) != nil)
+    h.commands.cancelUninstall(owner: 7)
+    expectUninstallEntry(h, 1, action: cancelAction, uid: 503, authenticated: false)
+}
+
+@Test func cancelWhoseAppendFailsStillClearsPending() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 7)) != nil)
+    h.audit.setFailing(true)
+
+    h.commands.cancelUninstall(owner: 7)
+
+    #expect(!h.commands.pendingUninstall, "an unrecordable cancel must still disarm the deletion")
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction])
+}
+
+@Test func cancelWithoutPendingRecordsNothing() throws {
+    let h = try Harness(modify: false)
+    defer { h.dir.remove() }
+    let files = tree(h.dir.url)
+    h.commands.cancelUninstall(owner: 7)
+    #expect(h.audit.entries.isEmpty)
+    #expect(!h.commands.pendingUninstall)
+    #expect(h.auth.calls.isEmpty)
+    #expect(tree(h.dir.url) == files)
+}
+
+@Test func secondCancelOfTheSameUninstallRecordsNothing() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 7)) != nil)
+    h.commands.cancelUninstall(owner: 7)
+    h.commands.cancelUninstall(owner: 7)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction, cancelAction])
+}
+
+@Test func connectionLossCancels() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 42)) != nil)
+    #expect(h.commands.pendingUninstall)
+
+    h.commands.cancelUninstall(owner: 42)
+
+    #expect(!h.commands.pendingUninstall)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction, cancelAction])
+}
+
+@Test func otherConnectionCannotCancel() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 1)) != nil)
+    let entries = h.audit.entries.count
+
+    h.commands.cancelUninstall(owner: 2)
+    h.commands.cancelUninstall(owner: 0)
+    h.commands.cancelUninstall(owner: .max)
+
+    #expect(h.commands.pendingUninstall)
+    #expect(h.audit.entries.count == entries)
+    h.commands.cancelUninstall(owner: 1)
+    #expect(!h.commands.pendingUninstall)
+}
+
+@Test func secondUninstallReplacesPending() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 1, as: caller(501))) != nil)
+    #expect(okValue(h.uninstall(owner: 2, as: caller(502))) != nil)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction, uninstallAction])
+
+    h.commands.cancelUninstall(owner: 1)
+    #expect(h.commands.pendingUninstall, "A no longer owns the pending uninstall")
+    #expect(h.audit.entries.count == 2)
+
+    h.commands.cancelUninstall(owner: 2)
+    #expect(!h.commands.pendingUninstall)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction, uninstallAction, cancelAction])
+    expectUninstallEntry(h, 2, action: cancelAction, uid: 502, authenticated: false)
+}
+
+@Test func uninstallByTheSameOwnerTwiceRecordsBothAndOneCancelClearsIt() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 1)) != nil)
+    #expect(okValue(h.uninstall(owner: 1)) != nil)
+    h.commands.cancelUninstall(owner: 1)
+    #expect(!h.commands.pendingUninstall)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction, uninstallAction, cancelAction])
+}
+
+@Test func uninstallCanBeRetriedAfterACancel() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(okValue(h.uninstall(owner: 1)) != nil)
+    h.commands.cancelUninstall(owner: 1)
+    #expect(okValue(h.uninstall(owner: 1)) != nil)
+    #expect(h.commands.pendingUninstall)
+    #expect(h.audit.entries.map(\.draft.action) == [uninstallAction, cancelAction, uninstallAction])
+}
+
+@Test func uninstallSequencesMatchAModel() throws {
+    var rng = SeededGenerator(seed: 0x0C0F_FEE6)
+    let h = try Harness()
+    defer { h.dir.remove() }
+    var pending: (owner: UInt64, uid: UInt32)?
+    var expected: [(action: String, uid: UInt32)] = []
+    for step in 0..<300 {
+        h.clock.advance(by: 61)
+        let owner = UInt64(rng.int(1..<4))
+        let uid = UInt32(500 + rng.int(0..<3))
+        let allowed = rng.int(0..<4) != 0
+        let auditFails = rng.int(0..<4) == 0
+        h.auth.setGranted(allowed ? [ids.modifyRight] : [])
+        h.audit.setFailing(auditFails)
+        let isUninstall = rng.int(0..<2) == 0
+        var context = "seed 0x0C0FFEE6 step \(step): "
+        if isUninstall {
+            context += "uninstall owner \(owner) uid \(uid) allowed \(allowed) auditFails \(auditFails)"
+            let response = h.uninstall(owner: owner, as: caller(uid))
+            if !allowed {
+                #expect(failureValue(response)?.code == .notAuthorized, "\(context)")
+            } else if auditFails {
+                #expect(failureValue(response)?.code == .storageFailed, "\(context)")
+            } else {
+                #expect(okValue(response) != nil, "\(context)")
+                pending = (owner, uid)
+                expected.append((uninstallAction, uid))
+            }
+        } else {
+            context += "cancel owner \(owner) auditFails \(auditFails)"
+            h.commands.cancelUninstall(owner: owner)
+            if let armed = pending, armed.owner == owner {
+                if !auditFails { expected.append((cancelAction, armed.uid)) }
+                pending = nil
+            }
+        }
+        #expect(h.commands.pendingUninstall == (pending != nil), "\(context)")
+        let recorded = h.audit.entries.filter { $0.draft.result == .ok }.map { ($0.draft.action, $0.draft.actor.uid) }
+        #expect(recorded.count == expected.count, "\(context)")
+        #expect(
+            zip(recorded, expected).allSatisfy { $0.0 == $1.action && $0.1 == $1.uid }, "\(context): \(recorded)")
+    }
+}
+
+@Test func concurrentUninstallsAndCancelsLeaveNothingArmedAndOneCancelEntry() async throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    let commands = h.commands
+    await withTaskGroup(of: Void.self) { group in
+        for owner in 1...20 {
+            group.addTask { _ = commands.uninstall(caller: caller(501), owner: UInt64(owner), authorization: authForm) }
+        }
+    }
+    #expect(commands.pendingUninstall)
+    #expect(h.audit.entries.map(\.draft.action) == Array(repeating: uninstallAction, count: 20))
+    await withTaskGroup(of: Void.self) { group in
+        for owner in 1...20 {
+            group.addTask { commands.cancelUninstall(owner: UInt64(owner)) }
+        }
+    }
+    #expect(!commands.pendingUninstall)
+    #expect(h.audit.entries.filter { $0.draft.action == cancelAction }.count == 1, "only the last uninstall's owner is cancelled")
+}

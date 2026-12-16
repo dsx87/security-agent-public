@@ -91,7 +91,7 @@ private func auditLogSource() throws -> String {
     #expect(text.components(separatedBy: "INSERT INTO entries").count - 1 == 1, "only append may insert entries")
     let publicFunctions = text.split(separator: "\n").filter { $0.contains("public func ") }
         .map { $0.trimmingCharacters(in: .whitespaces).split(separator: "(").first.map(String.init) ?? "" }
-    #expect(Set(publicFunctions) == ["public func append", "public func prune"], "found \(publicFunctions)")
+    #expect(Set(publicFunctions) == ["public func append", "public func prune", "public func entries", "public func last"], "found \(publicFunctions)")
 }
 
 @Test func auditLogSyncsEveryCommitToDisk() throws {

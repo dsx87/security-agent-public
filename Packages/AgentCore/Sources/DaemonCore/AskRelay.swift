@@ -18,6 +18,7 @@ public final class AskRelay: Sendable {
     }
 
     private let openLimit: Int
+    private static let blockMaxAge: TimeInterval = 60
     private let state = Mutex(State())
 
     public init(openLimit: Int = 64) {
@@ -55,6 +56,25 @@ public final class AskRelay: Sendable {
             guard let index = state.open.firstIndex(where: { $0.id == id }) else { return [] }
             let prompt = state.open.remove(at: index)
             return state.subscribers(of: prompt.origin.process.uid)
+        }
+    }
+
+    /// Enforced blocks grouped by the subscribers whose uid equals the flow's, as prompts are routed. Root flows and
+    /// blocks more than `blockMaxAge` before `now` route nowhere: the extension flushes decisions it buffered while
+    /// the daemon was down, and those must not notify as new blocks.
+    public func routeBlocked(_ decisions: [DecisionEvent], now: Date) -> [Subscriber: [DecisionEvent]] {
+        let blocks = decisions.filter {
+            $0.kind == .blocked && $0.key.origin.process.uid != 0 && now.timeIntervalSince($0.at) <= Self.blockMaxAge
+        }
+        guard !blocks.isEmpty else { return [:] }
+        return state.withLock { state in
+            var routed: [Subscriber: [DecisionEvent]] = [:]
+            for block in blocks {
+                for subscriber in state.subscribers(of: block.key.origin.process.uid) {
+                    routed[subscriber, default: []].append(block)
+                }
+            }
+            return routed
         }
     }
 

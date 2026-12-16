@@ -33,7 +33,9 @@ final class DaemonListenerDelegate: NSObject, NSXPCListenerDelegate {
         newConnection.exportedInterface = XPCInterfaces.daemonService()
         newConnection.exportedObject = service
         newConnection.remoteObjectInterface = XPCInterfaces.hostAppCallback()
-        newConnection.invalidationHandler = { [weak service] in service?.connectionInvalidated() }
+        // Strong: the cleanup (prompt unsubscribe, uninstall cancel) must run even if the connection has already
+        // released its exported object. No cycle: the service holds the connection weakly.
+        newConnection.invalidationHandler = { service.connectionInvalidated() }
         newConnection.activate()
         return true
     }
@@ -89,7 +91,9 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
     }
 
     func status(_ reply: @escaping @Sendable (Data) -> Void) {
-        reply(XPCCodec.encode(XPCResponse.ok(link.status(version: version))))
+        var status = link.status(version: version)
+        status.historyRetentionHours = commands.historyRetentionHours
+        reply(XPCCodec.encode(XPCResponse.ok(status)))
     }
 
     func listPolicies(_ reply: @escaping @Sendable (Data) -> Void) {
@@ -196,9 +200,42 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         }
     }
 
+    /// On `adminQueue`: an all-users call waits on the admin dialog every time.
+    func auditEntries(allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        adminQueue.async {
+            reply(XPCCodec.encode(
+                self.commands.auditEntries(caller: self.caller, allUsers: allUsers, authorization: authorization)))
+        }
+    }
+
+    func setHistoryRetention(_ hours: Int, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        adminQueue.async {
+            reply(XPCCodec.encode(
+                self.commands.setHistoryRetention(hours, authorization: authorization, caller: self.caller)))
+        }
+    }
+
+    /// The uninstall is armed for this connection, so its loss can disarm it.
+    func uninstall(authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        adminQueue.async {
+            reply(XPCCodec.encode(self.commands.uninstall(
+                caller: self.caller, owner: self.promptSubscriber, authorization: authorization)))
+        }
+    }
+
+    func cancelUninstall(_ reply: @escaping @Sendable (Data) -> Void) {
+        adminQueue.async {
+            self.commands.cancelUninstall(owner: self.promptSubscriber)
+            reply(XPCCodec.encode(XPCResponse.ok(Empty())))
+        }
+    }
+
+    /// The cancel goes on the serial `adminQueue`, after any uninstall still waiting on the admin dialog, so a dead
+    /// connection never leaves one armed.
     func connectionInvalidated() {
         queue.async { self.stopPush() }
         promptQueue.async { self.prompts.unsubscribe(self.promptSubscriber) }
+        adminQueue.async { self.commands.cancelUninstall(owner: self.promptSubscriber) }
     }
 
     func pushAskOpened(_ prompt: Data) {
@@ -207,6 +244,10 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
 
     func pushAskClosed(_ id: UUID) {
         promptQueue.async { self.appProxy(operation: "ask close")?.askClosed(id.uuidString) }
+    }
+
+    func pushBlocked(_ blocks: Data) {
+        promptQueue.async { self.appProxy(operation: "block notice")?.blocked(blocks) }
     }
 
     private func historyRows(_ range: HistoryRange, for viewer: Viewer) -> XPCResponse<[LiveRow]> {

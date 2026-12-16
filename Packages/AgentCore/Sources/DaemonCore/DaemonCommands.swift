@@ -19,15 +19,20 @@ public final class DaemonCommands: Sendable {
     private let clock: @Sendable () -> ContinuousClock.Instant
     private let publish: @Sendable (PolicySnapshot) -> Void
     private let rulesChanged: @Sendable (UUID, [String]) -> Void
+    private let settings: SettingsStore
+    private let retentionChanged: @Sendable (Int) -> Void
     private let mutations = Mutex(())
     private let lastDenied = Mutex([String: ContinuousClock.Instant]())
+    private let pending = Mutex<(owner: AskRelay.Subscriber, actor: AuditActor)?>(nil)
 
-    /// `rulesChanged` is called after a published change with the policy id and the ids of rules it added or removed.
+    /// `rulesChanged` is called after a published change with the policy id and the ids of rules it added or removed;
+    /// `retentionChanged` after a recorded history retention change, with the new hours.
     public init(
         store: PolicyStore, snapshots: SnapshotState, live: LiveState, auth: any AuthorizationChecking,
         ids: AgentIdentifiers, publish: @escaping @Sendable (PolicySnapshot) -> Void, audit: any AuditRecording,
         now: @escaping @Sendable () -> Date, clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
-        rulesChanged: @escaping @Sendable (UUID, [String]) -> Void
+        rulesChanged: @escaping @Sendable (UUID, [String]) -> Void, settings: SettingsStore,
+        retentionChanged: @escaping @Sendable (Int) -> Void
     ) {
         self.store = store
         self.snapshots = snapshots
@@ -39,6 +44,8 @@ public final class DaemonCommands: Sendable {
         self.clock = clock
         self.publish = publish
         self.rulesChanged = rulesChanged
+        self.settings = settings
+        self.retentionChanged = retentionChanged
     }
 
     /// A new policy keeps its file revision (at least 1); re-importing an existing id stores `stored.revision + 1`.
@@ -112,6 +119,94 @@ public final class DaemonCommands: Sendable {
         }
     }
 
+    public var historyRetentionHours: Int { settings.historyRetentionHours }
+
+    /// Authorization is required whether the window grows or shrinks; the shorter window applies at the next prune.
+    public func setHistoryRetention(_ hours: Int, authorization: Data, caller: AuditActor) -> XPCResponse<Empty> {
+        let action = "setHistoryRetention"
+        guard let actor = authorize(authorization, right: ids.modifyRight, method: action, caller: caller) else {
+            return .failure(Self.notAuthorized)
+        }
+        guard SettingsStore.historyRetentionHoursRange.contains(hours) else {
+            return .failure(XPCError(code: .invalidInput, message: "History retention must be 1 to 72 hours."))
+        }
+        let target = "history_retention"
+        return mutations.withLock { _ in
+            let old = settings.historyRetentionHours
+            let detail = Data(#"{"after":\#(hours),"before":\#(old)}"#.utf8)
+            do {
+                try settings.setHistoryRetentionHours(hours)
+            } catch {
+                return .failure(failed(action, target, actor, "store the setting", error))
+            }
+            do {
+                try audit.append(
+                    AuditDraft(
+                        actor: actor, action: action, target: target, revBefore: nil, revAfter: nil, result: .ok,
+                        detail: detail),
+                    at: now())
+            } catch {
+                do {
+                    try settings.setHistoryRetentionHours(old)
+                } catch {
+                    daemonLog.fault("could not undo a setting change whose audit entry failed")
+                    daemonLog.debug("setting undo failure: \(String(describing: error), privacy: .private)")
+                }
+                return .failure(storageFailed("record the change", error))
+            }
+            retentionChanged(hours)
+            return .ok(Empty())
+        }
+    }
+
+    /// True while an uninstall is armed: the daemon deletes its state directory when it next stops.
+    public var pendingUninstall: Bool { pending.withLock { $0 != nil } }
+
+    /// Records the uninstall and arms the deletion for `owner`'s connection; deletes nothing. A later uninstall
+    /// replaces the owner.
+    public func uninstall(caller: AuditActor, owner: AskRelay.Subscriber, authorization: Data) -> XPCResponse<Empty> {
+        let action = "uninstall"
+        guard let actor = authorize(authorization, right: ids.modifyRight, method: action, caller: caller) else {
+            return .failure(Self.notAuthorized)
+        }
+        return mutations.withLock { _ in
+            do {
+                try audit.append(
+                    AuditDraft(
+                        actor: actor, action: action, target: nil, revBefore: nil, revAfter: nil, result: .ok,
+                        detail: Data("{}".utf8)),
+                    at: now())
+            } catch {
+                return .failure(storageFailed("record the change", error))
+            }
+            pending.withLock { $0 = (owner, caller) }
+            return .ok(Empty())
+        }
+    }
+
+    /// Disarms an uninstall armed by `owner` and records it under the uninstall's caller; for anyone else does nothing.
+    /// Needs no authorization: it only restores the safe state.
+    public func cancelUninstall(owner: AskRelay.Subscriber) {
+        mutations.withLock { _ in
+            let cancelled: AuditActor? = pending.withLock { armed in
+                guard let current = armed, current.owner == owner else { return nil }
+                armed = nil
+                return current.actor
+            }
+            guard let actor = cancelled else { return }
+            do {
+                try audit.append(
+                    AuditDraft(
+                        actor: actor, action: "uninstallCancelled", target: nil, revBefore: nil, revAfter: nil,
+                        result: .ok, detail: Data("{}".utf8)),
+                    at: now())
+            } catch {
+                daemonLog.error("could not record a cancelled uninstall")
+                daemonLog.debug("uninstall cancel entry failure: \(String(describing: error), privacy: .private)")
+            }
+        }
+    }
+
     public func viewer(caller: AuditActor, allUsers: Bool, authorization: Data) -> Result<Viewer, XPCError> {
         guard let uid = caller.uid else { return .failure(Self.notAuthorized) }
         guard allUsers else { return .success(.user(uid)) }
@@ -119,6 +214,22 @@ public final class DaemonCommands: Sendable {
             return .failure(Self.notAuthorized)
         }
         return .success(.admin)
+    }
+
+    /// Stateless: an all-users call needs `readAllRight` every time.
+    public func auditEntries(caller: AuditActor, allUsers: Bool, authorization: Data) -> XPCResponse<[AuditEntry]> {
+        let scope: Viewer
+        switch viewer(caller: caller, allUsers: allUsers, authorization: authorization) {
+        case .failure(let error): return .failure(error)
+        case .success(let viewer): scope = viewer
+        }
+        do {
+            return .ok(try audit.entries(viewer: scope))
+        } catch {
+            daemonLog.error("could not read the audit log")
+            daemonLog.debug("audit read failure: \(String(describing: error), privacy: .private)")
+            return .failure(XPCError(code: .unavailable, message: "The change log is not available."))
+        }
     }
 
     // MARK: Authorization
@@ -166,7 +277,7 @@ public final class DaemonCommands: Sendable {
             do {
                 policies = try store.all()
             } catch {
-                return .failure(failed(action, id, actor, "read the policies", error))
+                return .failure(failed(action, id.uuidString, actor, "read the policies", error))
             }
             return body(policies)
         }
@@ -188,7 +299,8 @@ public final class DaemonCommands: Sendable {
             return XPCError(code: .invalidInput, message: "The policy is too large to store.")
         } catch {
             let operation = new == nil ? "delete the policy" : "store the policy"
-            return failed(action, id, actor, operation, error, revBefore: old?.revision, revAfter: new?.revision)
+            return failed(
+                action, id.uuidString, actor, operation, error, revBefore: old?.revision, revAfter: new?.revision)
         }
         do {
             try audit.append(
@@ -220,7 +332,7 @@ public final class DaemonCommands: Sendable {
 
     /// Records a `failed` entry (best effort) and returns the `storageFailed` reply.
     private func failed(
-        _ action: String, _ id: UUID, _ actor: AuditActor, _ operation: String, _ error: any Error,
+        _ action: String, _ target: String, _ actor: AuditActor, _ operation: String, _ error: any Error,
         revBefore: Int? = nil, revAfter: Int? = nil
     ) -> XPCError {
         do {
@@ -228,11 +340,11 @@ public final class DaemonCommands: Sendable {
             encoder.outputFormatting = [.sortedKeys]
             try audit.append(
                 AuditDraft(
-                    actor: actor, action: action, target: id.uuidString, revBefore: revBefore, revAfter: revAfter,
+                    actor: actor, action: action, target: target, revBefore: revBefore, revAfter: revAfter,
                     result: .failed, detail: encoder.encode(["operation": operation])),
                 at: now())
         } catch {
-            daemonLog.error("could not record a failed policy change")
+            daemonLog.error("could not record a failed change")
             daemonLog.debug("failed entry failure: \(String(describing: error), privacy: .private)")
         }
         return storageFailed(operation, error)

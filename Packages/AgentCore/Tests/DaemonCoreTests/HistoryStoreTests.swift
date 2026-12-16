@@ -1312,3 +1312,54 @@ func versionOneFileWithADamagedTablePageIsMovedAside(table: String) throws {
     #expect(try sqlInt(url, "PRAGMA user_version") == 1)
     #expect(mode(url) == 0o600)
 }
+
+// MARK: - Retention setter
+
+@Test func pruneUsesNewRetention() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let url = historyURL(dir)
+    let store = try HistoryStore(url: url, retention: 86_400)
+    let old = hour0
+    let middle = hour0 + 1_200
+    let recent = hour0 + 3_000
+    let now = hour0 + 3_600
+    for (name, at) in [("old", old), ("middle", middle), ("recent", recent)] {
+        try store.record(
+            makeReport(at, deltas: [delta(flowKey(name), flowStats(out: 1, first: at, last: at))]), now: ts(at))
+    }
+    try store.prune(now: ts(now))
+    #expect(try counts(url, "flow_buckets") == 3)
+    store.setRetention(1_800)
+    try store.prune(now: ts(now))
+    #expect(try counts(url, "flow_buckets") == 1)
+    #expect(Set(try store.rows(.day, now: ts(now), for: .admin).map(\.key.endpoint)) == ["recent"])
+}
+
+@Test func pruneUsesALongerRetentionSetAfterInit() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let url = historyURL(dir)
+    let store = try HistoryStore(url: url, retention: 600)
+    try store.record(
+        makeReport(hour0, deltas: [delta(flowKey("old"), flowStats(out: 1, first: hour0, last: hour0))]), now: ts(hour0))
+    store.setRetention(86_400)
+    try store.prune(now: ts(hour0 + 3_600))
+    #expect(try counts(url, "flow_buckets") == 1)
+    store.setRetention(1_800)
+    try store.prune(now: ts(hour0 + 3_600))
+    #expect(try counts(url, "flow_buckets") == 0)
+}
+
+@Test func pruneUsesNewRetentionForDecisions() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let url = historyURL(dir)
+    let store = try HistoryStore(url: url, retention: 86_400)
+    try store.record(makeReport(hour0, decisions: [decision(hour0, flowKey("old"))]), now: ts(hour0))
+    try store.record(
+        makeReport(hour0 + 3_000, decisions: [decision(hour0 + 3_000, flowKey("recent"))]), now: ts(hour0 + 3_000))
+    store.setRetention(1_800)
+    try store.prune(now: ts(hour0 + 3_600))
+    #expect(try sqlRows(url, "SELECT endpoint FROM decisions") == [[.text("recent")]])
+}
