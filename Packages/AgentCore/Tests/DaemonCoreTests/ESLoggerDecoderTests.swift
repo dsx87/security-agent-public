@@ -4,7 +4,7 @@ import PolicyEngine
 import PolicyModel
 import Testing
 
-// Fixtures are raw lines from `eslogger` on macOS 15. Expected epochs are hand-converted from the fixtures' ISO
+// Fixtures are raw lines from `eslogger` on macOS 15 and 26. Expected epochs are hand-converted from the fixtures' ISO
 // timestamps (UTC), not computed by the decoder.
 
 private func decodedEvent(_ data: Data, sourceLocation: SourceLocation = #_sourceLocation) -> FileEvent? {

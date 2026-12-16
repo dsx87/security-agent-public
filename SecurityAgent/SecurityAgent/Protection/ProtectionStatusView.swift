@@ -16,10 +16,11 @@ final class ProtectionStatus {
 
     private static let refreshInterval = Duration.seconds(30)
 
-    /// `man eslogger`: as a launch daemon, eslogger itself needs Full Disk Access.
-    static let fullDiskAccessTarget = URL(fileURLWithPath: "/usr/bin/eslogger")
+    /// TCC checks `eslogger`'s responsible process: the app bundle that holds the daemon. macOS lists the app
+    /// (turned off) after the first refused launch.
+    static let fullDiskAccessTarget = Bundle.main.bundleURL
     static let fullDiskAccessInstructions =
-        "Allow eslogger in Privacy & Security → Full Disk Access. Click +, or drag eslogger into the list, and turn it on"
+        "Turn on SecurityAgent in Privacy & Security → Full Disk Access. If it isn't listed, click + and add SecurityAgent from Applications"
 
     init(steps: InstallSteps, client: DaemonClient) {
         self.steps = steps

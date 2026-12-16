@@ -24,7 +24,7 @@ struct OnboardingView: View {
             StatusRow(title: "5. Full Disk Access", state: status.fullDiskAccess) {
                 HStack {
                     Button("Open Privacy Settings") { status.openFullDiskAccessSettings() }
-                    Button("Show \(ProtectionStatus.fullDiskAccessTarget.lastPathComponent) in Finder") {
+                    Button("Show SecurityAgent in Finder") {
                         status.showFullDiskAccessTargetInFinder()
                     }
                 }
