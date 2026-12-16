@@ -303,3 +303,77 @@ final class SQLiteLock {
 
     deinit { sqlite3_close(db) }
 }
+
+extension SeededGenerator {
+    mutating func chance(_ percent: Int) -> Bool { int(0..<100) < percent }
+}
+
+// MARK: - eslogger fixtures (`Fixtures/eslogger/<macOS major>/*.json`, one raw `eslogger` line each)
+
+private func eslogFixtureRoot() throws -> URL {
+    guard let root = Bundle.module.resourceURL?.appendingPathComponent("Fixtures/eslogger", isDirectory: true) else {
+        throw SQLiteTestError(description: "the test bundle has no Fixtures/eslogger resource folder")
+    }
+    return root
+}
+
+/// The macOS versions that have a fixture folder, sorted. Files such as `.DS_Store` are skipped.
+func eslogFixtureVersions() throws -> [String] {
+    let root = try eslogFixtureRoot()
+    return try FileManager.default.contentsOfDirectory(atPath: root.path).sorted().filter { name in
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: root.appendingPathComponent(name).path, isDirectory: &isDir)
+            && isDir.boolValue
+    }
+}
+
+func eslogFixtureNames(version: String = "15") throws -> [String] {
+    let dir = try eslogFixtureRoot().appendingPathComponent(version, isDirectory: true)
+    return try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".json") }.sorted()
+}
+
+func eslogFixture(_ name: String, version: String = "15") throws -> Data {
+    let url = try eslogFixtureRoot().appendingPathComponent(version, isDirectory: true).appendingPathComponent(name)
+    return try Data(contentsOf: url)
+}
+
+// MARK: - JSON editing (builds variants of a fixture line)
+
+func jsonObject(_ data: Data) throws -> [String: Any] {
+    guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        throw SQLiteTestError(description: "not a JSON object")
+    }
+    return object
+}
+
+func jsonBytes(_ object: Any, pretty: Bool = false) throws -> Data {
+    try JSONSerialization.data(
+        withJSONObject: object, options: pretty ? [.sortedKeys, .prettyPrinted] : [.sortedKeys])
+}
+
+func jsonValue(_ root: [String: Any], _ path: [String]) -> Any? {
+    var current: Any? = root
+    for key in path {
+        guard let dict = current as? [String: Any] else { return nil }
+        current = dict[key]
+    }
+    return current
+}
+
+/// Sets the value at `path` (every parent must exist); a nil `value` removes the key, `NSNull()` sets JSON null.
+func setJSON(_ root: inout [String: Any], _ path: [String], to value: Any?) {
+    guard let head = path.first else { return }
+    if path.count == 1 {
+        root[head] = value
+        return
+    }
+    guard var child = root[head] as? [String: Any] else { return }
+    setJSON(&child, Array(path.dropFirst()), to: value)
+    root[head] = child
+}
+
+func editedJSON(_ data: Data, _ edit: (inout [String: Any]) -> Void) throws -> Data {
+    var root = try jsonObject(data)
+    edit(&root)
+    return try jsonBytes(root)
+}
