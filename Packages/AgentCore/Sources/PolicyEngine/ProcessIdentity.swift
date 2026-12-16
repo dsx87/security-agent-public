@@ -25,9 +25,13 @@ public struct ProcessIdentity: Codable, Hashable, Sendable {
 public struct FlowOrigin: Codable, Hashable, Sendable {
     public var process: ProcessIdentity
     public var app: ProcessIdentity?
+    /// The nearest non-platform ancestor, for file activity only. Nil is omitted when encoded, so network origins
+    /// keep their stored form.
+    public var launchedBy: ProcessIdentity?
 
-    public init(process: ProcessIdentity, app: ProcessIdentity?) {
+    public init(process: ProcessIdentity, app: ProcessIdentity?, launchedBy: ProcessIdentity? = nil) {
         self.process = process
         self.app = app
+        self.launchedBy = launchedBy
     }
 }
