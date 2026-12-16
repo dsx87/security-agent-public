@@ -1,4 +1,5 @@
 import AgentIPC
+import FlowAggregation
 import Foundation
 import Observation
 import os
@@ -19,6 +20,9 @@ import PolicyModel
     @ObservationIgnored private var drops = 0
     /// Whether the daemon holds a read-all grant for the current connection (see `readCall`).
     @ObservationIgnored private var holdsReadAllGrant = false
+    /// Whether the daemon on the current connection exports `fileHistory`; nil until a `status()` reply. Calling a
+    /// selector the daemon does not export invalidates the connection, with the prompt subscription and the grant.
+    @ObservationIgnored private var daemonHasFiles: Bool?
 
     private static let promptRetryInterval = Duration.seconds(10)
 
@@ -34,7 +38,10 @@ import PolicyModel
     }
 
     func status() async throws(XPCError) -> DaemonStatus {
-        try await call(DaemonStatus.self) { service, reply in service.status(reply) }
+        let drops = self.drops
+        let status = try await call(DaemonStatus.self) { service, reply in service.status(reply) }
+        if drops == self.drops { daemonHasFiles = status.activity != nil }
+        return status
     }
 
     func listPolicies() async throws(XPCError) -> [Policy] {
@@ -123,6 +130,17 @@ import PolicyModel
     func history(_ range: HistoryRange, allUsers: Bool) async throws(XPCError) -> [LiveRow] {
         try await readCall([LiveRow].self, allUsers: allUsers) { service, authorization, reply in
             service.history(range.rawValue, allUsers: allUsers, authorization: authorization, reply: reply)
+        }
+    }
+
+    /// Empty from a daemon without the file activity source.
+    func fileHistory(_ range: HistoryRange, allUsers: Bool) async throws(XPCError) -> [FileRow] {
+        if daemonHasFiles == nil { _ = try await status() }
+        // Still nil: the connection dropped after the status reply.
+        guard let hasFiles = daemonHasFiles else { throw Self.unreachable }
+        guard hasFiles else { return [] }
+        return try await readCall([FileRow].self, allUsers: allUsers) { service, authorization, reply in
+            service.fileHistory(range.rawValue, allUsers: allUsers, authorization: authorization, reply: reply)
         }
     }
 
@@ -294,6 +312,7 @@ import PolicyModel
         connection.invalidate()
         drops += 1
         holdsReadAllGrant = false
+        daemonHasFiles = nil
         retryPrompts()
     }
 }

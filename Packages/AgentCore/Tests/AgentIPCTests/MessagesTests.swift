@@ -151,6 +151,159 @@ import Testing
     }
 }
 
+// MARK: - File rows and LiveUpdate.files
+
+private let allFileOps: [FileOp] = [.read, .write, .create, .delete, .rename, .exec]
+
+private func fileRow(
+    _ path: String, op: FileOp = .write, process: ProcessIdentity = processIdentity("cat"),
+    app: ProcessIdentity? = nil, launchedBy: ProcessIdentity? = nil, count: UInt64 = 1, wouldBlock: UInt64 = 0,
+    first: Date = ts(0), last: Date = ts(0)
+) -> FileRow {
+    FileRow(
+        key: FileKey(origin: FlowOrigin(process: process, app: app, launchedBy: launchedBy), path: path, op: op),
+        stats: FileStats(count: count, wouldBlock: wouldBlock, firstSeen: first, lastSeen: last))
+}
+
+@Test func fileRowRoundTrip() throws {
+    let launcher = processIdentity("claude")
+    let rows = [
+        fileRow(
+            "/Users/a/.ssh/id_ed25519", op: .read, app: processIdentity("Terminal"), launchedBy: launcher, count: 7,
+            wouldBlock: 3, first: ts(100.25), last: ts(200.75)),
+        fileRow("/tmp/x", op: .write, app: nil, launchedBy: nil, count: 1),
+    ]
+    let back = try #require(roundTrip(rows))
+    #expect(back == rows)
+    #expect(back[0].key.origin.launchedBy == launcher)
+    #expect(back[1].key.origin.launchedBy == nil)
+    #expect(back[0].key.origin.app == processIdentity("Terminal"))
+    #expect(back[0].stats.count == 7 && back[0].stats.wouldBlock == 3)
+    #expect(back[0].stats.firstSeen == ts(100.25) && back[0].stats.lastSeen == ts(200.75))
+}
+
+@Test(arguments: [
+    FileOp.read, .write, .create, .delete, .rename, .exec,
+])
+func fileRowRoundTripsEveryOp(op: FileOp) throws {
+    for launchedBy in [nil, processIdentity("node")] as [ProcessIdentity?] {
+        let row = fileRow("/p/\(op.rawValue)", op: op, launchedBy: launchedBy)
+        let back = try #require(roundTrip(row))
+        #expect(back == row, "\(op) launchedBy \(launchedBy?.signingID ?? "nil")")
+        #expect(back.key.op == op)
+    }
+}
+
+@Test func fileOpNamesAreTheWireNames() {
+    #expect(allFileOps.map(\.rawValue) == ["read", "write", "create", "delete", "rename", "exec"])
+}
+
+@Test func fileRowKeepsTheFoldedPathUnicodePathsAndExtremeCounters() throws {
+    let rows = [
+        fileRow("(other)", op: .rename, count: .max, wouldBlock: .max, first: ts(1.5), last: ts(2.5)),
+        fileRow("/Users/ünï/日本語 \"q\"/\u{1F600}.txt", op: .create, count: 0),
+        fileRow("", op: .delete),
+    ]
+    let back = try #require(roundTrip(rows))
+    #expect(back == rows)
+    #expect(back[0].key.isFolded)
+    #expect(back[0].stats.count == .max && back[0].stats.wouldBlock == .max)
+    #expect(!back[1].key.isFolded)
+}
+
+@Test func fileRowsWithAndWithoutLaunchedByAreDistinctKeysAfterARoundTrip() throws {
+    let plain = fileRow("/p", launchedBy: nil)
+    let launched = fileRow("/p", launchedBy: processIdentity("claude"))
+    #expect(plain != launched)
+    let back = try #require(roundTrip([plain, launched]))
+    #expect(back[0] != back[1])
+    #expect(back[0].key != back[1].key)
+}
+
+@Test func fileRowArrayKeepsOrderAndDuplicatesAndEmpty() throws {
+    let a = fileRow("/a", count: 3)
+    let rows = [a, fileRow("/b"), a]
+    let back = try #require(roundTrip(rows))
+    #expect(back.map(\.key.path) == ["/a", "/b", "/a"])
+    #expect(try #require(roundTrip([FileRow]())).isEmpty)
+}
+
+@Test func fileRowAsAResponseRoundTrips() throws {
+    let rows = [fileRow("/p", launchedBy: processIdentity("claude"))]
+    let back = try #require(decoded(XPCResponse<[FileRow]>.self, XPCCodec.encode(XPCResponse.ok(rows))))
+    #expect(okValue(back) == rows)
+}
+
+@Test func fileRowWithAnUnknownOpFailsToDecode() throws {
+    let text = String(decoding: XPCCodec.encode(fileRow("/p", op: .write)), as: UTF8.self)
+    let broken = text.replacingOccurrences(of: #""op":"write""#, with: #""op":"truncate""#)
+    #expect(broken != text, "the op is present in the encoding")
+    #expect(decodeFailure(FileRow.self, json(broken))?.code == .invalidInput)
+}
+
+@Test func flowOriginWithoutLaunchedByIsNotEncodedWithAKey() throws {
+    let encoded = String(decoding: XPCCodec.encode(flowKey("a.example")), as: UTF8.self)
+    #expect(!encoded.contains("launchedBy"), "network origins keep their stored form")
+}
+
+@Test func flowOriginDecodesWithoutLaunchedByAsNil() throws {
+    let origin = FlowOrigin(process: processIdentity("curl"), app: nil)
+    let back = try XPCCodec.decode(FlowOrigin.self, from: XPCCodec.encode(origin))
+    #expect(back == origin)
+    #expect(back.launchedBy == nil)
+}
+
+@Test func liveUpdateDecodesWithoutFiles() throws {
+    let legacy = try XPCCodec.decode(LiveUpdate.self, from: json(#"{"rows":[],"isFullSnapshot":true}"#))
+    #expect(legacy.files == nil, "an older daemon sends no files")
+    #expect(legacy.rows.isEmpty)
+    #expect(legacy.isFullSnapshot)
+    let explicitNull = try XPCCodec.decode(LiveUpdate.self, from: json(#"{"rows":[],"isFullSnapshot":false,"files":null}"#))
+    #expect(explicitNull.files == nil)
+}
+
+@Test func liveUpdateWithoutFilesKeepsItsRowsWhenDecodedFromALegacyPayload() throws {
+    let rows = [LiveRow(key: flowKey("a.example"), stats: flowStats(out: 10, first: ts(1.5), last: ts(2.5)))]
+    let withoutFiles = XPCCodec.encode(LiveUpdate(rows: rows, isFullSnapshot: false))
+    let object = try #require(JSONSerialization.jsonObject(with: withoutFiles) as? [String: Any])
+    var legacy = object
+    legacy["files"] = nil
+    let back = try XPCCodec.decode(LiveUpdate.self, from: try JSONSerialization.data(withJSONObject: legacy))
+    #expect(back.files == nil)
+    #expect(back.rows == rows)
+    #expect(!back.isFullSnapshot)
+}
+
+@Test func liveUpdateRoundTripsFilesAlongsideRows() throws {
+    let rows = [LiveRow(key: flowKey("a.example"), stats: flowStats(out: 10))]
+    let files = [
+        fileRow("/etc/hosts", op: .read, launchedBy: processIdentity("claude"), count: 4, wouldBlock: 1, first: ts(5.5), last: ts(9.25)),
+        fileRow("/tmp/out", op: .exec, count: 2),
+    ]
+    for full in [true, false] {
+        let back = try #require(roundTrip(LiveUpdate(rows: rows, isFullSnapshot: full, files: files)))
+        #expect(back.files == files)
+        #expect(back.rows == rows)
+        #expect(back.isFullSnapshot == full)
+    }
+}
+
+@Test func liveUpdateDistinguishesEmptyFilesFromAbsentFiles() throws {
+    let empty = try #require(roundTrip(LiveUpdate(rows: [], isFullSnapshot: true, files: [])))
+    #expect(empty.files == [], "a daemon with the source and no activity sends an empty list")
+    let absent = try #require(roundTrip(LiveUpdate(rows: [], isFullSnapshot: true)))
+    #expect(absent.files == nil)
+}
+
+@Test func liveUpdateFilesDefaultsToNil() {
+    #expect(LiveUpdate(rows: [], isFullSnapshot: false).files == nil)
+}
+
+@Test func liveUpdateWithMalformedFilesFailsToDecode() {
+    #expect(decodeFailure(LiveUpdate.self, json(#"{"rows":[],"isFullSnapshot":true,"files":"x"}"#))?.code == .invalidInput)
+    #expect(decodeFailure(LiveUpdate.self, json(#"{"rows":[],"isFullSnapshot":true,"files":[{"bogus":1}]}"#))?.code == .invalidInput)
+}
+
 // MARK: - FilterHello, DaemonStatus, Empty
 
 @Test func filterHelloRoundTripsWithAndWithoutOptionals() throws {

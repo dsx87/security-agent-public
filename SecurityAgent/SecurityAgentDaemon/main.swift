@@ -126,8 +126,8 @@ let commands = DaemonCommands(
     },
     settings: settings, retentionChanged: { [history] hours in history?.setRetention(TimeInterval(hours) * 3600) })
 let listenerDelegate = DaemonListenerDelegate(
-    commands: commands, live: live, link: link, activity: activity, prompts: prompts, history: history, ids: ids,
-    version: version)
+    commands: commands, live: live, files: fileLive, link: link, activity: activity, prompts: prompts,
+    history: history, ids: ids, version: version)
 let listener = NSXPCListener(machServiceName: ids.daemonMachService)
 listener.setConnectionCodeSigningRequirement(ids.requirement(forSigningID: ids.app))
 listener.delegate = listenerDelegate

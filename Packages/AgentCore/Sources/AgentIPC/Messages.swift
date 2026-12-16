@@ -79,10 +79,13 @@ public typealias LiveRow = FlowDelta
 public struct LiveUpdate: Codable, Sendable {
     public var rows: [LiveRow]
     public var isFullSnapshot: Bool
+    /// Nil from a daemon without the file activity source.
+    public var files: [FileRow]?
 
-    public init(rows: [LiveRow], isFullSnapshot: Bool) {
+    public init(rows: [LiveRow], isFullSnapshot: Bool, files: [FileRow]? = nil) {
         self.rows = rows
         self.isFullSnapshot = isFullSnapshot
+        self.files = files
     }
 }
 

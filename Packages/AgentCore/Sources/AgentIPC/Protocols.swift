@@ -22,6 +22,9 @@ import Foundation
     /// `range` is a `HistoryRange` raw value; replies `XPCResponse<[LiveRow]>`. `authorization` is empty unless
     /// `allUsers`.
     func history(_ range: String, allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
+    /// As `history`, for file activity; replies `XPCResponse<[FileRow]>`. Only a daemon whose `DaemonStatus.activity`
+    /// is set exports it.
+    func fileHistory(_ range: String, allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
     /// Replies `XPCResponse<[RuleHits]>`, empty when the daemon has no history.
     func ruleHits(_ reply: @escaping @Sendable (Data) -> Void)
     /// Replies `XPCResponse<[AuditEntry]>`, newest first. `authorization` is empty unless `allUsers`.

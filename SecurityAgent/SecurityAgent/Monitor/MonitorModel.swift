@@ -3,6 +3,7 @@ import FlowAggregation
 import Foundation
 import Observation
 import PolicyEngine
+import PolicyModel
 
 struct AppSummary: Identifiable {
     let id: ProcessIdentity
@@ -11,6 +12,9 @@ struct AppSummary: Identifiable {
     let bytesIn: UInt64
     let destinations: Int
     let blocked: UInt64
+    let reads: UInt64
+    let writes: UInt64
+    let deletes: UInt64
     let wouldBlock: UInt64
 }
 
@@ -20,7 +24,7 @@ enum MonitorRange: Hashable {
     static let all: [MonitorRange] = [.live] + HistoryRange.allCases.map(MonitorRange.history)
 }
 
-/// Per-app network activity from the daemon, live or from history, for the Monitor window.
+/// Per-app network and file activity from the daemon, live or from history, for the Monitor window.
 @MainActor @Observable final class MonitorModel {
     var allUsers = false {
         didSet {
@@ -40,6 +44,7 @@ enum MonitorRange: Hashable {
     private(set) var errorMessage: String?
 
     private var rows: [FlowKey: LiveRow] = [:]
+    private var files: [FileKey: FileRow] = [:]
 
     @ObservationIgnored private let client: DaemonClient
     @ObservationIgnored private var isActive = false
@@ -57,20 +62,28 @@ enum MonitorRange: Hashable {
 
     var apps: [AppSummary] {
         let needle = filter.trimmingCharacters(in: .whitespaces)
-        return Dictionary(grouping: outcomeRows, by: Self.appIdentity)
-            .compactMap { identity, rows -> AppSummary? in
+        let network = Dictionary(grouping: outcomeRows) { Self.appIdentity($0.key.origin) }
+        let files = Dictionary(grouping: outcomeFiles) { Self.appIdentity($0.key.origin) }
+        return Set(network.keys).union(files.keys)
+            .compactMap { identity -> AppSummary? in
+                let rows = network[identity] ?? []
+                let fileRows = files[identity] ?? []
                 let name = DisplayName.forIdentity(identity)
                 if !needle.isEmpty, !name.localizedCaseInsensitiveContains(needle),
-                    !rows.contains(where: { $0.key.endpoint.localizedCaseInsensitiveContains(needle) })
+                    !rows.contains(where: { $0.key.endpoint.localizedCaseInsensitiveContains(needle) }),
+                    !fileRows.contains(where: { Self.fileRow($0, matches: needle) })
                 {
                     return nil
                 }
-                guard var total = rows.first?.stats else { return nil }
-                for row in rows.dropFirst() { total.merge(row.stats) }
+                var total = rows.first?.stats
+                for row in rows.dropFirst() { total?.merge(row.stats) }
+                let fileWouldBlock = Self.sum(fileRows.map(\.stats.wouldBlock))
                 return AppSummary(
-                    id: identity, name: name, bytesOut: total.bytesOut, bytesIn: total.bytesIn,
-                    destinations: Set(rows.map(\.key.endpoint)).count, blocked: total.blockedFlows,
-                    wouldBlock: total.wouldBlockFlows)
+                    id: identity, name: name, bytesOut: total?.bytesOut ?? 0, bytesIn: total?.bytesIn ?? 0,
+                    destinations: Set(rows.map(\.key.endpoint)).count, blocked: total?.blockedFlows ?? 0,
+                    reads: Self.count(fileRows, ops: [.read]), writes: Self.count(fileRows, ops: [.write, .create]),
+                    deletes: Self.count(fileRows, ops: [.delete]),
+                    wouldBlock: Self.sum([total?.wouldBlockFlows ?? 0, fileWouldBlock]))
             }
             .sorted {
                 switch $0.name.localizedStandardCompare($1.name) {
@@ -83,11 +96,22 @@ enum MonitorRange: Hashable {
     var networkRows: [LiveRow] {
         guard let selection = visibleSelection else { return [] }
         return outcomeRows
-            .filter { Self.appIdentity($0) == selection }
+            .filter { Self.appIdentity($0.key.origin) == selection }
             .sorted {
                 $0.stats.lastSeen != $1.stats.lastSeen
                     ? $0.stats.lastSeen > $1.stats.lastSeen
                     : $0.key.endpoint < $1.key.endpoint
+            }
+    }
+
+    var fileRows: [FileRow] {
+        guard let selection = visibleSelection else { return [] }
+        return outcomeFiles
+            .filter { Self.appIdentity($0.key.origin) == selection }
+            .sorted {
+                $0.stats.lastSeen != $1.stats.lastSeen
+                    ? $0.stats.lastSeen > $1.stats.lastSeen
+                    : ($0.key.path, $0.key.op.rawValue) < ($1.key.path, $1.key.op.rawValue)
             }
     }
 
@@ -104,20 +128,30 @@ enum MonitorRange: Hashable {
         RuleFromSelectionModel(client: client, draft: draft, allUsers: allUsers)
     }
 
-    /// The selected app's identity followed by each distinct process folded into it.
-    var selectedIdentities: [ProcessIdentity] {
+    /// The selected app's identity followed by each distinct process folded into it, each with the programs that
+    /// launched it.
+    var selectedIdentities: [(identity: ProcessIdentity, launchedBy: [ProcessIdentity])] {
         guard let selection = visibleSelection else { return [] }
-        var seen: Set<ProcessIdentity> = [selection]
         var identities = [selection]
-        for row in networkRows where seen.insert(row.key.origin.process).inserted {
-            identities.append(row.key.origin.process)
+        var launchers: [ProcessIdentity: [ProcessIdentity]] = [:]
+        let origins = networkRows.map(\.key.origin) + fileRows.map(\.key.origin)
+        for origin in origins {
+            if origin.process != selection, !identities.contains(origin.process) { identities.append(origin.process) }
+            if let launcher = origin.launchedBy, !launchers[origin.process, default: []].contains(launcher) {
+                launchers[origin.process, default: []].append(launcher)
+            }
         }
-        return identities
+        return identities.map { ($0, launchers[$0] ?? []) }
     }
 
     private var outcomeRows: [LiveRow] {
         let now = Date.now
         return rows.values.filter { outcome.matches($0.stats, now: now) }
+    }
+
+    private var outcomeFiles: [FileRow] {
+        let now = Date.now
+        return files.values.filter { outcome.matches($0.stats, now: now) }
     }
 
     /// The selection, unless the filter hides it.
@@ -133,6 +167,7 @@ enum MonitorRange: Hashable {
         session += 1
         lastActivity = nil
         rows.removeAll()
+        files.removeAll()
         let interval: Duration
         switch range {
         case .live:
@@ -155,6 +190,7 @@ enum MonitorRange: Hashable {
         isActive = false
         session += 1
         rows.removeAll()
+        files.removeAll()
         selection = nil
         networkSelection = nil
         allUsers = false
@@ -184,13 +220,12 @@ enum MonitorRange: Hashable {
                     // The range left Live while subscribing.
                     if range != .live { client.unsubscribeLive() }
                 case .history(let history):
+                    // `history` first: an all-users read's admin prompt then serves `fileHistory` too.
                     let fetched = try await client.history(history, allUsers: allUsers)
+                    let fetchedFiles = try await client.fileHistory(history, allUsers: allUsers)
                     if started == session {
-                        rows = Dictionary(fetched.map { ($0.key, $0) }) { first, other in
-                            var merged = first
-                            merged.stats.merge(other.stats)
-                            return merged
-                        }
+                        rows = Self.merged(fetched)
+                        files = Self.merged(fetchedFiles)
                     }
                 }
                 if !keepError { errorMessage = nil }
@@ -215,8 +250,12 @@ enum MonitorRange: Hashable {
     private func apply(_ update: LiveUpdate, session: Int) {
         guard session == self.session else { return }
         lastActivity = .now
-        if update.isFullSnapshot { rows.removeAll(keepingCapacity: true) }
+        if update.isFullSnapshot {
+            rows.removeAll(keepingCapacity: true)
+            files.removeAll(keepingCapacity: true)
+        }
         for row in update.rows { rows[row.key] = row }
+        for row in update.files ?? [] { files[row.key] = row }
     }
 
     private static func refreshInterval(_ range: HistoryRange) -> Duration {
@@ -227,7 +266,32 @@ enum MonitorRange: Hashable {
         }
     }
 
-    private static func appIdentity(_ row: LiveRow) -> ProcessIdentity {
-        row.key.origin.app ?? row.key.origin.process
+    private static func appIdentity(_ origin: FlowOrigin) -> ProcessIdentity {
+        origin.app ?? origin.process
+    }
+
+    private static func merged<Key, Stats>(_ rows: [AggregatedRow<Key, Stats>]) -> [Key: AggregatedRow<Key, Stats>] {
+        Dictionary(rows.map { ($0.key, $0) }) { first, other in
+            var merged = first
+            merged.stats.merge(other.stats)
+            return merged
+        }
+    }
+
+    private static func fileRow(_ row: FileRow, matches needle: String) -> Bool {
+        if row.key.path.localizedCaseInsensitiveContains(needle) { return true }
+        guard let launcher = row.key.origin.launchedBy else { return false }
+        return DisplayName.forIdentity(launcher).localizedCaseInsensitiveContains(needle)
+    }
+
+    private static func count(_ rows: [FileRow], ops: Set<FileOp>) -> UInt64 {
+        sum(rows.filter { ops.contains($0.key.op) }.map(\.stats.count))
+    }
+
+    private static func sum(_ counts: [UInt64]) -> UInt64 {
+        counts.reduce(0) { total, count in
+            let (sum, overflow) = total.addingReportingOverflow(count)
+            return overflow ? .max : sum
+        }
     }
 }
