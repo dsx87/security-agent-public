@@ -370,10 +370,10 @@ sudo sqlite3 "/Library/Application Support/com.igorpivnyk.SecurityAgent/audit.sq
 
 ### Results (author fills in after the VM run)
 
-- Notifications, steps 1–5: `<pass/fail>`; banner with Monitor frontmost: `<yes/no>`
+- Notifications, steps 1–5 (2026-12-16, sa-dev): pass. Three notices from 12 blocked curls; the third read "1.1.1.1:443 · M1 check: block curl to 1.1.1.1 · block-1.1.1.1 (+9 since the last notice)". Banner with Monitor frontmost: `<yes/no>`
 - Retention in `settings.json`: `<value>`
-- Change log: standard user `<result>`; admin prompt for **All users** `<yes/no>`; Export JSON valid `<yes/no>`
-- Daemon and filter entries (steps 10a–f): `<paste audit output>`
+- Change log: as admin, system entries shown with details; standard user `<result>`; admin prompt for **All users** `<yes/no>`; Export JSON valid: yes (30 rows)
+- Daemon and filter entries (2026-12-16, sa-dev): SIGKILL → `daemonUncleanStop`, `daemonStart`; `kickstart -k` → `daemonStop`, `daemonStart`; reboot → `filterStopped` ("not running at connect"), `filterStarted`; filter off → `filterStopped` (`reason 1`); filter off + `kickstart -k` → `daemonStop`, `daemonStart`, no `filterStarted`; filter on → `filterStarted`, blocking resumed.
 - Uninstall cases 11a–e: `<pass/fail per case>`
 
 ## Known limits
