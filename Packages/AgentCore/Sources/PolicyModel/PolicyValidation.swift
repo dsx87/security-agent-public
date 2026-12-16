@@ -70,8 +70,9 @@ extension PolicyDocument {
     }
 }
 
-private func isValidGlob(_ glob: String) -> Bool {
-    !glob.isEmpty && glob.split(separator: "/", omittingEmptySubsequences: false).allSatisfy {
+func isValidGlob(_ glob: String) -> Bool {
+    let anchored = glob == "~" || glob == "**" || glob.hasPrefix("/") || glob.hasPrefix("~/") || glob.hasPrefix("**/")
+    return anchored && glob.split(separator: "/", omittingEmptySubsequences: false).allSatisfy {
         $0 == "**" || !$0.contains("**")
     }
 }

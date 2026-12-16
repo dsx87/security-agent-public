@@ -88,7 +88,7 @@ public struct CompiledPolicySet: Sendable {
     }
 }
 
-private extension TargetMatch {
+extension TargetMatch {
     func matches(_ origin: FlowOrigin) -> Bool {
         matches(origin.process) || origin.app.map(matches) == true
     }
