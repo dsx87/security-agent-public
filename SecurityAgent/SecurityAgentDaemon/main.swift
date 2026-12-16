@@ -1,7 +1,9 @@
 import AgentIPC
 import DaemonCore
+import FlowAggregation
 import Foundation
 import os
+import PolicyEngine
 
 guard let ids = AgentIdentifiers.fromMainBundle() else {
     daemonLog.fault("Info.plist lacks SATeamID or SABundlePrefix")
@@ -79,12 +81,41 @@ pruneTimer.setEventHandler { @Sendable [history, auditLog] in
 pruneTimer.activate()
 
 let live = LiveState()
+let apps = EnclosingAppCache(lookup: { CodeIdentity.identity(of: $0, uid: $1) })
+let lineage = ProcessLineage(
+    apps: apps, lookup: { LiveProcess.lookUp(pid: $0) }, identity: { CodeIdentity.identity(of: $0, uid: $1) })
+let pipeline = FileActivityPipeline(
+    rules: CompiledFileRules(policies: snapshots.current.policies), mute: .builtIn, apps: apps, lineage: lineage,
+    home: { UserDirectory.home(uid: $0) })
+let fileLive = LiveTable(table: KeyTable<FileKey, FileStats>(perOriginLimit: 200, globalLimit: 20_000))
+let activity = ESLoggerProcess(ids: ids, pipeline: pipeline, events: events)
+
+// Serial, and the write is synchronous, so a slow history write delays the next flush instead of queuing.
+let fileFlushTimer = DispatchSource.makeTimerSource(
+    queue: DispatchQueue(label: ids.prefix + ".file-flush", qos: .utility))
+fileFlushTimer.schedule(deadline: .now() + 1, repeating: .seconds(1))
+fileFlushTimer.setEventHandler { @Sendable [pipeline, fileLive, history] in
+    let (rows, auditCounts) = pipeline.flush()
+    guard !rows.isEmpty || !auditCounts.isEmpty else { return }
+    fileLive.merge(rows)
+    do {
+        try history?.recordFiles(rows, auditCounts: auditCounts, now: Date())
+    } catch {
+        daemonLog.error("could not record file activity in history")
+        daemonLog.debug("file history record failure: \(String(describing: error), privacy: .private)")
+    }
+}
+fileFlushTimer.activate()
+
 let prompts = PromptHub()
 let auth = SystemAuthorizationChecker(ids: ids)
 let link = ExtensionLink(ids: ids, snapshots: snapshots, live: live, history: history, prompts: prompts, events: events)
 let commands = DaemonCommands(
     store: store, snapshots: snapshots, live: live, auth: auth, ids: ids,
-    publish: { [link] _ in link.snapshotPublished() }, audit: auditLog ?? UnavailableAuditLog(), now: { Date() },
+    publish: { [link, pipeline] snapshot in
+        pipeline.apply(snapshot)
+        link.snapshotPublished()
+    }, audit: auditLog ?? UnavailableAuditLog(), now: { Date() },
     rulesChanged: { [history] policyID, ruleIDs in
         do {
             try history?.forgetRuleHits(policyID: policyID, ruleIDs: ruleIDs)
@@ -95,7 +126,8 @@ let commands = DaemonCommands(
     },
     settings: settings, retentionChanged: { [history] hours in history?.setRetention(TimeInterval(hours) * 3600) })
 let listenerDelegate = DaemonListenerDelegate(
-    commands: commands, live: live, link: link, prompts: prompts, history: history, ids: ids, version: version)
+    commands: commands, live: live, link: link, activity: activity, prompts: prompts, history: history, ids: ids,
+    version: version)
 let listener = NSXPCListener(machServiceName: ids.daemonMachService)
 listener.setConnectionCodeSigningRequirement(ids.requirement(forSigningID: ids.app))
 listener.delegate = listenerDelegate
@@ -104,6 +136,7 @@ signal(SIGTERM, SIG_IGN)
 let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 termination.setEventHandler {
     daemonLog.info("daemon stopping: SIGTERM")
+    activity.stop()
     events.daemonStopping()
     if commands.pendingUninstall {
         do {
@@ -118,5 +151,6 @@ termination.setEventHandler {
 termination.activate()
 
 link.start()
+activity.start()
 listener.activate()
 dispatchMain()

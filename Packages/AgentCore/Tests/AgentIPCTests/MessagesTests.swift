@@ -207,6 +207,70 @@ func daemonStatusDecodesAnExplicitRetention(hours: Int) throws {
     #expect(try #require(roundTrip(status())).historyRetentionHours == nil)
 }
 
+// MARK: - Activity status
+
+@Test(arguments: [
+    ActivityStatus.State.starting, .running, .degraded, .noFullDiskAccess,
+])
+func activityStatusRoundTripsEveryState(state: ActivityStatus.State) throws {
+    let value = ActivityStatus(state: state, detail: "eslogger exited with status 1", restarts: 3, decodeFailures: 9)
+    #expect(roundTrip(value) == value)
+    #expect(roundTrip(ActivityStatus(state: state, detail: nil, restarts: 0, decodeFailures: 0))?.detail == nil)
+}
+
+@Test func activityStatusStateNamesAreTheWireNames() throws {
+    #expect(ActivityStatus.State.starting.rawValue == "starting")
+    #expect(ActivityStatus.State.running.rawValue == "running")
+    #expect(ActivityStatus.State.degraded.rawValue == "degraded")
+    #expect(ActivityStatus.State.noFullDiskAccess.rawValue == "noFullDiskAccess")
+}
+
+@Test func activityStatusKeepsMaxCountersAndUnicodeDetail() throws {
+    let value = ActivityStatus(state: .degraded, detail: "日本語 \u{1F600}\n\"quoted\"", restarts: .max, decodeFailures: .max)
+    #expect(roundTrip(value) == value)
+}
+
+@Test func activityStatusesDifferingInAnyFieldAreNotEqual() {
+    let base = ActivityStatus(state: .running, detail: "d", restarts: 1, decodeFailures: 2)
+    #expect(base == ActivityStatus(state: .running, detail: "d", restarts: 1, decodeFailures: 2))
+    #expect(base != ActivityStatus(state: .degraded, detail: "d", restarts: 1, decodeFailures: 2))
+    #expect(base != ActivityStatus(state: .running, detail: nil, restarts: 1, decodeFailures: 2))
+    #expect(base != ActivityStatus(state: .running, detail: "d", restarts: 2, decodeFailures: 2))
+    #expect(base != ActivityStatus(state: .running, detail: "d", restarts: 1, decodeFailures: 3))
+}
+
+@Test func unknownActivityStateFailsToDecode() {
+    #expect(throws: XPCError.self) {
+        try XPCCodec.decode(
+            ActivityStatus.self, from: json(#"{"state":"paused","restarts":0,"decodeFailures":0}"#))
+    }
+}
+
+@Test func daemonStatusDecodesWithoutActivity() throws {
+    let legacy = try XPCCodec.decode(
+        DaemonStatus.self,
+        from: json(#"{"version":"1.2.3","snapshotRevision":4,"extensionConnected":true,"historyRetentionHours":6}"#))
+    #expect(legacy.activity == nil, "a daemon without the file activity source")
+    #expect(legacy.historyRetentionHours == 6 && legacy.version == "1.2.3")
+}
+
+@Test func daemonStatusRoundTripsActivityAndItsAbsence() throws {
+    var with = status()
+    let activity = ActivityStatus(state: .noFullDiskAccess, detail: "d", restarts: 2, decodeFailures: 5)
+    with.activity = activity
+    #expect(try #require(roundTrip(with)).activity == activity)
+    #expect(try #require(roundTrip(status())).activity == nil)
+}
+
+@Test func daemonStatusDecodesAnExplicitActivityObject() throws {
+    let decoded = try XPCCodec.decode(
+        DaemonStatus.self,
+        from: json(
+            #"{"version":"v","snapshotRevision":1,"extensionConnected":false,"activity":{"state":"degraded","detail":"x","restarts":4,"decodeFailures":7}}"#
+        ))
+    #expect(decoded.activity == ActivityStatus(state: .degraded, detail: "x", restarts: 4, decodeFailures: 7))
+}
+
 @Test func emptyRoundTrips() throws {
     #expect(roundTrip(Empty()) != nil)
 }
@@ -807,7 +871,7 @@ private let policyActions = [
 private let settingsActions = ["setHistoryRetention"]
 private let protectionActions = [
     "daemonStart", "daemonStop", "daemonUncleanStop", "filterStopped", "filterStarted", "auditLogReset", "uninstall",
-    "uninstallCancelled",
+    "uninstallCancelled", "fullDiskAccessLost", "fullDiskAccessRestored",
 ]
 
 @Test(arguments: policyActions)
@@ -825,10 +889,18 @@ func auditKindOfProtectionActionIsProtection(action: String) {
     #expect(AuditKind.of(action: action) == .protection)
 }
 
+@Test func auditKindOfFullDiskAccessActions() {
+    #expect(AuditKind.of(action: "fullDiskAccessLost") == .protection)
+    #expect(AuditKind.of(action: "fullDiskAccessRestored") == .protection)
+    #expect(AuditKind.of(action: "fullDiskAccess") == .other)
+    #expect(AuditKind.of(action: "FullDiskAccessLost") == .other)
+    #expect(AuditKind.of(action: "fullDiskAccessLost ") == .other)
+}
+
 @Test func auditKindOfEveryKnownAction() {
     let known = policyActions + settingsActions + protectionActions
     #expect(Set(known).count == known.count, "an action is listed under one kind only")
-    #expect(known.count == 20)
+    #expect(known.count == 22)
     #expect(AuditKind.of(action: "readAllActivity") == .other)
 }
 

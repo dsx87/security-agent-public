@@ -8,18 +8,20 @@ final class DaemonListenerDelegate: NSObject, NSXPCListenerDelegate {
     private let commands: DaemonCommands
     private let live: LiveState
     private let link: ExtensionLink
+    private let activity: any ActivitySource
     private let prompts: PromptHub
     private let history: HistoryStore?
     private let ids: AgentIdentifiers
     private let version: String
 
     init(
-        commands: DaemonCommands, live: LiveState, link: ExtensionLink, prompts: PromptHub, history: HistoryStore?,
-        ids: AgentIdentifiers, version: String
+        commands: DaemonCommands, live: LiveState, link: ExtensionLink, activity: any ActivitySource,
+        prompts: PromptHub, history: HistoryStore?, ids: AgentIdentifiers, version: String
     ) {
         self.commands = commands
         self.live = live
         self.link = link
+        self.activity = activity
         self.prompts = prompts
         self.history = history
         self.ids = ids
@@ -28,8 +30,8 @@ final class DaemonListenerDelegate: NSObject, NSXPCListenerDelegate {
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
         let service = DaemonXPCService(
-            connection: newConnection, commands: commands, live: live, link: link, prompts: prompts, history: history,
-            ids: ids, version: version)
+            connection: newConnection, commands: commands, live: live, link: link, activity: activity, prompts: prompts,
+            history: history, ids: ids, version: version)
         newConnection.exportedInterface = XPCInterfaces.daemonService()
         newConnection.exportedObject = service
         newConnection.remoteObjectInterface = XPCInterfaces.hostAppCallback()
@@ -50,6 +52,7 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
     private let commands: DaemonCommands
     private let live: LiveState
     private let link: ExtensionLink
+    private let activity: any ActivitySource
     private let prompts: PromptHub
     private let promptSubscriber: AskRelay.Subscriber
     private let history: HistoryStore?
@@ -72,7 +75,7 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
 
     init(
         connection: NSXPCConnection, commands: DaemonCommands, live: LiveState, link: ExtensionLink,
-        prompts: PromptHub, history: HistoryStore?, ids: AgentIdentifiers, version: String
+        activity: any ActivitySource, prompts: PromptHub, history: HistoryStore?, ids: AgentIdentifiers, version: String
     ) {
         self.connection = connection
         callerUID = connection.effectiveUserIdentifier
@@ -80,6 +83,7 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         self.commands = commands
         self.live = live
         self.link = link
+        self.activity = activity
         self.prompts = prompts
         promptSubscriber = prompts.newSubscriber()
         self.history = history
@@ -93,6 +97,7 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
     func status(_ reply: @escaping @Sendable (Data) -> Void) {
         var status = link.status(version: version)
         status.historyRetentionHours = commands.historyRetentionHours
+        status.activity = activity.status
         reply(XPCCodec.encode(XPCResponse.ok(status)))
     }
 
