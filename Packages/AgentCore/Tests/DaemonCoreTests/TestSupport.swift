@@ -377,3 +377,54 @@ func editedJSON(_ data: Data, _ edit: (inout [String: Any]) -> Void) throws -> D
     edit(&root)
     return try jsonBytes(root)
 }
+
+// MARK: - Files
+
+func fileKey(
+    _ path: String = "/Users/alice/file", op: FileOp = .read, uid: UInt32 = 501, name: String = "cat",
+    appUID: UInt32? = nil, launcherUID: UInt32? = nil
+) -> FileKey {
+    FileKey(
+        origin: FlowOrigin(
+            process: processIdentity(name, uid: uid), app: appUID.map { processIdentity("app", uid: $0) },
+            launchedBy: launcherUID.map { processIdentity("launcher", uid: $0) }),
+        path: path, op: op)
+}
+
+func fileStats(count: UInt64 = 1, wouldBlock: UInt64 = 0, first: Double = 0, last: Double = 0) -> FileStats {
+    FileStats(count: count, wouldBlock: wouldBlock, firstSeen: ts(first), lastSeen: ts(last))
+}
+
+func fileRow(_ key: FileKey, _ stats: FileStats) -> FileRow { FileRow(key: key, stats: stats) }
+
+func fileByKey(_ rows: [FileRow]) -> [FileKey: FileStats] {
+    Dictionary(rows.map { ($0.key, $0.stats) }, uniquingKeysWith: { first, _ in first })
+}
+
+/// One file rule: `["~/secret/**"]` style globs, ops as raw strings (`"read"`).
+struct FileRuleSpec {
+    var id = "r1"
+    var paths: [String]
+    var except: [String] = []
+    var ops: [String] = ["read"]
+}
+
+/// A valid policy (through `PolicyCodec.decode`) whose target is one executable path and whose file rules are audit-only.
+func filePolicy(
+    n: Int = 1, name: String = "Files", target: String = "/opt/claude/claude", rules: [FileRuleSpec]
+) throws -> Policy {
+    func quoted(_ text: String) -> String {
+        String(decoding: (try? JSONEncoder().encode(text)) ?? Data(), as: UTF8.self)
+    }
+    func list(_ items: [String]) -> String { "[" + items.map(quoted).joined(separator: ",") + "]" }
+    let fileRules = rules.map { rule in
+        #"{"id":\#(quoted(rule.id)),"paths":\#(list(rule.paths)),"except":\#(list(rule.except)),"#
+            + #""ops":\#(list(rule.ops)),"action":"block","audit":true}"#
+    }
+    let json = #"""
+    {"schema_version":1,"id":"\#(testID(n))","name":\#(quoted(name)),"revision":1,"enabled":true,
+     "target":{"match":[{"path":\#(quoted(target))}]},
+     "file_rules":[\#(fileRules.joined(separator: ","))],"network_rules":[]}
+    """#
+    return try PolicyCodec.decode(Data(json.utf8))
+}

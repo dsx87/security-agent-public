@@ -127,3 +127,48 @@ private let now = ts(10_000)
         }
     }
 }
+
+// MARK: - File rows
+
+private func fileStats(count: UInt64 = 1, wouldBlock: UInt64 = 0, last: Date = ts(0)) -> FileStats {
+    FileStats(count: count, wouldBlock: wouldBlock, firstSeen: ts(0), lastSeen: last)
+}
+
+@Test func blockedNeverMatchesAFileRow() {
+    let samples = [
+        fileStats(), fileStats(count: .max, wouldBlock: .max, last: now), fileStats(wouldBlock: 1, last: now),
+        fileStats(count: 9, last: ts(0)),
+    ]
+    for s in samples {
+        #expect(!OutcomeFilter.blocked.matches(s, now: now), "count \(s.count) wouldBlock \(s.wouldBlock)")
+    }
+}
+
+@Test func wouldBlockMatchesAFileRowWithWouldBlockAboveZero() {
+    #expect(OutcomeFilter.wouldBlock.matches(fileStats(wouldBlock: 1), now: now))
+    #expect(OutcomeFilter.wouldBlock.matches(fileStats(wouldBlock: .max, last: ts(0)), now: now))
+    #expect(!OutcomeFilter.wouldBlock.matches(fileStats(count: .max, wouldBlock: 0, last: now), now: now))
+}
+
+@Test func allAndActiveFollowTheSameRulesForFileRows() {
+    #expect(OutcomeFilter.all.matches(fileStats(count: 0), now: now))
+    #expect(OutcomeFilter.active.matches(fileStats(last: ts(10_000 - 60)), now: now))
+    #expect(!OutcomeFilter.active.matches(fileStats(wouldBlock: 5, last: ts(10_000 - 61)), now: now))
+    #expect(!OutcomeFilter.active.matches(fileStats(last: Date(timeIntervalSince1970: 10_000 - 60.001)), now: now))
+}
+
+@Test func everyFilterAgreesWithTheSpecOverAFileRowGrid() {
+    let counts: [UInt64] = [0, 1, 2, .max]
+    let ages = [0, 1, 59, 60, 61, 3600]
+    for count in counts {
+        for would in counts {
+            for age in ages {
+                let s = fileStats(count: count, wouldBlock: would, last: ts(10_000 - age))
+                let expected: [OutcomeFilter: Bool] = [.all: true, .active: age <= 60, .blocked: false, .wouldBlock: would > 0]
+                for f in OutcomeFilter.allCases {
+                    #expect(f.matches(s, now: now) == expected[f], "\(f) count=\(count) wouldBlock=\(would) age=\(age)")
+                }
+            }
+        }
+    }
+}

@@ -1,7 +1,7 @@
 import Foundation
 import PolicyEngine
 
-public struct FlowKey: Codable, Hashable, Sendable {
+public struct FlowKey: AggregationKey {
     static let otherEndpoint = "(other)"
 
     public var origin: FlowOrigin
@@ -19,7 +19,7 @@ public struct FlowKey: Codable, Hashable, Sendable {
         self.direction = direction
     }
 
-    var isFolded: Bool { endpoint == Self.otherEndpoint }
+    public var isFolded: Bool { endpoint == Self.otherEndpoint }
 
     public var folded: FlowKey {
         FlowKey(origin: origin, endpoint: Self.otherEndpoint, port: 0, transport: transport, direction: direction)

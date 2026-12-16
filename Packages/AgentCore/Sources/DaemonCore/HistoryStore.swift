@@ -2,11 +2,12 @@ import AgentIPC
 import FlowAggregation
 import Foundation
 import PolicyEngine
+import PolicyModel
 import SQLite3
 import Synchronization
 
-/// The daemon's SQLite history (`user_version` 1, WAL): one-minute flow buckets, enforced decision records and per-rule
-/// hit counters. Every `record` is one transaction. A file SQLite cannot read, or one with another schema version, is
+/// The daemon's SQLite history (`user_version` 2, WAL): one-minute flow and file buckets, enforced decision records and
+/// per-rule hit counters. Every `record` and `recordFiles` is one transaction. A file SQLite cannot read, or one with another schema version, is
 /// moved aside to `<name>.old` and recreated.
 public final class HistoryStore: Sendable {
     private let connection: Mutex<Connection>
@@ -14,15 +15,19 @@ public final class HistoryStore: Sendable {
     private let keysPerOriginMinute: Int64
     private let rowLimit: Int64
     private let bucketRowLimit: Int64
+    private let fileBucketRowLimit: Int64
 
+    /// `keysPerOriginMinute` and `rowLimit` apply to flow and file buckets alike; `fileBucketRowLimit` is separate, so
+    /// file volume never evicts flow history.
     public init(
         url: URL, retention: TimeInterval = 86_400, decisionLimit: Int = 100_000, keysPerOriginMinute: Int = 200,
-        rowLimit: Int = 20_000, bucketRowLimit: Int = 500_000
+        rowLimit: Int = 20_000, bucketRowLimit: Int = 500_000, fileBucketRowLimit: Int = 500_000
     ) throws {
         self.decisionLimit = Int64(decisionLimit)
         self.keysPerOriginMinute = Int64(keysPerOriginMinute)
         self.rowLimit = Int64(rowLimit)
         self.bucketRowLimit = Int64(bucketRowLimit)
+        self.fileBucketRowLimit = Int64(fileBucketRowLimit)
         let opened: Connection
         do {
             opened = try Connection.open(url)
@@ -62,6 +67,29 @@ public final class HistoryStore: Sendable {
                 try db.capDecisions(decisionLimit)
                 if try db.capBuckets(bucketRowLimit, windowStart: now.timeIntervalSince1970 - db.retention) {
                     daemonLog.info("history reached its bucket row limit and dropped minutes inside the retention window")
+                }
+            }
+        }
+    }
+
+    /// File buckets and the audit counts of file rules, in one transaction.
+    public func recordFiles(_ rows: [FileRow], auditCounts: [AuditCount], now: Date) throws {
+        try connection.withLock { db in
+            try db.transaction {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = .sortedKeys
+                var origins: [FlowOrigin: Int64] = [:]
+                let at = try unixSeconds(now)
+                for row in rows {
+                    let originID = try db.originID(row.key.origin, encoder: encoder, cache: &origins)
+                    try db.addFileBucket(row, originID: originID, keyLimit: keysPerOriginMinute)
+                }
+                for count in auditCounts {
+                    try db.addRuleHits(count.rule, enforced: 0, audit: Int64(clamping: count.count), at: at)
+                }
+                if try db.capFileBuckets(fileBucketRowLimit, windowStart: at - db.retention) {
+                    daemonLog.info(
+                        "history reached its file bucket row limit and dropped minutes inside the retention window")
                 }
             }
         }
@@ -111,6 +139,44 @@ public final class HistoryStore: Sendable {
         }
     }
 
+    /// File rows merged per key over the range, most recent `last_seen` first, at most `rowLimit`.
+    public func fileRows(_ range: HistoryRange, now: Date, for viewer: Viewer) throws -> [FileRow] {
+        let cutoff = try unixSeconds(now) - range.seconds
+        let cutoffMinute = try unixMinute(cutoff)
+        let uid: SQLValue = switch viewer {
+        case .admin: .null
+        case .user(let uid): .int(Int64(uid))
+        }
+        return try connection.withLock { db in
+            var origins: [Int64: FlowOrigin?] = [:]
+            return try db.query(
+                """
+                SELECT b.origin_id, o.origin, b.path, b.op, CAST(total(b.count) AS INTEGER),
+                       CAST(total(b.would_block) AS INTEGER), min(b.first_seen), max(b.last_seen)
+                FROM file_buckets b JOIN origins o ON o.id = b.origin_id
+                WHERE b.minute >= ?1 AND b.last_seen >= ?2 AND (?3 IS NULL OR o.uid = ?3)
+                GROUP BY b.origin_id, b.path, b.op
+                ORDER BY max(b.last_seen) DESC
+                LIMIT ?4
+                """,
+                [.int(cutoffMinute), .real(cutoff), uid, .int(rowLimit)]
+            ) { row -> FileRow? in
+                guard let originID = row.int(0) else { return nil }
+                if origins[originID] == nil {
+                    origins[originID] = row.text(1).flatMap { try? JSONDecoder().decode(FlowOrigin.self, from: Data($0.utf8)) }
+                }
+                guard let origin = origins[originID] ?? nil, let path = row.text(2),
+                      let op = row.text(3).flatMap(FileOp.init(rawValue:)), let first = row.real(6), let last = row.real(7)
+                else { return nil }
+                return FileRow(
+                    key: FileKey(origin: origin, path: path, op: op),
+                    stats: FileStats(
+                        count: UInt64(clamping: row.int(4) ?? 0), wouldBlock: UInt64(clamping: row.int(5) ?? 0),
+                        firstSeen: Date(timeIntervalSince1970: first), lastSeen: Date(timeIntervalSince1970: last)))
+            }
+        }
+    }
+
     public func ruleHits() throws -> [RuleHits] {
         try connection.withLock { db in
             try db.query(
@@ -138,7 +204,7 @@ public final class HistoryStore: Sendable {
         }
     }
 
-    /// Deletes buckets and decisions older than `now - retention`, then origins nothing refers to. `rule_hits` stay.
+    /// Deletes flow and file buckets and decisions older than `now - retention`, then origins nothing refers to. `rule_hits` stay.
     public func prune(now: Date) throws {
         try connection.withLock { db in
             let cutoff = try unixSeconds(now) - db.retention
@@ -146,12 +212,15 @@ public final class HistoryStore: Sendable {
             try db.transaction {
                 try db.run("DELETE FROM flow_buckets WHERE minute <= ?1 AND last_seen < ?2", [.int(cutoffMinute), .real(cutoff)])
                 db.bucketRows -= db.changes
+                try db.run("DELETE FROM file_buckets WHERE minute <= ?1 AND last_seen < ?2", [.int(cutoffMinute), .real(cutoff)])
+                db.fileBucketRows -= db.changes
                 try db.run("DELETE FROM decisions WHERE at < ?1", [.real(cutoff)])
                 db.decisionRows -= db.changes
                 try db.run(
                     """
                     DELETE FROM origins
                     WHERE id NOT IN (SELECT origin_id FROM flow_buckets) AND id NOT IN (SELECT origin_id FROM decisions)
+                        AND id NOT IN (SELECT origin_id FROM file_buckets)
                     """)
             }
         }
@@ -182,6 +251,10 @@ private final class Connection {
             bytes_out INTEGER NOT NULL, bytes_in INTEGER NOT NULL, allowed INTEGER NOT NULL, blocked INTEGER NOT NULL,
             would_block INTEGER NOT NULL, first_seen REAL NOT NULL, last_seen REAL NOT NULL,
             PRIMARY KEY(minute, origin_id, endpoint, port, transport, direction));
+        CREATE TABLE file_buckets(
+            minute INTEGER NOT NULL, origin_id INTEGER NOT NULL, path TEXT NOT NULL, op TEXT NOT NULL,
+            count INTEGER NOT NULL, would_block INTEGER NOT NULL, first_seen REAL NOT NULL, last_seen REAL NOT NULL,
+            PRIMARY KEY(minute, origin_id, path, op));
         CREATE TABLE decisions(
             id INTEGER PRIMARY KEY, at REAL NOT NULL, origin_id INTEGER NOT NULL, endpoint TEXT NOT NULL,
             port INTEGER NOT NULL, transport TEXT NOT NULL, direction TEXT NOT NULL, kind TEXT NOT NULL,
@@ -196,6 +269,7 @@ private final class Connection {
     var retention: TimeInterval = 0
     // Kept in memory so the caps need no count(*) scan per record; restored when a transaction rolls back.
     var bucketRows: Int64 = 0
+    var fileBucketRows: Int64 = 0
     var decisionRows: Int64 = 0
 
     private init(_ sql: SQLiteConnection) { self.sql = sql }
@@ -203,9 +277,10 @@ private final class Connection {
     var changes: Int64 { sql.changes }
 
     static func open(_ url: URL) throws -> Connection {
-        let connection = Connection(try SQLiteConnection.open(url, schema: schema, version: 1, synchronous: .normal))
+        let connection = Connection(try SQLiteConnection.open(url, schema: schema, version: 2, synchronous: .normal))
         do {
             connection.bucketRows = try connection.scalar("SELECT count(*) FROM flow_buckets")
+            connection.fileBucketRows = try connection.scalar("SELECT count(*) FROM file_buckets")
             connection.decisionRows = try connection.scalar("SELECT count(*) FROM decisions")
         } catch let error as SQLiteError where error.isCorruption {
             throw SQLiteError.unusable
@@ -214,9 +289,9 @@ private final class Connection {
     }
 
     func transaction(_ body: () throws -> Void) throws {
-        let counts = (bucketRows, decisionRows)
+        let counts = (bucketRows, fileBucketRows, decisionRows)
         try sql.transaction(onRollback: { error in
-            (bucketRows, decisionRows) = counts
+            (bucketRows, fileBucketRows, decisionRows) = counts
             if let failure = error as? SQLiteError, failure.isCorruption {
                 daemonLog.error("history database is corrupt; it will be moved aside on the next start")
             }
@@ -295,6 +370,49 @@ private final class Connection {
         ).isEmpty
     }
 
+    /// Adds `row` to the bucket of its `lastSeen` minute. A path beyond `keyLimit` named paths of its origin and
+    /// minute, or one already folded, goes to the origin's `(other)` path with the same op, which uses no quota.
+    func addFileBucket(_ row: FileRow, originID: Int64, keyLimit: Int64) throws {
+        let first = try unixSeconds(row.stats.firstSeen)
+        let last = try unixSeconds(row.stats.lastSeen)
+        let minute = try unixMinute(last)
+        let other = row.key.folded.path
+        var key = row.key.isFolded ? row.key.folded : row.key
+        var exists = try fileBucketExists(minute, originID, key)
+        if !exists, !key.isFolded,
+           try scalar(
+               "SELECT count(*) FROM file_buckets WHERE minute = ?1 AND origin_id = ?2 AND path <> ?3",
+               [.int(minute), .int(originID), .text(other)]) >= keyLimit {
+            key = key.folded
+            exists = try fileBucketExists(minute, originID, key)
+        }
+        try run(
+            """
+            INSERT INTO file_buckets(minute, origin_id, path, op, count, would_block, first_seen, last_seen)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(minute, origin_id, path, op) DO UPDATE SET
+                count = CASE WHEN count > 9223372036854775807 - excluded.count
+                        THEN 9223372036854775807 ELSE count + excluded.count END,
+                would_block = CASE WHEN would_block > 9223372036854775807 - excluded.would_block
+                              THEN 9223372036854775807 ELSE would_block + excluded.would_block END,
+                first_seen = min(first_seen, excluded.first_seen),
+                last_seen = max(last_seen, excluded.last_seen)
+            """,
+            [
+                .int(minute), .int(originID), .text(key.path), .text(key.op.rawValue),
+                .int(Int64(clamping: row.stats.count)), .int(Int64(clamping: row.stats.wouldBlock)), .real(first),
+                .real(last),
+            ])
+        if !exists { fileBucketRows += 1 }
+    }
+
+    private func fileBucketExists(_ minute: Int64, _ originID: Int64, _ key: FileKey) throws -> Bool {
+        try !query(
+            "SELECT 1 FROM file_buckets WHERE minute = ?1 AND origin_id = ?2 AND path = ?3 AND op = ?4",
+            [.int(minute), .int(originID), .text(key.path), .text(key.op.rawValue)], { $0.int(0) }
+        ).isEmpty
+    }
+
     func addDecision(_ decision: DecisionEvent, originID: Int64) throws {
         let key = decision.key
         try run(
@@ -339,6 +457,18 @@ private final class Connection {
         while bucketRows > limit, let minute = try query("SELECT min(minute) FROM flow_buckets", [], { $0.int(0) }).first {
             try run("DELETE FROM flow_buckets WHERE minute = ?1", [.int(minute)])
             bucketRows -= changes
+            if Double(minute) * 60 + 60 > windowStart { cutIntoWindow = true }
+        }
+        return cutIntoWindow
+    }
+
+    /// `capBuckets` for file buckets, with its own limit and counter; flow buckets are never touched.
+    func capFileBuckets(_ limit: Int64, windowStart: Double) throws -> Bool {
+        var cutIntoWindow = false
+        while fileBucketRows > limit,
+              let minute = try query("SELECT min(minute) FROM file_buckets", [], { $0.int(0) }).first {
+            try run("DELETE FROM file_buckets WHERE minute = ?1", [.int(minute)])
+            fileBucketRows -= changes
             if Double(minute) * 60 + 60 > windowStart { cutIntoWindow = true }
         }
         return cutIntoWindow

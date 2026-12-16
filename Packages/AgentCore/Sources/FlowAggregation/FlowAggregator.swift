@@ -1,6 +1,71 @@
 import Foundation
 import PolicyEngine
 
+public protocol AggregationKey: Codable, Hashable, Sendable {
+    var origin: FlowOrigin { get }
+    var isFolded: Bool { get }
+    /// The origin's catch-all key that takes the keys past the per-origin limit.
+    var folded: Self { get }
+}
+
+public protocol AggregationStats: Codable, Equatable, Sendable {
+    var lastSeen: Date { get }
+    mutating func merge(_ other: Self)
+}
+
+/// Stats per key with a per-origin limit on named keys, past which keys fold into the origin's folded key, and a
+/// global limit, past which the least recently seen key is evicted.
+public struct KeyTable<Key: AggregationKey, Stats: AggregationStats>: Sendable {
+    public let perOriginLimit: Int
+    public let globalLimit: Int
+    public private(set) var stats: [Key: Stats] = [:]
+    private var namedKeysPerOrigin: [FlowOrigin: Int] = [:]
+
+    public init(perOriginLimit: Int, globalLimit: Int) {
+        self.perOriginLimit = perOriginLimit
+        self.globalLimit = globalLimit
+    }
+
+    /// Returns the key the stats landed in, which differs from `key` when folded.
+    @discardableResult
+    public mutating func add(_ delta: Stats, to key: Key) -> Key {
+        var slot = key.isFolded ? key.folded : key
+        if stats[slot] == nil, !slot.isFolded, namedKeysPerOrigin[slot.origin, default: 0] >= perOriginLimit {
+            slot = slot.folded
+        }
+        if stats[slot] != nil {
+            stats[slot]?.merge(delta)
+            return slot
+        }
+        stats[slot] = delta
+        if !slot.isFolded { namedKeysPerOrigin[slot.origin, default: 0] += 1 }
+        while stats.count > globalLimit, let oldest = leastRecentlySeen() {
+            remove(oldest)
+        }
+        return slot
+    }
+
+    /// Returns every row and empties the table.
+    public mutating func drain() -> [AggregatedRow<Key, Stats>] {
+        let rows = stats.map { AggregatedRow(key: $0.key, stats: $0.value) }
+        self = KeyTable(perOriginLimit: perOriginLimit, globalLimit: globalLimit)
+        return rows
+    }
+
+    // Scans values only; copying every key during the scan costs several times more.
+    private func leastRecentlySeen() -> Key? {
+        let values = stats.values
+        guard let index = values.indices.min(by: { values[$0].lastSeen < values[$1].lastSeen }) else { return nil }
+        return stats.keys[index]
+    }
+
+    private mutating func remove(_ key: Key) {
+        stats[key] = nil
+        guard !key.isFolded, let count = namedKeysPerOrigin[key.origin] else { return }
+        namedKeysPerOrigin[key.origin] = count > 1 ? count - 1 : nil
+    }
+}
+
 /// Extension side: tracks open flows and accumulates pending deltas until `drain`. Daemon side: `merge` folds deltas
 /// into `entries`. Both key tables apply the same per-origin and global caps.
 public struct FlowAggregator: Sendable {
@@ -11,51 +76,8 @@ public struct FlowAggregator: Sendable {
         var baseOut: UInt64 = 0
     }
 
-    private struct KeyTable: Sendable {
-        let perOriginLimit: Int
-        let globalLimit: Int
-        private(set) var stats: [FlowKey: FlowStats] = [:]
-        private var namedKeysPerOrigin: [FlowOrigin: Int] = [:]
-
-        init(perOriginLimit: Int, globalLimit: Int) {
-            self.perOriginLimit = perOriginLimit
-            self.globalLimit = globalLimit
-        }
-
-        @discardableResult
-        mutating func add(_ delta: FlowStats, to key: FlowKey) -> FlowKey {
-            var slot = key.isFolded ? key.folded : key
-            if stats[slot] == nil, !slot.isFolded, namedKeysPerOrigin[slot.origin, default: 0] >= perOriginLimit {
-                slot = slot.folded
-            }
-            if stats[slot] != nil {
-                stats[slot]?.merge(delta)
-                return slot
-            }
-            stats[slot] = delta
-            if !slot.isFolded { namedKeysPerOrigin[slot.origin, default: 0] += 1 }
-            while stats.count > globalLimit, let oldest = leastRecentlySeen() {
-                remove(oldest)
-            }
-            return slot
-        }
-
-        // Scans values only; copying every key during the scan costs several times more.
-        private func leastRecentlySeen() -> FlowKey? {
-            let values = stats.values
-            guard let index = values.indices.min(by: { values[$0].lastSeen < values[$1].lastSeen }) else { return nil }
-            return stats.keys[index]
-        }
-
-        private mutating func remove(_ key: FlowKey) {
-            stats[key] = nil
-            guard !key.isFolded, let count = namedKeysPerOrigin[key.origin] else { return }
-            namedKeysPerOrigin[key.origin] = count > 1 ? count - 1 : nil
-        }
-    }
-
-    private var pending: KeyTable
-    private var live: KeyTable
+    private var pending: KeyTable<FlowKey, FlowStats>
+    private var live: KeyTable<FlowKey, FlowStats>
     private var openFlows: [UUID: OpenFlow] = [:]
     private let openFlowLimit: Int
     private var nextSequence: UInt64 = 0
@@ -70,6 +92,9 @@ public struct FlowAggregator: Sendable {
     }
 
     public var entries: [FlowKey: FlowStats] { live.stats }
+
+    /// The daemon-side table, so a live table can start from this aggregator's limits and entries.
+    public var liveTable: KeyTable<FlowKey, FlowStats> { live }
 
     public mutating func flowOpened(id: UUID, key: FlowKey, outcome: FlowOutcome, at: Date) {
         guard openFlows[id] == nil else { return }
@@ -107,9 +132,7 @@ public struct FlowAggregator: Sendable {
     }
 
     public mutating func drain() -> [FlowDelta] {
-        let deltas = pending.stats.map { FlowDelta(key: $0.key, stats: $0.value) }
-        pending = KeyTable(perOriginLimit: pending.perOriginLimit, globalLimit: pending.globalLimit)
-        return deltas
+        pending.drain()
     }
 
     /// Totals are cumulative per flow; a total below the flow's highest so far adds nothing and keeps that baseline.

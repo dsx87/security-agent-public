@@ -15,4 +15,14 @@ public enum OutcomeFilter: CaseIterable, Sendable {
         case .wouldBlock: stats.wouldBlockFlows > 0
         }
     }
+
+    /// File rules are audit-only, so no file row is ever blocked.
+    public func matches(_ stats: FileStats, now: Date) -> Bool {
+        switch self {
+        case .all: true
+        case .active: now.timeIntervalSince(stats.lastSeen) <= Self.activeWindow
+        case .blocked: false
+        case .wouldBlock: stats.wouldBlock > 0
+        }
+    }
 }

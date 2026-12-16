@@ -141,10 +141,6 @@ extension OutcomeFilter {
     }
 }
 
-extension LiveRow: @retroactive Identifiable {
-    public var id: FlowKey { key }
-}
-
 private func bytes(_ count: UInt64) -> String {
     Int64(clamping: count).formatted(.byteCount(style: .file))
 }
