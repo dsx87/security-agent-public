@@ -97,13 +97,6 @@ private func expectNoMatch(
     try expectMatches("/Users/alice/x", ["/Users/alice/x"], home: nil)
 }
 
-@Test func starInsideHomeIsLiteral() throws {
-    try expectMatches("~/x", ["/Users/a*/x"], home: "/Users/a*")
-    try expectNoMatch("~/x", ["/Users/abc/x", "/Users/a/x"], home: "/Users/a*")
-    try expectMatches("~/x", ["/weird/**/x"], home: "/weird/**")
-    try expectNoMatch("~/x", ["/weird/a/b/x", "/weird/x"], home: "/weird/**")
-}
-
 // MARK: - /private aliasing
 
 @Test func privateAliasForTmpVarEtc() throws {

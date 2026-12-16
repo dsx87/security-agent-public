@@ -39,8 +39,6 @@ public struct ESLoggerSupervisor: Sendable {
 
     private let now: @Sendable () -> TimeInterval
     private var stopped = false
-    private var childRunning = false
-    private var started = false
     private var relaunchAt: TimeInterval?
     /// Since the current launch.
     private var lines: UInt64 = 0
@@ -52,8 +50,7 @@ public struct ESLoggerSupervisor: Sendable {
     }
 
     public mutating func start() -> Step {
-        guard !stopped, !started else { return Step(action: .wait) }
-        started = true
+        guard !stopped else { return Step(action: .wait) }
         return Step(action: .launch)
     }
 
@@ -65,14 +62,12 @@ public struct ESLoggerSupervisor: Sendable {
 
     public mutating func launched() -> Step {
         guard !stopped else { return Step(action: .wait) }
-        childRunning = true
         lines = 0
         failed = 0
         return Step(action: .wait)
     }
 
     public mutating func launchFailed() -> Step {
-        childRunning = false
         guard !stopped else { return Step(action: .wait) }
         status.restarts = Self.adding(1, to: status.restarts)
         status.state = .starting
@@ -81,7 +76,6 @@ public struct ESLoggerSupervisor: Sendable {
     }
 
     public mutating func exited(status code: Int32, stderrTail: String) -> Step {
-        childRunning = false
         guard !stopped else { return Step(action: .wait) }
         let lastLine = stderrTail.split(whereSeparator: \.isNewline).last.map {
             String($0.trimmingCharacters(in: .whitespaces).prefix(Self.maxDetailLength))
@@ -100,7 +94,7 @@ public struct ESLoggerSupervisor: Sendable {
 
     /// `lines` counts every line of the batch, including the `failed` ones; overlong lines count in both.
     public mutating func observe(lines batchLines: Int, failed batchFailed: Int) -> Step {
-        guard childRunning, !stopped, batchLines > 0 else { return Step(action: .wait) }
+        guard !stopped, batchLines > 0 else { return Step(action: .wait) }
         let firstLine = lines == 0
         lines = Self.adding(UInt64(batchLines), to: lines)
         failed = Self.adding(UInt64(max(0, batchFailed)), to: failed)

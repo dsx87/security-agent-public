@@ -45,27 +45,20 @@ public enum UserDirectory {
         return home
     }
 
+    /// A passwd entry larger than the buffer gives a nil home, so `~` patterns don't match it (audit only).
     private static func lookUp(uid: UInt32) -> String? {
-        var size = sysconf(_SC_GETPW_R_SIZE_MAX)
-        if size <= 0 { size = 4096 }
-        while size <= 1 << 20 {
-            var entry = passwd()
-            var result: UnsafeMutablePointer<passwd>?
-            var buffer = [CChar](repeating: 0, count: size)
-            // `pw_dir` points into `buffer`, so it is read inside the closure that keeps `buffer` alive.
-            let (status, home) = buffer.withUnsafeMutableBufferPointer { buffer -> (Int32, String?) in
-                let status = getpwuid_r(uid, &entry, buffer.baseAddress, buffer.count, &result)
-                guard status == 0, result != nil, let dir = entry.pw_dir else { return (status, nil) }
-                return (status, String(cString: dir))
-            }
-            if status == ERANGE {
-                size *= 2
-                continue
-            }
-            guard let home, !home.isEmpty else { return nil }
-            return home
+        var entry = passwd()
+        var result: UnsafeMutablePointer<passwd>?
+        var buffer = [CChar](repeating: 0, count: 16 * 1024)
+        // `pw_dir` points into `buffer`, so it is read inside the closure that keeps `buffer` alive.
+        let home = buffer.withUnsafeMutableBufferPointer { buffer -> String? in
+            guard getpwuid_r(uid, &entry, buffer.baseAddress, buffer.count, &result) == 0, result != nil,
+                  let dir = entry.pw_dir
+            else { return nil }
+            return String(cString: dir)
         }
-        return nil
+        guard let home, !home.isEmpty else { return nil }
+        return home
     }
 }
 

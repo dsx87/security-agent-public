@@ -26,7 +26,7 @@ private func fileEvent(
 ) -> FileEvent {
     FileEvent(
         process: process, parent: parent, identity: identity, op: execTarget == nil ? op : .exec,
-        paths: ["/tmp/x"], at: lineageStart, execTarget: execTarget.map { ExecTarget(process: $0.0, identity: $0.1) },
+        paths: ["/tmp/x"], execTarget: execTarget.map { ExecTarget(process: $0.0, identity: $0.1) },
         processStart: start)
 }
 

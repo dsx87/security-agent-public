@@ -6,12 +6,10 @@ import PolicyEngine
 import PolicyModel
 import Testing
 
-// Expectations come from the plan's "Pipeline order" and "Launched by" rules, written out per scenario. Every event's
-// `at` differs from `now`, so a pipeline that stamps rows with the event time shows up everywhere.
+// Expectations come from the plan's "Pipeline order" and "Launched by" rules, written out per scenario.
 
 private let ownPID: Int32 = 4_242
 private let now = ts(1_000)
-private let eventTime = ts(5)
 private let processStart = Date(timeIntervalSinceReferenceDate: 800_000_000)
 
 private func pk(_ pid: Int32, _ pidversion: UInt32 = 1) -> ProcKey { ProcKey(pid: pid, pidversion: pidversion) }
@@ -27,7 +25,7 @@ private func event(
     execTarget: (ProcKey, ProcessIdentity)? = nil, version: UInt32 = 1
 ) -> FileEvent {
     FileEvent(
-        process: pk(pid, version), parent: pk(parent), identity: identity, op: op, paths: paths, at: eventTime,
+        process: pk(pid, version), parent: pk(parent), identity: identity, op: op, paths: paths,
         execTarget: execTarget.map { ExecTarget(process: $0.0, identity: $0.1) }, processStart: processStart)
 }
 

@@ -159,7 +159,6 @@ private func expectation(for root: [String: Any]) -> Expected? {
     #expect(event.identity == parsecd)
     #expect(event.process == ProcKey(pid: 430, pidversion: 1067))
     #expect(event.parent == ProcKey(pid: 1, pidversion: 7))
-    #expect(at(event.at, 1_797_436_483.394_492_857))
     #expect(at(event.processStart, 1_797_436_352.435_967))
     #expect(event.execTarget == nil)
 }
@@ -192,7 +191,6 @@ func openIsReadOnlyWhenFreadIsSet(flags: Int, read: Bool) throws {
         "com.apple.nsurlsessiond", cdhash: "cd247562d1707b12349731504ed2b4960c3567e6", platform: true,
         path: "/usr/libexec/nsurlsessiond", uid: 501))
     #expect(event.process == ProcKey(pid: 358, pidversion: 859))
-    #expect(at(event.at, 1_797_436_500.907_297_834))
     #expect(at(event.processStart, 1_797_436_349.698_393))
 }
 
@@ -251,7 +249,6 @@ func openIsReadOnlyWhenFreadIsSet(flags: Int, read: Bool) throws {
         "/Users/admin/Library/Preferences/com.apple.xpc.activity2.plist",
     ])
     #expect(existing.identity.signingID == "com.apple.cfprefsd")
-    #expect(at(existing.at, 1_797_436_486.804_031_385))
 
     let newPath = try #require(try fixtureEvent("rename_new_path.json"))
     #expect(newPath.op == .rename)
@@ -260,7 +257,6 @@ func openIsReadOnlyWhenFreadIsSet(flags: Int, read: Bool) throws {
         "/Users/admin/Library/Group Containers/group.com.apple.tips/Library/Caches/JSON/content/documents",
     ])
     #expect(newPath.process == ProcKey(pid: 878, pidversion: 2284))
-    #expect(at(newPath.at, 1_797_436_536.458_750_409))
     #expect(at(newPath.processStart, 1_797_436_535.778_247))
 }
 
@@ -272,7 +268,6 @@ func openIsReadOnlyWhenFreadIsSet(flags: Int, read: Bool) throws {
     #expect(event.identity == bashCaller)
     #expect(event.process == ProcKey(pid: 822, pidversion: 2143))
     #expect(event.paths == ["/usr/bin/touch"])
-    #expect(at(event.at, 1_797_436_487.104_537_975))
 }
 
 @Test func execCarriesTargetAndParent() throws {
@@ -398,11 +393,9 @@ private func openRead(_ edit: (inout [String: Any]) -> Void) throws -> Data {
 
 @Test func timestampsKeepSubSecondPrecision() throws {
     let data = try openRead {
-        setJSON(&$0, ["time"], to: "2026-12-16T15:54:43.000001Z")
         setJSON(&$0, ["process", "start_time"], to: "2026-12-16T15:52:32.999999Z")
     }
     let event = try #require(decodedEvent(data))
-    #expect(at(event.at, 1_797_436_483.000_001))
     #expect(at(event.processStart, 1_797_436_352.999_999))
 }
 
@@ -460,7 +453,7 @@ private let requiredPaths: [(fixture: String, path: String)] = {
     let common = [
         "process.audit_token", "process.audit_token.pid", "process.audit_token.pidversion", "process.audit_token.euid",
         "process.parent_audit_token", "process.parent_audit_token.pid", "process.parent_audit_token.pidversion",
-        "process.executable", "process.executable.path", "process.start_time", "time",
+        "process.executable", "process.executable.path", "process.start_time",
     ]
     var cases = common.map { (fixture: "open_read.json", path: $0) }
     cases += [
@@ -501,12 +494,8 @@ func missingRequiredFieldFails(fixture: String, path: String) throws {
     (fixture: "open_read.json", path: "event.open.fflag", literal: "\"1\""),
     (fixture: "open_read.json", path: "event.open.file.path", literal: "5"),
     (fixture: "open_read.json", path: "event.open.file.path", literal: "{}"),
-    (fixture: "open_read.json", path: "time", literal: "1797436483"),
     (fixture: "open_read.json", path: "process.start_time", literal: "1797436352"),
     (fixture: "close_modified.json", path: "event.close.modified", literal: "\"yes\""),
-    (fixture: "open_read.json", path: "time", literal: "\"yesterday\""),
-    (fixture: "open_read.json", path: "time", literal: "\"2026-13-45T25:61:61.1Z\""),
-    (fixture: "open_read.json", path: "time", literal: "\"2026-12-16T15:54:43.394492857\""),
     (fixture: "open_read.json", path: "process.start_time", literal: "\"\""),
 ])
 func wrongTypeOrMalformedRequiredFieldFails(fixture: String, path: String, literal: String) throws {

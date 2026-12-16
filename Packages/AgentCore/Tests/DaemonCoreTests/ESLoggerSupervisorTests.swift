@@ -60,12 +60,6 @@ private func isLaunch(_ action: ESLoggerSupervisor.Action) -> Bool { action == .
     #expect(rig.status == ActivityStatus(state: .starting, detail: nil, restarts: 0, decodeFailures: 0))
 }
 
-@Test func startTwiceLaunchesOnce() {
-    var rig = Rig()
-    _ = rig.supervisor.start()
-    #expect(rig.supervisor.start().action == .wait)
-}
-
 @Test func relaunchAfterTenSeconds() {
     var rig = Rig()
     rig.startAndLaunch()
@@ -313,19 +307,6 @@ private func isLaunch(_ action: ESLoggerSupervisor.Action) -> Bool { action == .
     #expect(rig.supervisor.exited(status: 15, stderrTail: "").fullDiskAccess == nil, "the child ends because of the stop")
     #expect(rig.supervisor.exited(status: 15, stderrTail: notPermitted).fullDiskAccess == nil)
     #expect(rig.supervisor.observe(lines: 5, failed: 0).fullDiskAccess == nil)
-}
-
-@Test func linesBeforeALaunchOrAfterAnExitChangeNothing() {
-    var rig = Rig()
-    _ = rig.supervisor.start()
-    #expect(rig.line(10, failed: 3) == ESLoggerSupervisor.Step(action: .wait), "no child yet")
-    #expect(rig.status == ActivityStatus(state: .starting, detail: nil, restarts: 0, decodeFailures: 0))
-    _ = rig.supervisor.launched()
-    _ = rig.line()
-    _ = rig.supervisor.exited(status: 1, stderrTail: "")
-    let before = rig.status
-    #expect(rig.line(10, failed: 3) == ESLoggerSupervisor.Step(action: .wait), "a late batch from a dead child")
-    #expect(rig.status == before)
 }
 
 // MARK: - Running, starting, degraded

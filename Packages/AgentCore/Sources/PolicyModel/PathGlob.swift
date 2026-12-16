@@ -6,7 +6,6 @@ public struct PathGlob: Sendable {
     private enum Segment: Sendable {
         case anyComponents
         case glob([Character])
-        case literal([Character])
     }
 
     private let startsAtHome: Bool
@@ -27,7 +26,8 @@ public struct PathGlob: Sendable {
         var pattern = segments
         if startsAtHome {
             guard let home else { return false }
-            pattern = Self.components(home).map { .literal(Array($0)) } + pattern
+            // A `*` in the home path is not supported: it acts as a wildcard.
+            pattern = Self.components(home).map { .glob(Array($0)) } + pattern
         }
         let parts = Self.components(path).map { Array($0) }
         if Self.matches(pattern[...], parts[...]) { return true }
@@ -44,7 +44,6 @@ public struct PathGlob: Sendable {
         switch segment {
         case .anyComponents: return false
         case .glob(let chars): name = chars
-        case .literal(let chars): name = chars
         }
         return name == Array("tmp") || name == Array("var") || name == Array("etc")
     }
@@ -63,8 +62,6 @@ public struct PathGlob: Sendable {
                 for j in stride(from: count - 1, through: 0, by: -1) { current[j] = next[j] || current[j + 1] }
             case .glob(let chars):
                 for j in 0..<count where next[j + 1] { current[j] = componentMatches(chars, path[j]) }
-            case .literal(let chars):
-                for j in 0..<count where next[j + 1] { current[j] = chars == path[j] }
             }
             next = current
         }

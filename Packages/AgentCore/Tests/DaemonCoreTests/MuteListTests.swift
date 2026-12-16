@@ -13,7 +13,7 @@ private func process(_ signingID: String?, platform: Bool) -> ProcessIdentity {
 private func event(_ identity: ProcessIdentity, op: FileOp = .read, _ paths: [String]) -> FileEvent {
     FileEvent(
         process: ProcKey(pid: 100, pidversion: 1), parent: ProcKey(pid: 1, pidversion: 1), identity: identity, op: op,
-        paths: paths, at: Date(timeIntervalSince1970: 1_800_000_000), execTarget: nil,
+        paths: paths, execTarget: nil,
         processStart: Date(timeIntervalSince1970: 1_799_999_000))
 }
 

@@ -32,12 +32,11 @@ public struct FileEvent: Equatable, Sendable {
     public var op: FileOp
     /// `[source, destination]` for `rename`; the target's executable for `exec`.
     public var paths: [String]
-    public var at: Date
     public var execTarget: ExecTarget?
     public var processStart: Date
 
     public init(
-        process: ProcKey, parent: ProcKey, identity: ProcessIdentity, op: FileOp, paths: [String], at: Date,
+        process: ProcKey, parent: ProcKey, identity: ProcessIdentity, op: FileOp, paths: [String],
         execTarget: ExecTarget?, processStart: Date
     ) {
         self.process = process
@@ -45,7 +44,6 @@ public struct FileEvent: Equatable, Sendable {
         self.identity = identity
         self.op = op
         self.paths = paths
-        self.at = at
         self.execTarget = execTarget
         self.processStart = processStart
     }
@@ -71,7 +69,7 @@ public enum ESLoggerDecoder {
 private struct Envelope: Decodable {
     let event: FileEvent?
 
-    private enum Keys: String, CodingKey { case event, process, time }
+    private enum Keys: String, CodingKey { case event, process }
     private enum Kind: String, CodingKey { case open, close, create, unlink, rename, exec }
 
     init(from decoder: any Decoder) throws {
@@ -103,9 +101,8 @@ private struct Envelope: Decodable {
             return
         }
         let process = try line.decode(ProcessRecord.self, forKey: .process)
-        let at = try ISO8601Time.date(line.decode(String.self, forKey: .time), in: line, key: .time)
         event = FileEvent(
-            process: process.key, parent: process.parentKey, identity: process.identity, op: op, paths: paths, at: at,
+            process: process.key, parent: process.parentKey, identity: process.identity, op: op, paths: paths,
             execTarget: target.map { ExecTarget(process: $0.key, identity: $0.identity) },
             processStart: process.start)
     }
