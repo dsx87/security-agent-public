@@ -459,8 +459,13 @@ CPU check (sa-dev):
 - Seeded file rule (`touch`, `rm`; `~/Documents/**` write create delete): `file_buckets` would-block 1 for create and delete of `~/Documents/x`; `rule_hits` `docs-write-delete` would-block 2.
 - Revoke: the result is in the facts above, with one `fullDiskAccessLost`.
 - CPU: daemon average 7.1 %, eslogger average 8.9 %, sum 16.0 % of one core (under 30 %). Peaks about 56 % and 71 %. About 930 events/s. `open` is kept.
-- Not run: standard user vs All users (needs a second VM user and GUI typing, which drops keys in the Tart window); Claude Code launched-by (Claude Code is not installed in the VM); Monitor search for the launcher (typing is unreliable; rows were checked by selection).
-- Not recorded: step 1 (shield warning before the grant); `mv` and `cat` rows; Safari rows; the same commands in Terminal showing no launcher; the Policies window counts.
+- Search: "spiketool" (1 h) lists bash, rm, sh, spiketool, touch and zsh. `touch` rows run by the spike tool show it as launcher; the same `touch` run over SSH shows "—".
+- Policies window: the seeded rule shows would-have-blocked 8, enforced 0 (Audit).
+- Safari (wikipedia.org): the Safari process and WebKit.Networking each have network and file rows under one origin.
+- Not run: standard user vs All users (needs a second VM user); Claude Code launched-by (Claude Code is not installed in the VM).
+- Not recorded: step 1 (shield warning before the grant); `mv` and `cat` rows.
+- Found: after an in-place filter upgrade (no reboot), the new extension's Mach service is not registered in launchd. The daemon logs `extension register failed: Couldn't communicate with a helper application` every 30 s and records no flows until a reboot. The filter keeps enforcing. Not caused by M3A.
+- Tart GUI: menu-item clicks don't land (open the menu, then use the arrow keys and Return); typed text arrives as "a" (send one key press per letter).
 
 ## Known limits (M3 Part A)
 
