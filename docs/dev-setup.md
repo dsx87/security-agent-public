@@ -462,7 +462,8 @@ CPU check (sa-dev):
 - Search: "spiketool" (1 h) lists bash, rm, sh, spiketool, touch and zsh. `touch` rows run by the spike tool show it as launcher; the same `touch` run over SSH shows "—".
 - Policies window: the seeded rule shows would-have-blocked 8, enforced 0 (Audit).
 - Safari (wikipedia.org): the Safari process and WebKit.Networking each have network and file rows under one origin.
-- Not run: standard user vs All users (needs a second VM user); Claude Code launched-by (Claude Code is not installed in the VM).
+- Standard user `tester`: Monitor shows only tester's file rows. **All users** opens the admin prompt; after it, each app is listed once per user and admin's `~/Documents` rows show. The prompt text still says "network activity".
+- Not run: Claude Code launched-by (Claude Code is not installed in the VM).
 - Not recorded: step 1 (shield warning before the grant); `mv` and `cat` rows.
 - Found: after an in-place filter upgrade (no reboot), the new extension's Mach service is not registered in launchd. The daemon logs `extension register failed: Couldn't communicate with a helper application` every 30 s and records no flows until a reboot. The filter keeps enforcing. Not caused by M3A.
 - Tart GUI: menu-item clicks don't land (open the menu, then use the arrow keys and Return); typed text arrives as "a" (send one key press per letter).
