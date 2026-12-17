@@ -22,6 +22,23 @@ public struct AgentIdentifiers: Sendable, Equatable {
     public var daemonMachService: String { prefix + ".daemon.xpc" }
     public var filter: String { prefix + ".filter" }
     public var filterMachService: String { teamID + "." + prefix + ".filter.xpc" }
+    /// The filter extension's Info.plist inside the app bundle that `daemonExecutable`
+    /// (`<App>.app/Contents/MacOS/<daemon>`) runs from.
+    public func filterInfoPlistURL(daemonExecutable: URL) -> URL {
+        daemonExecutable.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Library/SystemExtensions/\(filter).systemextension/Contents/Info.plist")
+    }
+
+    /// The filter's `NetworkExtension.NEMachServiceName`. It ends with the filter's short and build versions: after an in-place
+    /// upgrade the old filter's job can still hold its name when launchd creates the new job, and a reused name
+    /// leaves the new filter without a Mach endpoint until reboot.
+    public static func filterMachService(inInfo info: [String: Any]?) -> String? {
+        guard let extensionInfo = info?["NetworkExtension"] as? [String: Any],
+              let name = extensionInfo["NEMachServiceName"] as? String, !name.isEmpty
+        else { return nil }
+        return name
+    }
+
     public var modifyRight: String { prefix + ".modify-protection" }
     public var readAllRight: String { prefix + ".read-all-activity" }
 

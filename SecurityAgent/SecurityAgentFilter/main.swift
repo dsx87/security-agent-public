@@ -19,7 +19,8 @@ if let snapshot = SnapshotFile.load(from: FilterDataProvider.snapshotURL) {
 }
 
 if let ids = AgentIdentifiers.fromMainBundle() {
-    let daemonListener = NSXPCListener(machServiceName: ids.filterMachService)
+    let machService = AgentIdentifiers.filterMachService(inInfo: Bundle.main.infoDictionary) ?? ids.filterMachService
+    let daemonListener = NSXPCListener(machServiceName: machService)
     daemonListener.setConnectionCodeSigningRequirement(ids.requirement(forSigningID: ids.daemon))
     daemonListener.delegate = listenerDelegate
     daemonListener.activate()

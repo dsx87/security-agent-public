@@ -77,3 +77,73 @@ private let sample = AgentIdentifiers(teamID: "ABCDE12345", prefix: "com.example
     // The xctest host has no SATeamID / SABundlePrefix in its Info.plist.
     #expect(AgentIdentifiers.fromMainBundle() == nil)
 }
+
+@Test func filterInfoPlistURLPointsInsideTheAppsSystemExtensionsDirectory() {
+    let daemon = URL(fileURLWithPath: "/Applications/A.app/Contents/MacOS/SecurityAgentDaemon")
+    #expect(sample.filterInfoPlistURL(daemonExecutable: daemon).path ==
+        "/Applications/A.app/Contents/Library/SystemExtensions/com.example.sa.filter.systemextension/Contents/Info.plist")
+}
+
+@Test func filterInfoPlistURLFollowsTheDaemonsAppNotAFixedLocation() {
+    let daemon = URL(fileURLWithPath: "/tmp/build dir/Other.app/Contents/MacOS/SecurityAgentDaemon")
+    #expect(sample.filterInfoPlistURL(daemonExecutable: daemon).path ==
+        "/tmp/build dir/Other.app/Contents/Library/SystemExtensions/com.example.sa.filter.systemextension/Contents/Info.plist")
+}
+
+@Test func filterInfoPlistURLUsesThePrefixOfTheInstance() {
+    let daemon = URL(fileURLWithPath: "/X/A.app/Contents/MacOS/SecurityAgentDaemon")
+    let other = AgentIdentifiers(teamID: "ZZZZZ99999", prefix: "org.other.app")
+    #expect(other.filterInfoPlistURL(daemonExecutable: daemon).path ==
+        "/X/A.app/Contents/Library/SystemExtensions/org.other.app.filter.systemextension/Contents/Info.plist")
+}
+
+@Test func filterMachServiceInInfoReturnsTheNetworkExtensionName() {
+    let info: [String: Any] = [
+        "CFBundleIdentifier": "com.example.sa.filter",
+        "NetworkExtension": ["NEMachServiceName": "ABCDE12345.com.example.sa.filter.xpc.42", "Other": 1] as [String: Any],
+    ]
+    #expect(AgentIdentifiers.filterMachService(inInfo: info) == "ABCDE12345.com.example.sa.filter.xpc.42")
+}
+
+@Test func filterMachServiceInInfoIsNilForANilDictionary() {
+    #expect(AgentIdentifiers.filterMachService(inInfo: nil) == nil)
+}
+
+@Test func filterMachServiceInInfoIsNilForAnEmptyDictionary() {
+    #expect(AgentIdentifiers.filterMachService(inInfo: [:]) == nil)
+}
+
+@Test func filterMachServiceInInfoIsNilWhenNetworkExtensionKeyIsMissing() {
+    // The name at the top level must not be picked up.
+    #expect(AgentIdentifiers.filterMachService(inInfo: ["NEMachServiceName": "ABCDE12345.x.xpc"]) == nil)
+}
+
+@Test func filterMachServiceInInfoIsNilWhenNetworkExtensionIsNotADictionary() {
+    #expect(AgentIdentifiers.filterMachService(inInfo: ["NetworkExtension": "ABCDE12345.x.xpc"]) == nil)
+    #expect(AgentIdentifiers.filterMachService(inInfo: ["NetworkExtension": ["NEMachServiceName"]]) == nil)
+}
+
+@Test func filterMachServiceInInfoIsNilWhenTheNameKeyIsMissing() {
+    #expect(AgentIdentifiers.filterMachService(inInfo: ["NetworkExtension": ["NEProviderClasses": [:] as [String: Any]]]) == nil)
+    #expect(AgentIdentifiers.filterMachService(inInfo: ["NetworkExtension": [:] as [String: Any]]) == nil)
+}
+
+@Test func filterMachServiceInInfoIsNilWhenTheNameIsNotAString() {
+    #expect(AgentIdentifiers.filterMachService(inInfo: ["NetworkExtension": ["NEMachServiceName": 42]]) == nil)
+    #expect(AgentIdentifiers.filterMachService(inInfo: ["NetworkExtension": ["NEMachServiceName": ["a"]]]) == nil)
+}
+
+@Test func filterMachServiceInInfoIsNilWhenTheNameIsEmpty() {
+    #expect(AgentIdentifiers.filterMachService(inInfo: ["NetworkExtension": ["NEMachServiceName": ""]]) == nil)
+}
+
+@Test func filterMachServiceInInfoReadsAPropertyListRoundTrip() throws {
+    let plist: [String: Any] = ["NetworkExtension": ["NEMachServiceName": "T.p.filter.xpc.7"] as [String: Any]]
+    let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+    let decoded = try PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any]
+    #expect(AgentIdentifiers.filterMachService(inInfo: decoded) == "T.p.filter.xpc.7")
+}
+
+@Test func baseFilterMachServiceIsUnaffectedByTheInfoPlistLookup() {
+    #expect(sample.filterMachService == "ABCDE12345.com.example.sa.filter.xpc")
+}

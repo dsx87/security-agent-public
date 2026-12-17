@@ -11,7 +11,7 @@
 	<key>NetworkExtension</key>
 	<dict>
 		<key>NEMachServiceName</key>
-		<string>$(DEVELOPMENT_TEAM).$(BUNDLE_ID_PREFIX).filter.xpc</string>
+		<string>$(DEVELOPMENT_TEAM).$(BUNDLE_ID_PREFIX).filter.xpc.$(MARKETING_VERSION).$(CURRENT_PROJECT_VERSION)</string>
 		<key>NEProviderClasses</key>
 		<dict>
 			<key>com.apple.networkextension.filter-data</key>

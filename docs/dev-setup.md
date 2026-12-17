@@ -8,7 +8,7 @@ Identifiers used below: team ID `T` = `FCLYBXX3KC`, bundle prefix `P` = `com.igo
 |---|---|---|
 | Host app | `P` | installs the daemon and the extension |
 | Root daemon | `P.daemon` | launchd label `P.daemon`, Mach service `P.daemon.xpc` |
-| NE extension | `P.filter` | app group `T.P`, Mach service `T.P.filter.xpc` |
+| NE extension | `P.filter` | app group `T.P`, Mach service `T.P.filter.xpc.<short version>.<CFBundleVersion>` |
 
 ## Which loop to use
 
@@ -121,7 +121,13 @@ After editing `project.xcproj` by hand, run `xcrun xcprojformatter --update Secu
 
    Check: `systemextensionsctl list` shows `P.filter` as `[activated enabled]`; `sudo launchctl print system/P.daemon` shows the daemon running.
 
-When an activation replaces an installed extension, the app answers `.replace`. Expected (not yet checked): the system compares bundle versions, so bump `CURRENT_PROJECT_VERSION` when the extension changes.
+When an activation replaces an installed extension, the app answers `.replace`. The system compares bundle versions, so bump `MARKETING_VERSION` or `CURRENT_PROJECT_VERSION` for every shipped build (Debug builds stamp a new CFBundleVersion on each build).
+
+The filter's Mach service name ends with both of its versions (`T.P.filter.xpc.<CFBundleShortVersionString>.<CFBundleVersion>`), since the app replaces the extension when either changes: Release takes them from `$(MARKETING_VERSION)` and `$(CURRENT_PROJECT_VERSION)` in the filter's Info.plist, and the filter's Debug stamp phase writes the stamped CFBundleVersion into `NEMachServiceName` too. The filter listens on the name in its own Info.plist. The daemon reads it on each connect from the filter Info.plist inside the app bundle it runs from, and falls back to `T.P.filter.xpc`.
+
+Why (verified 2026-12-17, sa-dev, macOS 15): on `.replace` the system submits the new filter's launchd job about 0.3 s after stopping the old filter, while the old job still holds its Mach service; launchd kills the old filter 5 s later. With one fixed name the new job got no endpoint (`listener failed to activate: xpc_error=[1: Operation not permitted]`), and the daemon's lookups failed (`No such process`) until reboot. Killing the new filter or turning the filter off and on in System Settings did not restore it. With the versioned name, two in-place upgrades in a row reconnected within 1 s, without a reboot.
+
+Trade-off: while a new extension waits for user approval, a daemon from the new bundle looks up the new name and cannot reach the old filter.
 
 ## Removing the extension
 
@@ -420,7 +426,6 @@ sudo sqlite3 "/Library/Application Support/com.igorpivnyk.SecurityAgent/audit.sq
 Items only a VM can confirm. The results of platform checks 1–6 are in the table above.
 
 - Does notarization accept the Debug build, which embeds `SecurityAgent.debug.dylib`? If not, use a Release build.
-- After activating over an installed extension, does `.replace` upgrade it, with `CURRENT_PROJECT_VERSION` bumped (now 2)?
 - Pre-create the authorization right as `allow`, start the daemon, and check that the right is reset to `authenticate-admin`.
 - Does a flow resumed before its pause verdict is recorded still complete? The paused-map entry is registered before `newFlow` is called.
 - Does a burst of 20+ flows from an uncached app all complete when the extension starts from an older `snapshot.json`? Count flows with a nil endpoint.

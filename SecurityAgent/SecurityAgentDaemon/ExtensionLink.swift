@@ -26,6 +26,7 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
     private var appliedRevision: UInt64?
     private var lastContact: Date?
     private var lastStopReason: String?
+    private var loggedMachServiceFallback = false
 
     private static let maxBackoffSeconds = 30
     private static let historyQueueLimit = 1_000
@@ -160,7 +161,7 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
     private func connect() {
         generation &+= 1
         let current = generation
-        let connection = NSXPCConnection(machServiceName: ids.filterMachService, options: [])
+        let connection = NSXPCConnection(machServiceName: filterMachService(), options: [])
         connection.setCodeSigningRequirement(ids.requirement(forSigningID: ids.filter))
         connection.remoteObjectInterface = XPCInterfaces.filterService()
         connection.exportedInterface = XPCInterfaces.filterEvents()
@@ -255,6 +256,20 @@ final class ExtensionLink: NSObject, FilterEventsProtocol, @unchecked Sendable {
         let delay = backoffSeconds
         backoffSeconds = min(backoffSeconds * 2, Self.maxBackoffSeconds)
         queue.asyncAfter(deadline: .now() + .seconds(delay)) { self.connect() }
+    }
+
+    /// Read on every connect: the app bundle, and with it the filter's versioned name, can be replaced while we run.
+    private func filterMachService() -> String {
+        if let executable = Bundle.main.executableURL,
+           let info = NSDictionary(contentsOf: ids.filterInfoPlistURL(daemonExecutable: executable)) as? [String: Any],
+           let name = AgentIdentifiers.filterMachService(inInfo: info) {
+            return name
+        }
+        if !loggedMachServiceFallback {
+            loggedMachServiceFallback = true
+            daemonLog.error("could not read the filter's Mach service name from its Info.plist; using the base name")
+        }
+        return ids.filterMachService
     }
 
     private func connectionIfCurrent(_ current: UInt64) -> NSXPCConnection? {
