@@ -463,6 +463,10 @@ CPU check (sa-dev):
 - Policies window: the seeded rule shows would-have-blocked 8, enforced 0 (Audit).
 - Safari (wikipedia.org): the Safari process and WebKit.Networking each have network and file rows under one origin.
 - Standard user `tester`: Monitor shows only tester's file rows. **All users** opens the admin prompt; after it, each app is listed once per user and admin's `~/Documents` rows show. The prompt text still says "network activity".
+- `cat` gives a read row, `mv` a rename row on the old and the new path. `touch` and `rm` run from Terminal.app show no launcher.
+- Payload (debug build, 20 000 file rows, 200 origins with three identities each): a full snapshot is 17.9 MB of JSON, 0.28 s to encode and 0.29 s to decode. `recordFiles` holds the history lock 0.25–0.28 s for 20 000 rows. A 1 h history read takes 0.09 s.
+- Row count: after about an hour of light use, sa-dev had 59 919 distinct file keys in the last hour, so the 20 000 row cap is reached in normal use.
+- Step 1 not checked: `sudo tccutil reset SystemPolicyAllFiles com.igorpivnyk.SecurityAgent` removes the entry, but eslogger keeps launching, even after a daemon restart. Only the Settings toggle (entry set to off) makes launches fail.
 - Not run: Claude Code launched-by (Claude Code is not installed in the VM).
 - Not recorded: step 1 (shield warning before the grant); `mv` and `cat` rows.
 - Found: after an in-place filter upgrade (no reboot), the new extension's Mach service is not registered in launchd. The daemon logs `extension register failed: Couldn't communicate with a helper application` every 30 s and records no flows until a reboot. The filter keeps enforcing. Not caused by M3A.
