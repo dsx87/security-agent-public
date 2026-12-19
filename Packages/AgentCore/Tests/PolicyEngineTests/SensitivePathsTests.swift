@@ -108,22 +108,111 @@ private let builtIn = SensitivePaths.builtIn
 }
 
 @Test func builtInOwnersAreExemptOnTheirOwnLocation() {
-    let securityd = origin(program("com.apple.securityd", team: nil, platform: true, path: "/usr/sbin/securityd"))
-    let safari = origin(program("com.apple.Safari", team: nil, platform: true, path: "/Applications/Safari.app"))
     let chrome = origin(
         program("com.google.Chrome", team: "EQHXZ8M8AV", path: "/Applications/Google Chrome.app"))
+    let stranger = origin()
     let keychains = "/Users/alice/Library/Keychains/login.keychain-db"
     let safariData = "/Users/alice/Library/Safari/History.db"
     let chromeData = "/Users/alice/Library/Application Support/Google/Chrome/Default/Cookies"
-    #expect(!isSensitive(builtIn, keychains, by: securityd))
-    #expect(!isSensitive(builtIn, safariData, by: safari))
     #expect(!isSensitive(builtIn, chromeData, by: chrome))
     // Not wanted: an owner's exemption stops at its own location, and strangers are flagged.
-    #expect(isSensitive(builtIn, chromeData, by: safari))
     #expect(isSensitive(builtIn, safariData, by: chrome))
-    #expect(isSensitive(builtIn, keychains, by: safari))
-    #expect(isSensitive(builtIn, keychains, by: origin()))
-    #expect(isSensitive(builtIn, "/Users/alice/.ssh/id_ed25519", by: securityd), "ssh keys have no owner")
+    #expect(isSensitive(builtIn, keychains, by: chrome))
+    #expect(isSensitive(builtIn, "/Users/alice/.ssh/id_ed25519", by: chrome))
+    #expect(isSensitive(builtIn, chromeData, by: stranger))
+    #expect(isSensitive(builtIn, safariData, by: stranger))
+    #expect(isSensitive(builtIn, keychains, by: stranger))
+    #expect(isSensitive(builtIn, "/Users/alice/.ssh/id_ed25519", by: stranger))
+}
+
+// MARK: - System services
+
+private let systemServiceLocations = [
+    "/Users/alice/Library/Keychains/login.keychain-db",
+    "/Users/alice/Library/Safari/History.db",
+    "/Users/alice/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
+    "/Users/alice/Library/Application Support/Google/Chrome/Default/Cookies",
+    "/Users/alice/Library/Application Support/Firefox/Profiles/abc.default/logins.json",
+    "/Users/alice/Library/Application Support/Arc/User Data/Default/Cookies",
+    "/Users/alice/Library/Application Support/BraveSoftware/Brave-Browser/Default/Cookies",
+    "/Users/alice/.ssh/id_ed25519",
+]
+
+private func platformOrigin(_ path: String, app: ProcessIdentity? = nil) -> FlowOrigin {
+    origin(program("com.apple.test", team: nil, platform: true, path: path), app: app)
+}
+
+@Test func platformCommandLineToolsStaySensitiveOnSystemServiceLocations() {
+    for tool in ["/bin/cat", "/usr/bin/security", "/usr/bin/sqlite3", "/usr/bin/python3"] {
+        for path in systemServiceLocations {
+            for op in allOps {
+                #expect(isSensitive(builtIn, path, op, by: platformOrigin(tool)), "\(tool) \(op) \(path)")
+            }
+        }
+    }
+}
+
+@Test func platformSystemServicesAreNotSensitiveOnSystemServiceLocations() {
+    let services = [
+        "/usr/libexec/sshd-session",
+        "/usr/sbin/cfprefsd",
+        "/usr/sbin/securityd",
+        "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking",
+        "/System/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari",
+        "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari",
+        "/Applications/Safari.app/Contents/MacOS/Safari",
+    ]
+    for service in services {
+        for path in systemServiceLocations {
+            for op in allOps {
+                #expect(!isSensitive(builtIn, path, op, by: platformOrigin(service)), "\(service) \(op) \(path)")
+            }
+        }
+    }
+}
+
+@Test func nonPlatformBinariesStaySensitiveWhereverTheyLive() {
+    let paths = ["/usr/libexec/x", "/usr/sbin/x", "/System/Library/CoreServices/x", "/usr/bin/x", "/bin/x", "/tmp/x"]
+    for binary in paths {
+        let who = origin(program("com.apple.securityd", team: nil, platform: false, path: binary))
+        for path in systemServiceLocations {
+            #expect(isSensitive(builtIn, path, .read, by: who), "\(binary) \(path)")
+        }
+    }
+}
+
+@Test func platformEnclosingAppDoesNotExemptANonPlatformProcess() {
+    let safariApp = program("com.apple.Safari", team: nil, platform: true, path: "/Applications/Safari.app")
+    let plugin = program("com.evil.plugin", team: "EVILTEAM01", platform: false, path: "/Applications/Safari.app/x")
+    for path in systemServiceLocations {
+        #expect(isSensitive(builtIn, path, .read, by: origin(plugin, app: safariApp)), "\(path)")
+    }
+}
+
+@Test func platformCommandLineToolInsideAPlatformAppStaysSensitive() {
+    let safariApp = program("com.apple.Safari", team: nil, platform: true, path: "/Applications/Safari.app")
+    #expect(isSensitive(builtIn, "/Users/alice/.ssh/id_ed25519", by: platformOrigin("/usr/bin/security", app: safariApp)))
+}
+
+@Test func platformDaemonIsExemptRegardlessOfItsEnclosingApp() {
+    let thirdParty = program("com.example.host", team: "TEAM000001", path: "/Applications/Host.app")
+    #expect(!isSensitive(builtIn, "/Users/alice/.ssh/id_ed25519", by: platformOrigin("/usr/libexec/sshd-session", app: thirdParty)))
+}
+
+@Test func platformDaemonsAreStillFlaggedOnOtherSensitiveLocations() {
+    let daemon = platformOrigin("/usr/libexec/sshd-session")
+    #expect(isSensitive(builtIn, "/Users/alice/.aws/credentials", .read, by: daemon))
+    #expect(isSensitive(builtIn, "/Users/alice/.zshrc", .write, by: daemon))
+    #expect(isSensitive(builtIn, "/Users/alice/.zshrc", .rename, by: daemon))
+    #expect(isSensitive(builtIn, "/work/.env", .read, by: daemon))
+    #expect(isSensitive(builtIn, "/Users/alice/Library/LaunchAgents/com.evil.plist", .create, by: daemon))
+}
+
+@Test func thirdPartyBrowserOwnerStillNeedsProcessAgreementOnItsProfile() {
+    let chromeApp = program("com.google.Chrome", team: "EQHXZ8M8AV", path: "/Applications/Google Chrome.app")
+    let planted = program("com.evil.x", team: "EVILTEAM01", path: "/Applications/Google Chrome.app/x")
+    let cookies = "/Users/alice/Library/Application Support/Google/Chrome/Default/Cookies"
+    #expect(isSensitive(builtIn, cookies, by: origin(planted, app: chromeApp)))
 }
 
 // MARK: - Patterns and home
