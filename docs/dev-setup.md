@@ -482,7 +482,7 @@ CPU check (sa-dev):
 
 - `fork` and `exit` are not subscribed. Candidate events `truncate`, `link` and `clone` are not seen.
 - Read and write are inferred (see [eslogger facts](#eslogger-facts-verified-2026-12-16-sa-dbgsa-dev-macos-15-sa-26-macos-2662)).
-- Muted activity never counts toward rules.
+- Muted activity never counts toward rules (see the Settings note in [Known limits (M3 Part B)](#known-limits-m3-part-b)).
 - Path matching is case-insensitive.
 - Safari's WebKit processes get their own row.
 - Launched-by is for file rows only. It skips platform binaries (shells, `touch`, `rm`), so a non-platform interpreter shows as the launcher. It stops at ancestors that exited unseen.
@@ -496,6 +496,49 @@ CPU check (sa-dev):
 - Setup step 5 shows "checking" forever if eslogger fails for a non-Full-Disk-Access reason.
 - A second executable in an app's `Contents/MacOS` is attributed to the app on the file side only. The NE side keeps the executable path.
 - Search filters apps, not rows. Searching `claude` shows the `rm` app, whose Files tab lists all its rows, including ones not launched by claude.
+
+## Manual check (M3 Part B)
+
+Run on sa-dev with the M3B build of the daemon and app (see [Build, notarize, copy, activate](#build-notarize-copy-activate)).
+
+1. `Scripts/vm/install.sh --vm sa-dev`, then `Scripts/vm/m1-run.sh --vm sa-dev`. Expected: both phases exit 0.
+2. Noise check: use Safari for 5 minutes, open three Terminal shells, and run `git config --global`, `ssh -V` and `security find-identity`. Expected: the **Sensitive** filter lists no app for Safari's profile or the Keychain. Run on sa-dev, then sa-26. Until it holds, adjust owners and ops, and log each change as a `Ruling:`.
+3. `cat ~/.ssh/id_ed25519` and `echo >> ~/.zshrc` show highlighted rows. Expected: **Sensitive** lists only those apps, the overview counts match, and a new shell (which reads `.zshrc`) adds no count.
+4. One `cat` of 250 files in `~/Documents`, then `cat ~/.ssh/id_ed25519`. Expected: the folded row shows a sensitive count in Live and in 1 h history.
+5. From a `~/Documents/x` write row, **+ Rule from selection** (This folder, write). Expected: an audit rule `~/Documents/**` is saved, the history count shows, then the would-block counts. As a standard user, the rule is written with that user's `~`.
+6. Settings mute list: add `~/Documents/**`. Expected: the admin prompt appears, new `~/Documents` events stop, and the Change log has `editMuteList` with the added entry. Remove it: events resume.
+7. **Mute app** on Terminal's row. Expected: only its file activity is muted.
+8. As a standard user without admin, the mute list cannot be changed. Expected: the denied entry is recorded.
+
+CPU check (sa-dev):
+
+1. Run a clean `swift build -c release` of `Packages/AgentCore` (the VM has Command Line Tools, not Xcode). Sample the CPU of the daemon and eslogger with `ps` once per second.
+2. Pass if the two averages sum to at most 30 % of one core. Above 30 %: log a ruling before changing anything.
+
+### Results
+
+- `m1-run.sh`: pre and post phases exit 0. An in-place upgrade from a pre-M3A-merge build needed a reboot and reopening the app in the console session before the new extension activated.
+- Noise check, round 1: 11 Apple platform daemons read the login Keychain (networkserviceproxy 1 339 events, identityservicesd, accountsd, sharingd, and others), and 14 hit Safari's data (WebKit.Networking, WebKit.GPU, cfprefsd, containermanagerd, cloudd, Safari agents in the App cryptex, and others). Ruling: Keychains, browser profiles and `~/.ssh` are owned by system services, a platform process (its own identity, never via the enclosing app) outside `/bin` and `/usr/bin`. Apple signing-id owners removed.
+- Noise check, round 2 (5 min Safari, 3 shells, `git config --global`, `ssh -V`, `security find-identity`): the only sensitive row is `/usr/bin/security` reading the login keychain. Kept on purpose, since it can be aimed at the keychain. Shells reading `.zshrc` add no count.
+- `cat ~/.ssh/id_ed25519` gives a sensitive read row. `echo >> ~/.zshrc` gives sensitive create and write rows for zsh. A new shell's read is not sensitive.
+- One `cat` of 250 files, then a new `~/.ssh` file: 200 named rows, plus `(other)` with count 57 and sensitive 1 in history.
+- CPU, first run (clean release build of `Packages/AgentCore`, Debug app build): daemon 23.1 % + eslogger 9.9 % = 33.0 %, over 30 %. A sample put `SensitivePaths.isSensitive` at about 89 % of the pipeline. Ruling: `PathGlob.Prepared` and a pre-check, about 7.7× faster per path in a Debug microbenchmark.
+- CPU, re-measure: 9.8 % + 11.4 % = 21.2 % (pass). Peaks 79.9 % (daemon) and 96.1 % (eslogger).
+- Not run (needs the VM GUI): Monitor highlight, column and filter; Live view of the folded row; rule from selection (sheet, history count, would-block counts); Settings mute list with the admin prompt and Change log entry; Mute app; standard-user denial.
+- sa-26 (macOS 26) not run: the app there has no daemon or extension registered and needs the GUI Setup steps.
+
+## Known limits (M3 Part B)
+
+- The sensitive list is built in and not editable (MVP §4). Sensitive is display only: recording, rules and would-block counts are the same with or without it.
+- Browser owners other than Safari are unverified. Chrome, Firefox, Arc and Brave signing and team ids come from vendors' published signatures and are not checked on a VM (`SensitivePaths.swift`).
+- System services are exempt on Keychains, `~/.ssh`, Safari's profile and the other browser profiles. A platform tool outside `/bin` and `/usr/bin` aimed at them (for example `/usr/libexec/PlistBuddy`) is not shown.
+- `~` is the home of the event's user (the process uid). `sudo cat /Users/alice/.ssh/id_ed25519` (root) or another user reading alice's keys is not counted.
+- Owners and app mute entries matched through the enclosing app need the process to agree (platform, or the same team). The app bundle's signature is read without a validity check, so a muted app's helper signed by another team is not muted.
+- Claude Code's own `~/.claude.json` writes show as sensitive.
+- A folded row shows that sensitive activity happened, not which file. LRU eviction at the global caps can drop sensitive rows like any other.
+- A literal `*` in a path acts as a wildcard in a rule from selection, since `PathGlob` has no escape. Rule-from-selection counts are lower bounds.
+- Muting applies to file activity only and never counts toward rules (the Settings note: "Muted file activity is not recorded and never counts toward file rules."). A `**` mute entry mutes all file activity (admin only, audited).
+- Mute and policy edits from two windows are applied in arrival order. The Settings list does not refresh after **Mute app** until the next edit or reopen. A failed **Mute app** error stays until the next load.
 
 ## Known limits
 
