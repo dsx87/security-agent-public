@@ -170,6 +170,7 @@ extension OutcomeFilter {
         case .active: "Active"
         case .blocked: "Blocked"
         case .wouldBlock: "Would block"
+        case .sensitive: "Sensitive"
         }
     }
 }

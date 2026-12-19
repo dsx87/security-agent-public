@@ -876,14 +876,14 @@ private func sibling(_ url: URL, _ suffix: String) -> URL {
     }
 }
 
-@Test func databaseIsWALWithUserVersionTwo() throws {
+@Test func databaseIsWALWithUserVersionThree() throws {
     let dir = try TempDir()
     defer { dir.remove() }
     let url = historyURL(dir)
     let store = try HistoryStore(url: url)
     try store.record(makeReport(hour0), now: ts(hour0))
     #expect(try sqlRows(url, "PRAGMA journal_mode") == [[.text("wal")]])
-    #expect(try sqlInt(url, "PRAGMA user_version") == 2)
+    #expect(try sqlInt(url, "PRAGMA user_version") == 3)
 }
 
 @Test func recordIsCommittedBeforeItReturns() throws {
@@ -957,7 +957,7 @@ private func sibling(_ url: URL, _ suffix: String) -> URL {
     let store = try HistoryStore(url: url)
     try store.record(
         makeReport(hour0, deltas: [delta(flowKey(), flowStats(out: 1, first: hour0, last: hour0))]), now: ts(hour0))
-    #expect(try sqlInt(url, "PRAGMA user_version") == 2)
+    #expect(try sqlInt(url, "PRAGMA user_version") == 3)
     #expect(try store.rows(.day, now: ts(hour0 + 60), for: .admin).count == 1)
 }
 
@@ -966,12 +966,12 @@ private func sibling(_ url: URL, _ suffix: String) -> URL {
     defer { dir.remove() }
     let url = historyURL(dir)
     let old = sibling(url, ".old")
-    try sqlExec(url, "CREATE TABLE marker(x INTEGER); INSERT INTO marker VALUES (42); PRAGMA user_version = 3;")
+    try sqlExec(url, "CREATE TABLE marker(x INTEGER); INSERT INTO marker VALUES (42); PRAGMA user_version = 4;")
     let store = try HistoryStore(url: url)
-    #expect(try sqlInt(old, "PRAGMA user_version") == 3)
+    #expect(try sqlInt(old, "PRAGMA user_version") == 4)
     #expect(try sqlInt(old, "SELECT x FROM marker") == 42, "the old data is kept, not deleted")
     #expect(!exists(sibling(url, ".old-wal")) && !exists(sibling(url, ".old-shm")))
-    #expect(try sqlInt(url, "PRAGMA user_version") == 2)
+    #expect(try sqlInt(url, "PRAGMA user_version") == 3)
     try store.record(
         makeReport(hour0, deltas: [delta(flowKey(), flowStats(out: 1, first: hour0, last: hour0))]), now: ts(hour0))
     #expect(try store.rows(.day, now: ts(hour0 + 60), for: .admin).count == 1)
@@ -992,7 +992,7 @@ private func sibling(_ url: URL, _ suffix: String) -> URL {
     try store.record(
         makeReport(hour0, deltas: [delta(flowKey(), flowStats(out: 3, first: hour0, last: hour0))]), now: ts(hour0))
     #expect(try store.rows(.day, now: ts(hour0 + 60), for: .admin).map(\.stats.bytesOut) == [3])
-    #expect(try sqlInt(url, "PRAGMA user_version") == 2)
+    #expect(try sqlInt(url, "PRAGMA user_version") == 3)
     #expect(mode(url) == 0o600)
 }
 
@@ -1315,7 +1315,7 @@ func currentVersionFileWithADamagedTablePageIsMovedAside(table: String) throws {
     try store.record(
         makeReport(hour0, deltas: [delta(flowKey(), flowStats(out: 3, first: hour0, last: hour0))]), now: ts(hour0))
     #expect(try store.rows(.day, now: ts(hour0 + 60), for: .admin).map(\.stats.bytesOut) == [3])
-    #expect(try sqlInt(url, "PRAGMA user_version") == 2)
+    #expect(try sqlInt(url, "PRAGMA user_version") == 3)
     #expect(mode(url) == 0o600)
 }
 
@@ -1373,11 +1373,11 @@ func currentVersionFileWithADamagedTablePageIsMovedAside(table: String) throws {
 // MARK: - File buckets
 
 private func sendFile(
-    _ store: HistoryStore, _ key: FileKey, count: UInt64 = 1, wouldBlock: UInt64 = 0, at: Double
+    _ store: HistoryStore, _ key: FileKey, count: UInt64 = 1, wouldBlock: UInt64 = 0, sensitive: UInt64 = 0, at: Double
 ) throws {
     try store.recordFiles(
-        [fileRow(key, fileStats(count: count, wouldBlock: wouldBlock, first: at, last: at))], auditCounts: [],
-        now: ts(at))
+        [fileRow(key, FileStats(count: count, wouldBlock: wouldBlock, sensitive: sensitive, firstSeen: ts(at), lastSeen: ts(at)))],
+        auditCounts: [], now: ts(at))
 }
 
 private func fileStatsAt(_ count: UInt64, _ wouldBlock: UInt64 = 0, _ first: Double, _ last: Double? = nil) -> FileStats {
@@ -1393,9 +1393,23 @@ private func fileStatsAt(_ count: UInt64, _ wouldBlock: UInt64 = 0, _ first: Dou
     let store = try HistoryStore(url: url)
     #expect(try sqlInt(old, "PRAGMA user_version") == 1)
     #expect(try sqlInt(old, "SELECT x FROM marker") == 42, "the old data is kept, not deleted")
-    #expect(try sqlInt(url, "PRAGMA user_version") == 2)
+    #expect(try sqlInt(url, "PRAGMA user_version") == 3)
     try sendFile(store, fileKey(), at: hour0)
     #expect(try store.fileRows(.day, now: ts(hour0 + 60), for: .admin).count == 1)
+}
+
+@Test func versionTwoFileIsMovedAside() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let url = historyURL(dir)
+    let old = sibling(url, ".old")
+    try sqlExec(url, "CREATE TABLE marker(x INTEGER); INSERT INTO marker VALUES (42); PRAGMA user_version = 2;")
+    let store = try HistoryStore(url: url)
+    #expect(try sqlInt(old, "PRAGMA user_version") == 2)
+    #expect(try sqlInt(old, "SELECT x FROM marker") == 42, "the old data is kept, not deleted")
+    #expect(try sqlInt(url, "PRAGMA user_version") == 3)
+    try sendFile(store, fileKey(), sensitive: 1, at: hour0)
+    #expect(try store.fileRows(.day, now: ts(hour0 + 60), for: .admin).map(\.stats.sensitive) == [1])
 }
 
 @Test func fileBucketsTableHasTheDocumentedColumns() throws {
@@ -1407,7 +1421,8 @@ private func fileStatsAt(_ count: UInt64, _ wouldBlock: UInt64 = 0, _ first: Dou
     let columns = Set(try sqlRows(url, "SELECT name FROM pragma_table_info('file_buckets')").compactMap { row -> String? in
         if case .text(let name) = row[0] { name } else { nil }
     })
-    #expect(columns == ["minute", "origin_id", "path", "op", "count", "would_block", "first_seen", "last_seen"])
+    #expect(
+        columns == ["minute", "origin_id", "path", "op", "count", "would_block", "first_seen", "last_seen", "sensitive"])
     let primaryKey = try sqlRows(url, "SELECT name FROM pragma_table_info('file_buckets') WHERE pk > 0 ORDER BY pk")
     #expect(primaryKey == [[.text("minute")], [.text("origin_id")], [.text("path")], [.text("op")]])
 }
@@ -1453,6 +1468,79 @@ private func fileStatsAt(_ count: UInt64, _ wouldBlock: UInt64 = 0, _ first: Dou
     #expect(try store.fileRows(.oneHour, now: now, for: .admin).count == 3)
     let recent = try store.fileRows(.fiveMinutes, now: now, for: .admin)
     #expect(fileByKey(recent) == [a: fileStatsAt(4, 1, hour0 + 605)], "only buckets inside the range are merged")
+}
+
+@Test func fileBucketsStoreSensitiveCount() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let url = historyURL(dir)
+    let store = try HistoryStore(url: url)
+    let key = fileKey("/Users/alice/.ssh/id_ed25519")
+    try sendFile(store, key, count: 2, sensitive: 2, at: hour0 + 10)
+    try sendFile(store, key, count: 3, sensitive: 1, at: hour0 + 20)
+    try sendFile(store, key, count: 4, at: hour0 + 70)
+    try sendFile(store, fileKey("/Users/alice/notes"), count: 5, at: hour0 + 80)
+    #expect(try sqlRows(url, "SELECT minute, path, count, sensitive FROM file_buckets ORDER BY minute, path") == [
+        [.int(minute0), .text("/Users/alice/.ssh/id_ed25519"), .int(5), .int(3)],
+        [.int(minute0 + 1), .text("/Users/alice/.ssh/id_ed25519"), .int(4), .int(0)],
+        [.int(minute0 + 1), .text("/Users/alice/notes"), .int(5), .int(0)],
+    ], "the count adds up inside a bucket and stays 0 where nothing was sensitive")
+}
+
+@Test func fileRowsMergeSensitiveCount() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let store = try HistoryStore(url: historyURL(dir))
+    let a = fileKey("/Users/alice/a"), b = fileKey("/Users/alice/b")
+    try sendFile(store, a, count: 1, sensitive: 1, at: hour0 + 5)
+    try sendFile(store, a, count: 2, sensitive: 2, at: hour0 + 65)
+    try sendFile(store, a, count: 4, at: hour0 + 605)
+    try sendFile(store, a, count: 8, sensitive: 8, at: hour0 + 665)
+    try sendFile(store, b, count: 16, at: hour0 + 5)
+    let now = ts(hour0 + 705)
+    let day = fileByKey(try store.fileRows(.day, now: now, for: .admin))
+    #expect(day[a]?.sensitive == 11)
+    #expect(day[a]?.count == 15)
+    #expect(day[b]?.sensitive == 0)
+    let recent = fileByKey(try store.fileRows(.fiveMinutes, now: now, for: .admin))
+    #expect(recent[a]?.sensitive == 8, "only buckets inside the range are merged")
+}
+
+@Test func fileBucketsFoldKeepsSensitiveCount() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let url = historyURL(dir)
+    let store = try HistoryStore(url: historyURL(dir), keysPerOriginMinute: 2)
+    let t = hour0 + 5
+    func path(_ name: String, _ op: FileOp = .read) -> FileKey { fileKey("/Users/alice/\(name)", op: op) }
+    try sendFile(store, path("a1"), count: 1, sensitive: 1, at: t)
+    try sendFile(store, path("a2"), count: 2, at: t)
+    try sendFile(store, path("a3"), count: 4, sensitive: 3, at: t)
+    try sendFile(store, path("a4"), count: 8, sensitive: 5, at: t)
+    try sendFile(store, path("a5", .write), count: 16, sensitive: 16, at: t)
+    try sendFile(store, fileKey("(other)"), count: 32, sensitive: 7, at: t)
+    try sendFile(store, path("a1"), count: 64, sensitive: 2, at: t)
+
+    let rows = fileByKey(try store.fileRows(.day, now: ts(hour0 + 300), for: .admin))
+    #expect(rows[path("a1")]?.sensitive == 3, "a key at the quota keeps merging")
+    #expect(rows[path("a2")]?.sensitive == 0)
+    #expect(rows[fileKey("(other)")]?.sensitive == 15, "a3 + a4 + an already folded row")
+    #expect(rows[fileKey("(other)", op: .write)]?.sensitive == 16, "the fold keeps the op")
+    #expect(try sqlInt(url, "SELECT sum(sensitive) FROM file_buckets") == 1 + 3 + 5 + 16 + 7 + 2, "nothing is lost")
+}
+
+@Test func sensitiveCountClampsAtInt64Max() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let url = historyURL(dir)
+    let store = try HistoryStore(url: url)
+    let key = fileKey("/Users/alice/a")
+    try sendFile(store, key, sensitive: .max, at: hour0 + 5)
+    try sendFile(store, key, sensitive: 5, at: hour0 + 6)
+    #expect(try sqlInt(url, "SELECT sensitive FROM file_buckets") == Int64.max, "the bucket clamps instead of wrapping")
+    try sendFile(store, key, sensitive: .max, at: hour0 + 65)
+    let merged = fileByKey(try store.fileRows(.day, now: ts(hour0 + 300), for: .admin))
+    #expect(merged[key]?.sensitive == UInt64(Int64.max))
 }
 
 @Test func fileBucketsFoldPastPerOriginMinuteCap() throws {

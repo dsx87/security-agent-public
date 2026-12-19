@@ -6,7 +6,7 @@ import PolicyModel
 import SQLite3
 import Synchronization
 
-/// The daemon's SQLite history (`user_version` 2, WAL): one-minute flow and file buckets, enforced decision records and
+/// The daemon's SQLite history (`user_version` 3, WAL): one-minute flow and file buckets, enforced decision records and
 /// per-rule hit counters. Every `record` and `recordFiles` is one transaction. A file SQLite cannot read, or one with another schema version, is
 /// moved aside to `<name>.old` and recreated.
 public final class HistoryStore: Sendable {
@@ -152,7 +152,8 @@ public final class HistoryStore: Sendable {
             return try db.query(
                 """
                 SELECT b.origin_id, o.origin, b.path, b.op, CAST(total(b.count) AS INTEGER),
-                       CAST(total(b.would_block) AS INTEGER), min(b.first_seen), max(b.last_seen)
+                       CAST(total(b.would_block) AS INTEGER), min(b.first_seen), max(b.last_seen),
+                       CAST(total(b.sensitive) AS INTEGER)
                 FROM file_buckets b JOIN origins o ON o.id = b.origin_id
                 WHERE b.minute >= ?1 AND b.last_seen >= ?2 AND (?3 IS NULL OR o.uid = ?3)
                 GROUP BY b.origin_id, b.path, b.op
@@ -172,6 +173,7 @@ public final class HistoryStore: Sendable {
                     key: FileKey(origin: origin, path: path, op: op),
                     stats: FileStats(
                         count: UInt64(clamping: row.int(4) ?? 0), wouldBlock: UInt64(clamping: row.int(5) ?? 0),
+                        sensitive: UInt64(clamping: row.int(8) ?? 0),
                         firstSeen: Date(timeIntervalSince1970: first), lastSeen: Date(timeIntervalSince1970: last)))
             }
         }
@@ -254,6 +256,7 @@ private final class Connection {
         CREATE TABLE file_buckets(
             minute INTEGER NOT NULL, origin_id INTEGER NOT NULL, path TEXT NOT NULL, op TEXT NOT NULL,
             count INTEGER NOT NULL, would_block INTEGER NOT NULL, first_seen REAL NOT NULL, last_seen REAL NOT NULL,
+            sensitive INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(minute, origin_id, path, op));
         CREATE TABLE decisions(
             id INTEGER PRIMARY KEY, at REAL NOT NULL, origin_id INTEGER NOT NULL, endpoint TEXT NOT NULL,
@@ -277,7 +280,7 @@ private final class Connection {
     var changes: Int64 { sql.changes }
 
     static func open(_ url: URL) throws -> Connection {
-        let connection = Connection(try SQLiteConnection.open(url, schema: schema, version: 2, synchronous: .normal))
+        let connection = Connection(try SQLiteConnection.open(url, schema: schema, version: 3, synchronous: .normal))
         do {
             connection.bucketRows = try connection.scalar("SELECT count(*) FROM flow_buckets")
             connection.fileBucketRows = try connection.scalar("SELECT count(*) FROM file_buckets")
@@ -388,20 +391,22 @@ private final class Connection {
         }
         try run(
             """
-            INSERT INTO file_buckets(minute, origin_id, path, op, count, would_block, first_seen, last_seen)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            INSERT INTO file_buckets(minute, origin_id, path, op, count, would_block, first_seen, last_seen, sensitive)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             ON CONFLICT(minute, origin_id, path, op) DO UPDATE SET
                 count = CASE WHEN count > 9223372036854775807 - excluded.count
                         THEN 9223372036854775807 ELSE count + excluded.count END,
                 would_block = CASE WHEN would_block > 9223372036854775807 - excluded.would_block
                               THEN 9223372036854775807 ELSE would_block + excluded.would_block END,
+                sensitive = CASE WHEN sensitive > 9223372036854775807 - excluded.sensitive
+                            THEN 9223372036854775807 ELSE sensitive + excluded.sensitive END,
                 first_seen = min(first_seen, excluded.first_seen),
                 last_seen = max(last_seen, excluded.last_seen)
             """,
             [
                 .int(minute), .int(originID), .text(key.path), .text(key.op.rawValue),
                 .int(Int64(clamping: row.stats.count)), .int(Int64(clamping: row.stats.wouldBlock)), .real(first),
-                .real(last),
+                .real(last), .int(Int64(clamping: row.stats.sensitive)),
             ])
         if !exists { fileBucketRows += 1 }
     }

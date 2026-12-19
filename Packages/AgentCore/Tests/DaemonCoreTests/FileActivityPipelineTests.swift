@@ -40,15 +40,15 @@ private final class Rig: Sendable {
     let lineage: ProcessLineage
 
     init(
-        policies: [Policy] = [], mute: MuteList = MuteList(), apps: [String: ProcessIdentity] = [:],
-        homes: [UInt32: String] = [501: "/Users/alice"]
+        policies: [Policy] = [], mute: MuteList = MuteList(), sensitive: SensitivePaths = .builtIn,
+        apps: [String: ProcessIdentity] = [:], homes: [UInt32: String] = [501: "/Users/alice"]
     ) {
         let cache = EnclosingAppCache { bundle, _ in apps[bundle] }
         let lineage = ProcessLineage(apps: cache, lookup: { _ in nil }, identity: { _, _ in nil })
         self.lineage = lineage
         pipeline = FileActivityPipeline(
-            rules: CompiledFileRules(policies: policies), mute: mute, apps: cache, lineage: lineage,
-            home: { homes[$0] }, ownPID: ownPID)
+            rules: CompiledFileRules(policies: policies), mute: mute, sensitive: sensitive, apps: cache,
+            lineage: lineage, home: { homes[$0] }, ownPID: ownPID)
     }
 
     func handle(_ events: FileEvent..., at: Date = now) { pipeline.handle(events, now: at) }
@@ -403,6 +403,173 @@ private func rows(_ rig: Rig, path: String? = nil) -> [FileRow] {
     #expect(folded.count == 1)
     #expect(folded.first?.stats.count == 4)
     #expect(folded.first?.stats.wouldBlock == 4)
+}
+
+// MARK: - Sensitive counts
+
+private func sensitiveByPath(_ rows: [FileRow]) -> [String: UInt64] {
+    Dictionary(rows.map { ($0.key.path, $0.stats.sensitive) }, uniquingKeysWith: +)
+}
+
+@Test func sensitiveCountedPerPathRow() {
+    let rig = Rig()
+    rig.handle(
+        event(100, parent: 1, claude, .read, ["/Users/alice/.ssh/id_ed25519"]),
+        event(100, parent: 1, claude, .read, ["/Users/alice/.ssh/id_ed25519"]),
+        event(100, parent: 1, claude, .write, ["/Users/alice/.ssh/id_ed25519"]),
+        event(100, parent: 1, claude, .read, ["/Users/alice/.zshrc"]),
+        event(100, parent: 1, claude, .write, ["/Users/alice/.zshrc"]),
+        event(100, parent: 1, claude, .write, ["/Users/alice/.zshrc"]),
+        event(100, parent: 1, claude, .read, ["/Users/alice/notes.txt"]),
+        event(100, parent: 1, claude, .read, ["/work/app/.env"]))
+    let result = rig.pipeline.flush().rows
+    let byRow = Dictionary(uniqueKeysWithValues: result.map { ("\($0.key.op.rawValue) \($0.key.path)", $0.stats) })
+    #expect(byRow["read /Users/alice/.ssh/id_ed25519"]?.count == 2)
+    #expect(byRow["read /Users/alice/.ssh/id_ed25519"]?.sensitive == 2, "a secret counts reads")
+    #expect(byRow["write /Users/alice/.ssh/id_ed25519"]?.sensitive == 1)
+    #expect(byRow["read /Users/alice/.zshrc"]?.count == 1)
+    #expect(byRow["read /Users/alice/.zshrc"]?.sensitive == 0, "reading a startup file is routine")
+    #expect(byRow["write /Users/alice/.zshrc"]?.count == 2)
+    #expect(byRow["write /Users/alice/.zshrc"]?.sensitive == 2)
+    #expect(byRow["read /Users/alice/notes.txt"]?.sensitive == 0)
+    #expect(byRow["read /work/app/.env"]?.sensitive == 1)
+}
+
+@Test func renameCountsEachSensitiveSide() {
+    let rig = Rig()
+    rig.handle(
+        event(100, parent: 1, claude, .rename, ["/Users/alice/.ssh/a", "/Users/alice/.ssh/b"]),
+        event(101, parent: 1, claude, .rename, ["/Users/alice/.ssh/c", "/tmp/c"]),
+        event(102, parent: 1, claude, .rename, ["/tmp/d", "/Users/alice/.zshrc"]),
+        event(103, parent: 1, claude, .rename, ["/tmp/e", "/tmp/f"]))
+    let result = rig.pipeline.flush().rows
+    #expect(result.allSatisfy { $0.stats.count == 1 })
+    #expect(sensitiveByPath(result) == [
+        "/Users/alice/.ssh/a": 1, "/Users/alice/.ssh/b": 1,
+        "/Users/alice/.ssh/c": 1, "/tmp/c": 0,
+        "/tmp/d": 0, "/Users/alice/.zshrc": 1,
+        "/tmp/e": 0, "/tmp/f": 0,
+    ], "each side is classified on its own, unlike would-block, which marks one row per event")
+}
+
+@Test func renameOfOneSensitivePathTwiceCountsOnEachEventSide() {
+    let rig = Rig()
+    rig.handle(event(100, parent: 1, claude, .rename, ["/Users/alice/.ssh/a", "/Users/alice/.ssh/a"]))
+    let row = rig.pipeline.flush().rows
+    #expect(row.count == 1)
+    #expect(row.first?.stats.count == 2)
+    #expect(row.first?.stats.sensitive == 2, "sensitive follows count, as each path row counts once")
+}
+
+@Test func sensitiveDoesNotChangeRowsOrHits() throws {
+    let policies = [
+        try filePolicy(n: 1, name: "Files", target: claude.path, rules: [
+            rule(["/Users/alice/.ssh/**", "/Users/alice/notes/**"], id: "r1", ops: ["read", "write", "rename"]),
+            rule(["/Users/alice/.zshrc"], id: "r2", ops: ["write"]),
+        ])
+    ]
+    var events: [FileEvent] = []
+    for index in 0..<230 { events.append(event(100, parent: 1, claude, ["/Users/alice/.ssh/k\(index)"])) }
+    events += [
+        event(100, parent: 1, claude, .write, ["/Users/alice/.zshrc"]),
+        event(100, parent: 1, claude, .read, ["/Users/alice/.zshrc"]),
+        event(100, parent: 1, claude, .rename, ["/Users/alice/.ssh/x", "/Users/alice/notes/x"]),
+        event(100, parent: 1, claude, .rename, ["/Users/alice/notes/y", "/Users/alice/.ssh/y"]),
+        event(101, parent: 1, codex, .read, ["/Users/alice/.aws/credentials"]),
+        event(101, parent: 1, codex, .read, ["/tmp/plain"]),
+        event(102, parent: 1, rm, .delete, ["/work/.env"]),
+    ]
+    func run(_ sensitive: SensitivePaths) -> (rows: [FileKey: FileStats], audits: [RuleRef: UInt64]) {
+        let rig = Rig(policies: policies, sensitive: sensitive)
+        rig.pipeline.handle(events, now: now)
+        let result = rig.pipeline.flush()
+        return (
+            Dictionary(uniqueKeysWithValues: result.rows.map { ($0.key, $0.stats) }),
+            Dictionary(uniqueKeysWithValues: result.auditCounts.map { ($0.rule, $0.count) }))
+    }
+    let with = run(.builtIn)
+    let without = run(SensitivePaths(entries: []))
+    #expect(with.rows.values.map(\.sensitive).reduce(0, +) > 0, "the scenario must contain sensitive events")
+    #expect(without.rows.values.allSatisfy { $0.sensitive == 0 })
+    #expect(Set(with.rows.keys) == Set(without.rows.keys), "same rows, including the folded ones")
+    for (key, stats) in with.rows {
+        var plain = stats
+        plain.sensitive = 0
+        #expect(plain == without.rows[key], "\(key.path) \(key.op): count, would-block and times are the same")
+    }
+    #expect(with.audits == without.audits, "same rule hits")
+    #expect(!with.audits.isEmpty)
+}
+
+@Test func foldedRowsKeepSensitiveCount() {
+    let rig = Rig()
+    var events = (0..<200).map { event(100, parent: 1, claude, ["/tmp/n\($0)"]) }
+    events += (0..<4).map { event(100, parent: 1, claude, ["/Users/alice/.ssh/k\($0)"]) }
+    events += [event(100, parent: 1, claude, ["/tmp/late"])]
+    rig.pipeline.handle(events, now: now)
+    let folded = rig.pipeline.flush().rows.filter { $0.key.path == "(other)" }
+    #expect(folded.count == 1)
+    #expect(folded.first?.stats.count == 5)
+    #expect(folded.first?.stats.sensitive == 4, "the overflow rows lose their paths but not their sensitive count")
+}
+
+@Test func mutedNeverSensitive() {
+    let mute = MuteList(signingIDs: ["test.noisy"], paths: ["/Users/alice/.ssh/**"].compactMap(PathGlob.init))
+    let noisy = program("noisy", platform: true)
+    let rig = Rig(mute: mute)
+    rig.handle(
+        event(100, parent: 1, claude, .read, ["/Users/alice/.ssh/id"]),
+        event(101, parent: 1, claude, .rename, ["/Users/alice/.ssh/a", "/Users/alice/.ssh/b"]),
+        event(102, parent: 1, noisy, .read, ["/work/.env"]))
+    #expect(rig.pipeline.flush().rows.isEmpty, "muted events leave no row and so no sensitive count")
+
+    rig.handle(
+        event(103, parent: 1, claude, .rename, ["/Users/alice/.ssh/a", "/tmp/a"]),
+        event(104, parent: 1, claude, .read, ["/work/.env"]))
+    #expect(sensitiveByPath(rig.pipeline.flush().rows) == ["/Users/alice/.ssh/a": 1, "/tmp/a": 0, "/work/.env": 1],
+            "a rename muted on one side only is recorded and classified")
+}
+
+@Test func ownDaemonEventsNeverSensitive() {
+    let daemon = program("daemon")
+    let rig = Rig()
+    rig.handle(event(ownPID, parent: 1, daemon, .read, ["/Users/alice/.ssh/id"]))
+    #expect(rig.pipeline.flush().rows.isEmpty)
+}
+
+@Test func sensitiveUsesTheProcessUsersHome() {
+    let bob = program("claude", uid: 502), nobody = program("claude", uid: 503)
+    let rig = Rig(homes: [501: "/Users/alice", 502: "/Users/bob"])
+    rig.handle(
+        event(100, parent: 1, claude, ["/Users/alice/.ssh/id"]),
+        event(101, parent: 1, claude, ["/Users/bob/.ssh/id"]),
+        event(102, parent: 1, bob, ["/Users/bob/.ssh/id"]),
+        event(103, parent: 1, bob, ["/Users/alice/.ssh/id"]),
+        event(104, parent: 1, nobody, ["/Users/carol/.ssh/id"]),
+        event(105, parent: 1, nobody, ["/work/.env"]))
+    let hits = rig.pipeline.flush().rows.filter { $0.stats.sensitive > 0 }.map { "\($0.key.origin.process.uid):\($0.key.path)" }
+    #expect(Set(hits) == ["501:/Users/alice/.ssh/id", "502:/Users/bob/.ssh/id", "503:/work/.env"])
+}
+
+@Test func ownerOfALocationIsNotSensitiveInThePipeline() {
+    let safariApp = ProcessIdentity(
+        signingID: "com.apple.Safari", teamID: nil, cdhash: nil, isPlatform: true, path: "/Applications/Safari.app", uid: 0)
+    let webContent = program("webcontent", path: "/Applications/Safari.app/Contents/XPCServices/WebContent")
+    let rig = Rig(apps: ["/Applications/Safari.app": safariApp])
+    rig.handle(
+        event(100, parent: 1, webContent, ["/Users/alice/Library/Safari/History.db"]),
+        event(101, parent: 1, claude, ["/Users/alice/Library/Safari/History.db"]))
+    let byProcess = Dictionary(uniqueKeysWithValues: rig.pipeline.flush().rows.map { ($0.key.origin.process.signingID, $0.stats.sensitive) })
+    #expect(byProcess == ["test.webcontent": 0, "test.claude": 1], "a helper inside the owning app counts as the owner")
+}
+
+@Test func sensitiveSurvivesMergeAcrossBatches() {
+    let rig = Rig()
+    rig.handle(event(100, parent: 1, claude, ["/Users/alice/.ssh/id"]), at: ts(1_000))
+    rig.handle(event(100, parent: 1, claude, ["/Users/alice/.ssh/id"]), at: ts(1_005))
+    #expect(rig.pipeline.flush().rows.map(\.stats) == [
+        FileStats(count: 2, wouldBlock: 0, sensitive: 2, firstSeen: ts(1_000), lastSeen: ts(1_005))
+    ])
 }
 
 // MARK: - Sequence test against a model
