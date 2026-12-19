@@ -1,5 +1,6 @@
 import AgentIPC
 import DaemonCore
+import FlowAggregation
 import Foundation
 import os
 
@@ -7,19 +8,23 @@ import os
 final class DaemonListenerDelegate: NSObject, NSXPCListenerDelegate {
     private let commands: DaemonCommands
     private let live: LiveState
+    private let files: LiveTable<FileKey, FileStats>
     private let link: ExtensionLink
+    private let activity: any ActivitySource
     private let prompts: PromptHub
     private let history: HistoryStore?
     private let ids: AgentIdentifiers
     private let version: String
 
     init(
-        commands: DaemonCommands, live: LiveState, link: ExtensionLink, prompts: PromptHub, history: HistoryStore?,
-        ids: AgentIdentifiers, version: String
+        commands: DaemonCommands, live: LiveState, files: LiveTable<FileKey, FileStats>, link: ExtensionLink,
+        activity: any ActivitySource, prompts: PromptHub, history: HistoryStore?, ids: AgentIdentifiers, version: String
     ) {
         self.commands = commands
         self.live = live
+        self.files = files
         self.link = link
+        self.activity = activity
         self.prompts = prompts
         self.history = history
         self.ids = ids
@@ -28,8 +33,8 @@ final class DaemonListenerDelegate: NSObject, NSXPCListenerDelegate {
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
         let service = DaemonXPCService(
-            connection: newConnection, commands: commands, live: live, link: link, prompts: prompts, history: history,
-            ids: ids, version: version)
+            connection: newConnection, commands: commands, live: live, files: files, link: link, activity: activity,
+            prompts: prompts, history: history, ids: ids, version: version)
         newConnection.exportedInterface = XPCInterfaces.daemonService()
         newConnection.exportedObject = service
         newConnection.remoteObjectInterface = XPCInterfaces.hostAppCallback()
@@ -49,7 +54,9 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
     private let caller: AuditActor
     private let commands: DaemonCommands
     private let live: LiveState
+    private let files: LiveTable<FileKey, FileStats>
     private let link: ExtensionLink
+    private let activity: any ActivitySource
     private let prompts: PromptHub
     private let promptSubscriber: AskRelay.Subscriber
     private let history: HistoryStore?
@@ -65,21 +72,25 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
     private var timer: DispatchSourceTimer?
     private var viewer: Viewer?
     private var sequence: UInt64 = 0
+    private var fileSequence: UInt64 = 0
     private var ticks = 0
 
     /// `LiveState.changes` cannot report evicted rows; a periodic full snapshot lets the subscriber drop them.
     private static let fullSnapshotEveryTicks = 30
 
     init(
-        connection: NSXPCConnection, commands: DaemonCommands, live: LiveState, link: ExtensionLink,
-        prompts: PromptHub, history: HistoryStore?, ids: AgentIdentifiers, version: String
+        connection: NSXPCConnection, commands: DaemonCommands, live: LiveState, files: LiveTable<FileKey, FileStats>,
+        link: ExtensionLink, activity: any ActivitySource, prompts: PromptHub, history: HistoryStore?,
+        ids: AgentIdentifiers, version: String
     ) {
         self.connection = connection
         callerUID = connection.effectiveUserIdentifier
-        caller = AuditActor(uid: callerUID, name: Self.userName(callerUID), authenticatedAs: nil)
+        caller = AuditActor(uid: callerUID, name: DisplayName.userName(uid: callerUID), authenticatedAs: nil)
         self.commands = commands
         self.live = live
+        self.files = files
         self.link = link
+        self.activity = activity
         self.prompts = prompts
         promptSubscriber = prompts.newSubscriber()
         self.history = history
@@ -93,6 +104,7 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
     func status(_ reply: @escaping @Sendable (Data) -> Void) {
         var status = link.status(version: version)
         status.historyRetentionHours = commands.historyRetentionHours
+        status.activity = activity.status
         reply(XPCCodec.encode(XPCResponse.ok(status)))
     }
 
@@ -126,9 +138,12 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
             case .success(let viewer):
                 self.stopPush()
                 let full = self.live.changes(since: 0, for: viewer)
+                let fullFiles = self.files.changes(since: 0, for: viewer)
                 self.viewer = viewer
                 self.sequence = full.latest
-                reply(XPCCodec.encode(XPCResponse.ok(LiveUpdate(rows: full.rows, isFullSnapshot: true))))
+                self.fileSequence = fullFiles.latest
+                reply(XPCCodec.encode(XPCResponse.ok(
+                    LiveUpdate(rows: full.rows, isFullSnapshot: true, files: fullFiles.rows))))
                 self.startPush()
             }
         }
@@ -180,7 +195,23 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
             case .failure(let error):
                 reply(XPCCodec.encode(XPCResponse<[LiveRow]>.failure(error)))
             case .success(let viewer):
-                reply(XPCCodec.encode(self.historyRows(range, for: viewer)))
+                reply(XPCCodec.encode(self.historyRows { try $0.rows(range, now: Date(), for: viewer) }))
+            }
+        }
+    }
+
+    func fileHistory(_ range: String, allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        guard let range = HistoryRange(rawValue: range) else {
+            reply(XPCCodec.encode(XPCResponse<[FileRow]>.failure(
+                XPCError(code: .invalidInput, message: "Unknown history range."))))
+            return
+        }
+        queue.async {
+            switch self.access.viewer(allUsers: allUsers, authorization: authorization, commands: self.commands) {
+            case .failure(let error):
+                reply(XPCCodec.encode(XPCResponse<[FileRow]>.failure(error)))
+            case .success(let viewer):
+                reply(XPCCodec.encode(self.historyRows { try $0.fileRows(range, now: Date(), for: viewer) }))
             }
         }
     }
@@ -250,29 +281,16 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         promptQueue.async { self.appProxy(operation: "block notice")?.blocked(blocks) }
     }
 
-    private func historyRows(_ range: HistoryRange, for viewer: Viewer) -> XPCResponse<[LiveRow]> {
+    private func historyRows<Row: Codable & Sendable>(_ read: (HistoryStore) throws -> [Row]) -> XPCResponse<[Row]> {
         guard let history else {
             return .failure(XPCError(code: .unavailable, message: "History is not available."))
         }
         do {
-            return .ok(try history.rows(range, now: Date(), for: viewer))
+            return .ok(try read(history))
         } catch {
             daemonLog.error("could not read history")
             daemonLog.debug("history read failure: \(String(describing: error), privacy: .private)")
             return .failure(XPCError(code: .unavailable, message: "History is not available."))
-        }
-    }
-
-    private static func userName(_ uid: uid_t) -> String? {
-        var entry = passwd()
-        var result: UnsafeMutablePointer<passwd>?
-        var buffer = [CChar](repeating: 0, count: max(sysconf(_SC_GETPW_R_SIZE_MAX), 1024))
-        // `entry`'s strings point into `buffer`, so they are read while the buffer is pinned.
-        return buffer.withUnsafeMutableBufferPointer { storage in
-            guard getpwuid_r(uid, &entry, storage.baseAddress, storage.count, &result) == 0, result != nil,
-                  let name = entry.pw_name
-            else { return nil }
-            return String(cString: name)
         }
     }
 
@@ -310,8 +328,11 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         ticks += 1
         let isFull = ticks % Self.fullSnapshotEveryTicks == 0
         let update = live.changes(since: isFull ? 0 : sequence, for: viewer)
+        let fileUpdate = files.changes(since: isFull ? 0 : fileSequence, for: viewer)
         sequence = update.latest
-        guard isFull || !update.rows.isEmpty else { return }
-        appProxy(operation: "live update")?.liveUpdate(XPCCodec.encode(LiveUpdate(rows: update.rows, isFullSnapshot: isFull)))
+        fileSequence = fileUpdate.latest
+        guard isFull || !update.rows.isEmpty || !fileUpdate.rows.isEmpty else { return }
+        appProxy(operation: "live update")?.liveUpdate(XPCCodec.encode(
+            LiveUpdate(rows: update.rows, isFullSnapshot: isFull, files: fileUpdate.rows)))
     }
 }

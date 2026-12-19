@@ -17,7 +17,7 @@ enum IdentityResolver {
         if let appToken = tokens.appToken, let tokenApp = identity(auditToken: appToken), tokenApp != process {
             app = tokenApp
         } else {
-            app = enclosingApp(of: process)
+            app = CodeIdentity.enclosingApp(of: process)
         }
         filterLog.debug("""
             resolved process \(process.signingID ?? "unsigned", privacy: .private) \
@@ -36,32 +36,6 @@ enum IdentityResolver {
         guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &code) == errSecSuccess, let code else { return nil }
         var staticCode: SecStaticCode?
         guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else { return nil }
-        return identity(of: staticCode, uid: audit_token_to_euid(token))
-    }
-
-    /// The outermost `.app` bundle around the process, if it is not the process itself.
-    private static func enclosingApp(of process: ProcessIdentity) -> ProcessIdentity? {
-        guard let bundle = AppBundle.outermost(containing: process.path), bundle != process.path else { return nil }
-        var staticCode: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: bundle) as CFURL, [], &staticCode) == errSecSuccess,
-              let staticCode
-        else { return nil }
-        return identity(of: staticCode, uid: process.uid)
-    }
-
-    private static func identity(of code: SecStaticCode, uid: UInt32) -> ProcessIdentity? {
-        var url: CFURL?
-        var info: CFDictionary?
-        guard SecCodeCopyPath(code, [], &url) == errSecSuccess, let path = (url as URL?)?.path,
-              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info)
-                == errSecSuccess,
-              let info = info as? [String: Any]
-        else { return nil }
-        let cdhash = (info[kSecCodeInfoUnique as String] as? Data)?.map { String(format: "%02x", $0) }.joined()
-        let platform = (info[kSecCodeInfoPlatformIdentifier as String] as? NSNumber).map { $0.intValue != 0 } ?? false
-        return ProcessIdentity(
-            signingID: info[kSecCodeInfoIdentifier as String] as? String,
-            teamID: info[kSecCodeInfoTeamIdentifier as String] as? String,
-            cdhash: cdhash, isPlatform: platform, path: path, uid: uid)
+        return CodeIdentity.identity(of: staticCode, uid: audit_token_to_euid(token))
     }
 }

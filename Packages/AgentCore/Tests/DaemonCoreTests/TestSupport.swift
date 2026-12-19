@@ -303,3 +303,128 @@ final class SQLiteLock {
 
     deinit { sqlite3_close(db) }
 }
+
+extension SeededGenerator {
+    mutating func chance(_ percent: Int) -> Bool { int(0..<100) < percent }
+}
+
+// MARK: - eslogger fixtures (`Fixtures/eslogger/<macOS major>/*.json`, one raw `eslogger` line each)
+
+private func eslogFixtureRoot() throws -> URL {
+    guard let root = Bundle.module.resourceURL?.appendingPathComponent("Fixtures/eslogger", isDirectory: true) else {
+        throw SQLiteTestError(description: "the test bundle has no Fixtures/eslogger resource folder")
+    }
+    return root
+}
+
+/// The macOS versions that have a fixture folder, sorted. Files such as `.DS_Store` are skipped.
+func eslogFixtureVersions() throws -> [String] {
+    let root = try eslogFixtureRoot()
+    return try FileManager.default.contentsOfDirectory(atPath: root.path).sorted().filter { name in
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: root.appendingPathComponent(name).path, isDirectory: &isDir)
+            && isDir.boolValue
+    }
+}
+
+func eslogFixtureNames(version: String = "15") throws -> [String] {
+    let dir = try eslogFixtureRoot().appendingPathComponent(version, isDirectory: true)
+    return try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".json") }.sorted()
+}
+
+func eslogFixture(_ name: String, version: String = "15") throws -> Data {
+    let url = try eslogFixtureRoot().appendingPathComponent(version, isDirectory: true).appendingPathComponent(name)
+    return try Data(contentsOf: url)
+}
+
+// MARK: - JSON editing (builds variants of a fixture line)
+
+func jsonObject(_ data: Data) throws -> [String: Any] {
+    guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        throw SQLiteTestError(description: "not a JSON object")
+    }
+    return object
+}
+
+func jsonBytes(_ object: Any, pretty: Bool = false) throws -> Data {
+    try JSONSerialization.data(
+        withJSONObject: object, options: pretty ? [.sortedKeys, .prettyPrinted] : [.sortedKeys])
+}
+
+func jsonValue(_ root: [String: Any], _ path: [String]) -> Any? {
+    var current: Any? = root
+    for key in path {
+        guard let dict = current as? [String: Any] else { return nil }
+        current = dict[key]
+    }
+    return current
+}
+
+/// Sets the value at `path` (every parent must exist); a nil `value` removes the key, `NSNull()` sets JSON null.
+func setJSON(_ root: inout [String: Any], _ path: [String], to value: Any?) {
+    guard let head = path.first else { return }
+    if path.count == 1 {
+        root[head] = value
+        return
+    }
+    guard var child = root[head] as? [String: Any] else { return }
+    setJSON(&child, Array(path.dropFirst()), to: value)
+    root[head] = child
+}
+
+func editedJSON(_ data: Data, _ edit: (inout [String: Any]) -> Void) throws -> Data {
+    var root = try jsonObject(data)
+    edit(&root)
+    return try jsonBytes(root)
+}
+
+// MARK: - Files
+
+func fileKey(
+    _ path: String = "/Users/alice/file", op: FileOp = .read, uid: UInt32 = 501, name: String = "cat",
+    appUID: UInt32? = nil, launcherUID: UInt32? = nil
+) -> FileKey {
+    FileKey(
+        origin: FlowOrigin(
+            process: processIdentity(name, uid: uid), app: appUID.map { processIdentity("app", uid: $0) },
+            launchedBy: launcherUID.map { processIdentity("launcher", uid: $0) }),
+        path: path, op: op)
+}
+
+func fileStats(count: UInt64 = 1, wouldBlock: UInt64 = 0, first: Double = 0, last: Double = 0) -> FileStats {
+    FileStats(count: count, wouldBlock: wouldBlock, firstSeen: ts(first), lastSeen: ts(last))
+}
+
+func fileRow(_ key: FileKey, _ stats: FileStats) -> FileRow { FileRow(key: key, stats: stats) }
+
+func fileByKey(_ rows: [FileRow]) -> [FileKey: FileStats] {
+    Dictionary(rows.map { ($0.key, $0.stats) }, uniquingKeysWith: { first, _ in first })
+}
+
+/// One file rule: `["~/secret/**"]` style globs, ops as raw strings (`"read"`).
+struct FileRuleSpec {
+    var id = "r1"
+    var paths: [String]
+    var except: [String] = []
+    var ops: [String] = ["read"]
+}
+
+/// A valid policy (through `PolicyCodec.decode`) whose target is one executable path and whose file rules are audit-only.
+func filePolicy(
+    n: Int = 1, name: String = "Files", target: String = "/opt/claude/claude", rules: [FileRuleSpec]
+) throws -> Policy {
+    func quoted(_ text: String) -> String {
+        String(decoding: (try? JSONEncoder().encode(text)) ?? Data(), as: UTF8.self)
+    }
+    func list(_ items: [String]) -> String { "[" + items.map(quoted).joined(separator: ",") + "]" }
+    let fileRules = rules.map { rule in
+        #"{"id":\#(quoted(rule.id)),"paths":\#(list(rule.paths)),"except":\#(list(rule.except)),"#
+            + #""ops":\#(list(rule.ops)),"action":"block","audit":true}"#
+    }
+    let json = #"""
+    {"schema_version":1,"id":"\#(testID(n))","name":\#(quoted(name)),"revision":1,"enabled":true,
+     "target":{"match":[{"path":\#(quoted(target))}]},
+     "file_rules":[\#(fileRules.joined(separator: ","))],"network_rules":[]}
+    """#
+    return try PolicyCodec.decode(Data(json.utf8))
+}

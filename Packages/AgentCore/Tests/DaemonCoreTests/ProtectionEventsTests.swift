@@ -382,6 +382,131 @@ func stopThenDaemonRestartThenConnectNotRunningThenRegisterWritesStarted(backend
     #expect(try rig.actions() == ["daemonStart", "filterStopped", "daemonStop", "daemonStart", "filterStarted"])
 }
 
+// MARK: - Full Disk Access
+
+@Test(arguments: ProtectionBackend.allCases)
+func fdaEntriesDedupe(backend: ProtectionBackend) throws {
+    let rig = try ProtectionRig(backend)
+    defer { rig.remove() }
+    rig.events.fullDiskAccess(granted: false)
+    rig.events.fullDiskAccess(granted: false)
+    #expect(try rig.actions() == ["fullDiskAccessLost"], "a first install without access records one entry")
+    rig.events.fullDiskAccess(granted: true)
+    rig.events.fullDiskAccess(granted: true)
+    rig.events.fullDiskAccess(granted: true)
+    #expect(try rig.actions() == ["fullDiskAccessLost", "fullDiskAccessRestored"])
+    rig.events.fullDiskAccess(granted: false)
+    rig.events.fullDiskAccess(granted: false)
+    rig.events.fullDiskAccess(granted: true)
+    #expect(
+        try rig.actions()
+            == ["fullDiskAccessLost", "fullDiskAccessRestored", "fullDiskAccessLost", "fullDiskAccessRestored"])
+}
+
+@Test(arguments: ProtectionBackend.allCases)
+func firstGrantOnAnEmptyLogWritesNothing(backend: ProtectionBackend) throws {
+    let rig = try ProtectionRig(backend)
+    defer { rig.remove() }
+    rig.events.fullDiskAccess(granted: true)
+    rig.events.fullDiskAccess(granted: true)
+    #expect(try rig.entries().isEmpty)
+}
+
+@Test(arguments: ProtectionBackend.allCases)
+func fdaEntriesAreSystemEntriesWithAnEmptyDetail(backend: ProtectionBackend) throws {
+    let rig = try ProtectionRig(backend)
+    defer { rig.remove() }
+    rig.events.fullDiskAccess(granted: false)
+    rig.clock.advance(by: 7)
+    rig.events.fullDiskAccess(granted: true)
+    let entries = try rig.entries()
+    #expect(entries.map(\.action) == ["fullDiskAccessLost", "fullDiskAccessRestored"])
+    #expect(entries[0].at == TestClock.start)
+    #expect(entries[1].at == TestClock.start.addingTimeInterval(7))
+    for entry in entries {
+        #expect(entry.actorUID == nil && entry.actorName == nil && entry.authenticatedAs == nil)
+        #expect(entry.result == .ok && entry.target == nil && entry.revBefore == nil && entry.revAfter == nil)
+        #expect(try detailObject(entry).isEmpty)
+    }
+}
+
+@Test(arguments: ProtectionBackend.allCases)
+func fdaEntriesIgnoreOtherProtectionEntries(backend: ProtectionBackend) throws {
+    let rig = try ProtectionRig(backend)
+    defer { rig.remove() }
+    rig.events.fullDiskAccess(granted: false)
+    rig.events.daemonStarted(version: "1")
+    rig.events.filterStopped(reason: "r")
+    rig.events.filterStarted()
+    rig.events.daemonStopping()
+    rig.events.fullDiskAccess(granted: false)
+    #expect(try rig.actions().filter { $0.hasPrefix("fullDiskAccess") } == ["fullDiskAccessLost"])
+    rig.events.daemonStarted(version: "1")
+    rig.events.fullDiskAccess(granted: true)
+    rig.events.fullDiskAccess(granted: true)
+    #expect(try rig.actions().filter { $0.hasPrefix("fullDiskAccess") } == ["fullDiskAccessLost", "fullDiskAccessRestored"])
+}
+
+@Test(arguments: ProtectionBackend.allCases)
+func fdaEntriesDoNotDisturbTheFilterAndDaemonEntries(backend: ProtectionBackend) throws {
+    let rig = try ProtectionRig(backend)
+    defer { rig.remove() }
+    rig.events.daemonStarted(version: "1")
+    rig.events.fullDiskAccess(granted: false)
+    rig.events.daemonStarted(version: "1")
+    rig.events.filterStarted()
+    rig.events.filterStopped(reason: "r")
+    rig.events.fullDiskAccess(granted: true)
+    rig.events.filterStarted()
+    #expect(
+        try rig.actions() == [
+            "daemonStart", "fullDiskAccessLost", "daemonUncleanStop", "daemonStart", "filterStopped",
+            "fullDiskAccessRestored", "filterStarted",
+        ])
+}
+
+@Test func fdaStateSurvivesAReopenedLog() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let url = dir.sub("audit.sqlite")
+    let clock = TestClock()
+    do { ProtectionRig.make(try AuditLog(url: url), clock).fullDiskAccess(granted: false) }
+    let log = try AuditLog(url: url)
+    let events = ProtectionRig.make(log, clock)
+    events.fullDiskAccess(granted: false)
+    events.fullDiskAccess(granted: true)
+    events.fullDiskAccess(granted: true)
+    #expect(try log.entries(viewer: .admin).reversed().map(\.action) == ["fullDiskAccessLost", "fullDiskAccessRestored"])
+}
+
+@Test func fdaEntriesAreVisibleToEveryUser() throws {
+    let rig = try ProtectionRig(.sqlite)
+    defer { rig.remove() }
+    rig.events.fullDiskAccess(granted: false)
+    #expect(try rig.log.entries(viewer: .user(501)).map(\.action) == ["fullDiskAccessLost"])
+}
+
+@Test func fdaAppendFailureWritesNothingAndTheNextChangeIsStillRecorded() throws {
+    let audit = RecordedAudit()
+    let events = ProtectionRig.make(audit, TestClock())
+    audit.setFailing(true)
+    events.fullDiskAccess(granted: false)
+    #expect(audit.entries.isEmpty)
+    audit.setFailing(false)
+    events.fullDiskAccess(granted: false)
+    #expect(audit.entries.map(\.draft.action) == ["fullDiskAccessLost"], "the failed write left no trace, so the loss is still new")
+}
+
+@Test func fdaCallsDoNotThrowOnAnUnavailableOrUnreadableLog() {
+    ProtectionRig.make(UnavailableAuditLog(), TestClock()).fullDiskAccess(granted: false)
+    ProtectionRig.make(UnavailableAuditLog(), TestClock()).fullDiskAccess(granted: true)
+    let audit = RecordedAudit()
+    let events = ProtectionRig.make(FailingReads(inner: audit), TestClock())
+    events.fullDiskAccess(granted: false)
+    events.fullDiskAccess(granted: true)
+    #expect(audit.entries.isEmpty, "an unreadable log cannot tell a change from a repeat")
+}
+
 // MARK: - Unavailable log
 
 private struct FailingReads: AuditRecording {

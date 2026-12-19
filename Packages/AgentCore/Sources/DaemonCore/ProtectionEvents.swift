@@ -1,11 +1,12 @@
 import AgentIPC
 import Foundation
 
-/// Records the daemon's start and stop and the filter's stop and restart as system entries in the audit log. Errors
-/// are only logged: a log that cannot take them never stops the daemon.
+/// Records the daemon's start and stop, the filter's stop and restart, and Full Disk Access loss and restore as system
+/// entries in the audit log. Errors are only logged: a log that cannot take them never stops the daemon.
 ///
 /// No lock of its own: `daemonStarted` runs before anything else starts, `daemonStopping` is an unconditional append,
-/// and every filter call runs on `ExtensionLink`'s queue, so the read-then-append pairs never interleave.
+/// every filter call runs on `ExtensionLink`'s queue and every Full Disk Access call on the activity source's queue,
+/// so the read-then-append pairs never interleave.
 public final class ProtectionEvents: Sendable {
     private let log: any AuditRecording
     private let now: @Sendable () -> Date
@@ -61,6 +62,25 @@ public final class ProtectionEvents: Sendable {
         case true?: filterStarted()
         case false?: filterStopped(reason: "not running at connect")
         case nil: break
+        }
+    }
+
+    /// Written only on a change from the last Full Disk Access entry; with none yet, only a loss is written, so a
+    /// first install without access records one entry and a first grant records nothing.
+    public func fullDiskAccess(granted: Bool) {
+        let last: String?
+        do {
+            last = try log.last("fullDiskAccessLost", "fullDiskAccessRestored")?.action
+        } catch {
+            failed("read the last Full Disk Access entry", error)
+            return
+        }
+        if granted {
+            guard last == "fullDiskAccessLost" else { return }
+            append("fullDiskAccessRestored", detail: [String: String]())
+        } else {
+            guard last != "fullDiskAccessLost" else { return }
+            append("fullDiskAccessLost", detail: [String: String]())
         }
     }
 

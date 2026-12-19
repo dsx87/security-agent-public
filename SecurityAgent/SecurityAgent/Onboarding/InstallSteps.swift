@@ -52,13 +52,6 @@ final class InstallSteps: NSObject {
             : StepState(isOK: false, detail: moveError ?? "Running from \(Bundle.main.bundlePath)")
     }
 
-    /// `nil` until every step has reported its first state.
-    var needsSetup: Bool? {
-        let steps = [location, daemon, systemExtension, filter]
-        guard !steps.contains(.checking) else { return nil }
-        return !steps.allSatisfy(\.isOK)
-    }
-
     /// Re-submits the activation request (installs updates) and re-registers the daemon if needed.
     /// Skipped outside /Applications: a registration there would point at the bundle about to move. Skipped while
     /// the daemon is not registered: nothing is installed (or it was uninstalled), and Onboarding does the first install.

@@ -8,7 +8,7 @@ import Testing
 import FilterCore
 
 // Assumed public FilterCore shapes (the brief lists them without labels): FlowTokens(processToken:appToken:),
-// FlowRequest(id:tokens:facts:), ReportBuffer(capacity:deltaLimit:deltaTotalLimit:decisionLimit:), IdentityCache(limit:), AppBundle.outermost, and
+// FlowRequest(id:tokens:facts:), ReportBuffer(capacity:deltaLimit:deltaTotalLimit:decisionLimit:), IdentityCache(limit:), AppBundle.outermost (now in PolicyEngine), and
 // FilterEngine(resolve:resume:sendNow:prompt:promptClosed:schedule:now:clock:pendingPerTokenLimit:pendingLimit:broker:),
 // FlowRequest(id:tokens:facts:hostnameFinal:), EngineVerdict.peek, FilterEngine.openPrompts() and
 // FilterEngine.answer(_:) -> Bool, with `FilterReport(at:deltas:decisions:auditCounts:)`.

@@ -1,6 +1,6 @@
 import Foundation
 
-public struct FlowStats: Codable, Equatable, Sendable {
+public struct FlowStats: AggregationStats {
     public var bytesOut: UInt64
     public var bytesIn: UInt64
     public var allowedFlows: UInt64
@@ -33,12 +33,4 @@ public struct FlowStats: Codable, Equatable, Sendable {
     }
 }
 
-public struct FlowDelta: Codable, Sendable, Equatable {
-    public var key: FlowKey
-    public var stats: FlowStats
-
-    public init(key: FlowKey, stats: FlowStats) {
-        self.key = key
-        self.stats = stats
-    }
-}
+public typealias FlowDelta = AggregatedRow<FlowKey, FlowStats>

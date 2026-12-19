@@ -1,9 +1,12 @@
 import SwiftUI
 
 struct OnboardingView: View {
-    let steps: InstallSteps
+    let status: ProtectionStatus
+
+    private static let pollInterval = Duration.seconds(3)
 
     var body: some View {
+        let steps = status.steps
         let inApplications = steps.isInApplications
         Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 12) {
             StatusRow(title: "1. Location", state: steps.location) {
@@ -18,10 +21,26 @@ struct OnboardingView: View {
             StatusRow(title: "4. Filter", state: steps.filter) {
                 Button("Enable") { Task { await steps.enableFilter() } }.disabled(!inApplications)
             }
+            StatusRow(title: "5. Full Disk Access", state: status.fullDiskAccess) {
+                HStack {
+                    Button("Open Privacy Settings") { status.openFullDiskAccessSettings() }
+                    Button("Show SecurityAgent in Finder") {
+                        status.showFullDiskAccessTargetInFinder()
+                    }
+                }
+            }
         }
         .padding()
         .frame(minWidth: 560, alignment: .leading)
-        .task { await steps.refresh() }
+        .task {
+            await status.refresh()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.pollInterval)
+                if !status.fullDiskAccess.isOK {
+                    await status.refresh()
+                }
+            }
+        }
     }
 }
 

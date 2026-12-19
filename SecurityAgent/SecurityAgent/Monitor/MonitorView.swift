@@ -1,6 +1,7 @@
 import AgentIPC
 import FlowAggregation
 import PolicyEngine
+import PolicyModel
 import SwiftUI
 
 struct MonitorView: View {
@@ -15,10 +16,14 @@ struct MonitorView: View {
                 TableColumn("↓") { Text(bytes($0.bytesIn)) }
                 TableColumn("Destinations") { Text($0.destinations, format: .number) }
                 TableColumn("Blocked") { Text($0.blocked, format: .number) }
+                TableColumn("Read") { Text($0.reads, format: .number) }
+                TableColumn("Write") { Text($0.writes, format: .number) }
+                TableColumn("Delete") { Text($0.deletes, format: .number) }
                 TableColumn("Would block") { Text($0.wouldBlock, format: .number) }
             }
             .frame(minHeight: 160)
             TabView {
+                Tab("Files", systemImage: "doc") { FilesTab(rows: model.fileRows) }
                 Tab("Network", systemImage: "network") {
                     NetworkTab(rows: model.networkRows, selection: $model.networkSelection) {
                         Button("+ Rule from selection") {
@@ -39,7 +44,7 @@ struct MonitorView: View {
                     .padding(8)
             }
         }
-        .searchable(text: $model.filter, placement: .toolbar, prompt: "App or destination")
+        .searchable(text: $model.filter, placement: .toolbar, prompt: "App, destination or path")
         .toolbar {
             ToolbarItem {
                 Picker("Range", selection: $model.range) {
@@ -98,12 +103,36 @@ private struct NetworkTab<Actions: View>: View {
     }
 }
 
+private struct FilesTab: View {
+    let rows: [FileRow]
+
+    var body: some View {
+        Table(rows) {
+            TableColumn("Path") { Text($0.key.path) }
+            TableColumn("Op") { row in
+                HStack(spacing: 4) {
+                    Text(row.key.op.rawValue)
+                    // Read comes from open flags and write from close's modified flag, not from actual I/O.
+                    if row.key.op == .read || row.key.op == .write {
+                        Text("inferred").italic().foregroundStyle(.secondary)
+                    }
+                }
+            }
+            TableColumn("Launched by") { Text($0.key.origin.launchedBy.map(DisplayName.forIdentity) ?? "—") }
+            TableColumn("Count") { Text($0.stats.count, format: .number) }
+            TableColumn("Last seen") { Text($0.stats.lastSeen.formatted(date: .omitted, time: .standard)) }
+            TableColumn("Would block") { Text($0.stats.wouldBlock, format: .number) }
+        }
+    }
+}
+
 private struct ProcessInfoTab: View {
-    let identities: [ProcessIdentity]
+    let identities: [(identity: ProcessIdentity, launchedBy: [ProcessIdentity])]
 
     var body: some View {
         Form {
-            ForEach(Array(identities.enumerated()), id: \.element) { index, identity in
+            ForEach(Array(identities.enumerated()), id: \.element.identity) { index, entry in
+                let identity = entry.identity
                 Section(index == 0 ? "App" : "Process: \(DisplayName.forIdentity(identity))") {
                     LabeledContent("Signing ID", value: identity.signingID ?? "—")
                     LabeledContent("Team", value: identity.teamID ?? "—")
@@ -111,6 +140,10 @@ private struct ProcessInfoTab: View {
                     LabeledContent("CDHash", value: identity.cdhash ?? "—")
                     LabeledContent("Platform binary", value: identity.isPlatform ? "Yes" : "No")
                     LabeledContent("UID", value: String(identity.uid))
+                    if !entry.launchedBy.isEmpty {
+                        LabeledContent(
+                            "Launched by", value: entry.launchedBy.map(DisplayName.forIdentity).joined(separator: ", "))
+                    }
                 }
             }
         }
@@ -139,10 +172,6 @@ extension OutcomeFilter {
         case .wouldBlock: "Would block"
         }
     }
-}
-
-extension LiveRow: @retroactive Identifiable {
-    public var id: FlowKey { key }
 }
 
 private func bytes(_ count: UInt64) -> String {

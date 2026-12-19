@@ -84,8 +84,8 @@ func rejectsUnsupportedFeaturesEvenInOtherwiseValidPolicy(feature: String) {
 }
 
 @Test(arguments: [
-    "~/Documents/**", "/tmp/*.log", "**/secret", "a/**/b", "**", "/etc/hosts", "~",
-    "/Users/*/Library/**", "a/b*c/d", "/a/**/**/b",
+    "~/Documents/**", "/tmp/*.log", "**/secret", "**", "/etc/hosts", "~",
+    "/Users/*/Library/**", "/a/**/**/b",
 ])
 func acceptsValidGlobs(glob: String) {
     expectAccepted(filePolicy(paths: [glob]))
@@ -97,6 +97,25 @@ func acceptsValidGlobs(glob: String) {
 ])
 func rejectsInvalidGlobs(glob: String) {
     expectInvalid(filePolicy(paths: [glob]), [.invalidGlob(rule: "r1", glob)])
+}
+
+@Test(arguments: ["~", "**"])
+func tildeAndDoubleStarAloneAccepted(glob: String) {
+    expectAccepted(filePolicy(paths: [glob]))
+    expectAccepted(filePolicy(except: [glob]))
+}
+
+@Test(arguments: [
+    "a/**/b", "a/b*c/d", "Documents/**", "*.log", "*", "tmp/x", ".", "./x", "../x", "~x", "~user/x", "x/~", " /x",
+])
+func unanchoredPatternRejected(glob: String) {
+    expectInvalid(filePolicy(paths: [glob]), [.invalidGlob(rule: "r1", glob)])
+    expectInvalid(filePolicy(except: [glob]), [.invalidGlob(rule: "r1", glob)])
+}
+
+@Test(arguments: ["~/x", "**/x", "**/**", "/x", "/"])
+func anchoredPatternsAreAccepted(glob: String) {
+    expectAccepted(filePolicy(paths: [glob]))
 }
 
 @Test func rejectsEmptyGlobString() {

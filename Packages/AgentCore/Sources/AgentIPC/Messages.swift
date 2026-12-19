@@ -38,6 +38,8 @@ public struct DaemonStatus: Codable, Sendable {
     public var lastFilterStopReason: String?
     /// Nil from a daemon that predates the setting.
     public var historyRetentionHours: Int?
+    /// Nil from a daemon without the file activity source.
+    public var activity: ActivityStatus?
 
     public init(
         version: String, snapshotRevision: UInt64, extensionConnected: Bool, extensionAppliedRevision: UInt64?,
@@ -52,15 +54,38 @@ public struct DaemonStatus: Codable, Sendable {
     }
 }
 
+/// The file activity source's health. The counters run since the daemon started.
+public struct ActivityStatus: Codable, Sendable, Equatable {
+    public enum State: String, Codable, Sendable {
+        case starting, running, degraded, noFullDiskAccess
+    }
+
+    public var state: State
+    /// The last exit or launch failure.
+    public var detail: String?
+    public var restarts: UInt64
+    public var decodeFailures: UInt64
+
+    public init(state: State, detail: String?, restarts: UInt64, decodeFailures: UInt64) {
+        self.state = state
+        self.detail = detail
+        self.restarts = restarts
+        self.decodeFailures = decodeFailures
+    }
+}
+
 public typealias LiveRow = FlowDelta
 
 public struct LiveUpdate: Codable, Sendable {
     public var rows: [LiveRow]
     public var isFullSnapshot: Bool
+    /// Nil from a daemon without the file activity source.
+    public var files: [FileRow]?
 
-    public init(rows: [LiveRow], isFullSnapshot: Bool) {
+    public init(rows: [LiveRow], isFullSnapshot: Bool, files: [FileRow]? = nil) {
         self.rows = rows
         self.isFullSnapshot = isFullSnapshot
+        self.files = files
     }
 }
 
@@ -248,7 +273,7 @@ public enum AuditKind: String, Codable, Sendable, CaseIterable {
         case "setHistoryRetention":
             .settings
         case "daemonStart", "daemonStop", "daemonUncleanStop", "filterStopped", "filterStarted", "auditLogReset",
-             "uninstall", "uninstallCancelled":
+             "uninstall", "uninstallCancelled", "fullDiskAccessLost", "fullDiskAccessRestored":
             .protection
         default:
             .other

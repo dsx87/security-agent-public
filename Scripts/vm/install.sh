@@ -71,6 +71,8 @@ fi
 sudo rm -rf /Applications/SecurityAgent.app
 sudo ditto -x -k /tmp/SecurityAgent.zip /Applications
 rm -f /tmp/SecurityAgent.zip
+# launchd keeps the old daemon running from the replaced bundle; restart it so daemon and app match.
+sudo launchctl kickstart -k system/com.igorpivnyk.SecurityAgent.daemon 2> /dev/null || true
 # Launching replaces an active extension, which restarts the filter, and sysextd then drops
 # filtered connections, this ssh session included. Open after the session has ended.
 nohup sh -c 'sleep 2; open /Applications/SecurityAgent.app' > /dev/null 2>&1 &
@@ -83,5 +85,6 @@ Approve in the VM GUI, if prompted:
   1. System Settings > General > Login Items & Extensions: allow the SecurityAgent daemon.
   2. Same pane: allow the SecurityAgent network extension.
   3. The "would like to filter network content" prompt: Allow.
+  4. Setup step 5: System Settings > Privacy & Security > Full Disk Access: turn on SecurityAgent (admin password).
 Check in the VM: systemextensionsctl list; sudo launchctl print system/com.igorpivnyk.SecurityAgent.daemon
 EOF

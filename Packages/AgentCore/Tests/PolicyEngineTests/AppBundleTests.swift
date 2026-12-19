@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 
-@testable import FilterCore
+@testable import PolicyEngine
 
 private let chromeHelper =
     "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/1/Helpers/"

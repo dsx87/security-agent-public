@@ -299,3 +299,64 @@ private func keys(_ rows: [LiveRow]) -> Set<FlowKey> { Set(rows.map(\.key)) }
         }
     }
 }
+
+// MARK: - File rows
+
+private func fileTable(perOriginLimit: Int = 200, globalLimit: Int = 20_000) -> LiveTable<FileKey, FileStats> {
+    LiveTable(table: KeyTable(perOriginLimit: perOriginLimit, globalLimit: globalLimit))
+}
+
+@Test func fileTableAccumulatesRowsAndKeepsWouldBlock() {
+    let live = fileTable()
+    let key = fileKey("/Users/alice/a")
+    live.merge([fileRow(key, fileStats(count: 2, wouldBlock: 1, first: 5, last: 6))])
+    live.merge([fileRow(key, fileStats(count: 3, wouldBlock: 2, first: 2, last: 9)), fileRow(key, fileStats(count: 1, first: 7, last: 7))])
+    #expect(live.rows(for: .admin) == [fileRow(key, fileStats(count: 6, wouldBlock: 3, first: 2, last: 9))])
+}
+
+@Test func foldedFileRowsKeepWouldBlockInTheLiveTable() {
+    let live = fileTable(perOriginLimit: 1)
+    live.merge([
+        fileRow(fileKey("/a"), fileStats(count: 1, wouldBlock: 1, first: 1, last: 1)),
+        fileRow(fileKey("/b"), fileStats(count: 2, wouldBlock: 2, first: 2, last: 2)),
+        fileRow(fileKey("/c"), fileStats(count: 4, wouldBlock: 0, first: 3, last: 3)),
+    ])
+    #expect(fileByKey(live.rows(for: .admin)) == [
+        fileKey("/a"): fileStats(count: 1, wouldBlock: 1, first: 1, last: 1),
+        fileKey("(other)"): fileStats(count: 6, wouldBlock: 2, first: 2, last: 3),
+    ])
+}
+
+@Test func fileTableScopesRowsAndChangesByProcessUID() {
+    let live = fileTable()
+    let own = fileKey("/own", uid: 501), other = fileKey("/other", uid: 502)
+    let viaApp = fileKey("/via-app", uid: 502, appUID: 501, launcherUID: 501)
+    live.merge([own, other, viaApp].map { fileRow($0, fileStats(first: 1, last: 1)) })
+    #expect(Set(live.rows(for: .user(501)).map(\.key.path)) == ["/own"])
+    #expect(Set(live.rows(for: .user(502)).map(\.key.path)) == ["/other", "/via-app"])
+    #expect(live.rows(for: .user(503)).isEmpty)
+    #expect(Set(live.rows(for: .admin).map(\.key.path)) == ["/own", "/other", "/via-app"])
+    #expect(Set(live.changes(since: 0, for: .user(501)).rows.map(\.key.path)) == ["/own"])
+}
+
+@Test func fileTableChangesReturnOnlyRowsMergedAfterTheSequence() {
+    let live = fileTable()
+    let a = fileKey("/a"), b = fileKey("/b")
+    live.merge([fileRow(a, fileStats(first: 1, last: 1)), fileRow(b, fileStats(first: 1, last: 1))])
+    let baseline = live.changes(since: 0, for: .admin)
+    #expect(Set(baseline.rows.map(\.key)) == [a, b])
+    live.merge([fileRow(b, fileStats(count: 4, first: 2, last: 2))])
+    let delta = live.changes(since: baseline.latest, for: .admin)
+    #expect(delta.rows.map(\.key) == [b])
+    #expect(delta.rows.first?.stats.count == 5, "a changed row carries its full stats, not the increment")
+    #expect(live.changes(since: delta.latest, for: .admin).rows.isEmpty)
+}
+
+@Test func flowAndFileTablesAreIndependent() {
+    let flows = LiveState()
+    let files = fileTable()
+    flows.merge([delta(flowKey(), flowStats(out: 1))])
+    files.merge([fileRow(fileKey(), fileStats())])
+    #expect(flows.rows(for: .admin).count == 1)
+    #expect(files.rows(for: .admin).count == 1)
+}

@@ -1,6 +1,7 @@
 import Foundation
 import FlowAggregation
 import PolicyEngine
+import PolicyModel
 import Testing
 
 private let k1 = key("a.example.com")
@@ -713,4 +714,125 @@ private func opened(
     #expect(FlowOutcome.allowed.rawValue == "allowed")
     #expect(FlowOutcome.blocked.rawValue == "blocked")
     #expect(FlowOutcome.wouldBlock.rawValue == "wouldBlock")
+}
+
+// MARK: - Generic key table over file keys
+
+private func fileOrigin(_ name: String) -> FlowOrigin { FlowOrigin(process: process(name), app: nil) }
+
+private func fileKey(_ path: String, _ op: FileOp = .read, origin: FlowOrigin = fileOrigin("cat")) -> FileKey {
+    FileKey(origin: origin, path: path, op: op)
+}
+
+private func fileStats(_ count: UInt64, _ wouldBlock: UInt64 = 0, first: Int = 0, last: Int? = nil) -> FileStats {
+    FileStats(count: count, wouldBlock: wouldBlock, firstSeen: ts(first), lastSeen: ts(last ?? first))
+}
+
+@Test func foldKeepsWouldBlock() {
+    var table = KeyTable<FileKey, FileStats>(perOriginLimit: 2, globalLimit: 100)
+    table.add(fileStats(1, 1, first: 10), to: fileKey("/a"))
+    table.add(fileStats(2, 0, first: 11), to: fileKey("/b"))
+    table.add(fileStats(4, 1, first: 12), to: fileKey("/c"))
+    table.add(fileStats(8, 1, first: 9, last: 20), to: fileKey("/d"))
+    table.add(fileStats(16, 0, first: 13), to: fileKey("/e", .write))
+    table.add(fileStats(32, 4, first: 14), to: fileKey("(other)"))
+    table.add(fileStats(64, 0, first: 15), to: fileKey("/a"))
+    #expect(table.stats == [
+        fileKey("/a"): fileStats(65, 1, first: 10, last: 15),
+        fileKey("/b"): fileStats(2, 0, first: 11),
+        fileKey("(other)"): fileStats(44, 6, first: 9, last: 20),
+        fileKey("(other)", .write): fileStats(16, 0, first: 13),
+    ], "past the per-origin cap rows fold into (origin, (other), op) and keep their summed count and would-block")
+}
+
+@Test func fileFoldReturnsTheSlotTheStatsLandedIn() {
+    var table = KeyTable<FileKey, FileStats>(perOriginLimit: 1, globalLimit: 100)
+    #expect(table.add(fileStats(1), to: fileKey("/a")) == fileKey("/a"))
+    #expect(table.add(fileStats(1), to: fileKey("/b", .delete)) == fileKey("(other)", .delete))
+    #expect(table.add(fileStats(1), to: fileKey("/a")) == fileKey("/a"))
+}
+
+@Test func fileFoldQuotaIsPerOriginAndSpansOps() {
+    var table = KeyTable<FileKey, FileStats>(perOriginLimit: 1, globalLimit: 100)
+    let other = fileOrigin("ssh")
+    table.add(fileStats(1), to: fileKey("/a", .read))
+    table.add(fileStats(1), to: fileKey("/a", .write))
+    table.add(fileStats(1), to: fileKey("/x", origin: other))
+    #expect(Set(table.stats.keys) == [fileKey("/a"), fileKey("(other)", .write), fileKey("/x", origin: other)])
+}
+
+@Test func fileTableEvictsLeastRecentlySeenPastTheGlobalCap() {
+    var table = KeyTable<FileKey, FileStats>(perOriginLimit: 100, globalLimit: 2)
+    table.add(fileStats(1, first: 5), to: fileKey("/old"))
+    table.add(fileStats(1, first: 9), to: fileKey("/newer"))
+    table.add(fileStats(1, first: 7), to: fileKey("/middle"))
+    #expect(Set(table.stats.keys) == [fileKey("/newer"), fileKey("/middle")])
+}
+
+@Test func fileTableDrainReturnsRowsOnceAndKeepsItsLimits() {
+    var table = KeyTable<FileKey, FileStats>(perOriginLimit: 1, globalLimit: 7)
+    table.add(fileStats(1, 1, first: 3), to: fileKey("/a"))
+    table.add(fileStats(2, 0, first: 4), to: fileKey("/b"))
+    let rows = table.drain()
+    #expect(Dictionary(uniqueKeysWithValues: rows.map { ($0.key, $0.stats) }) == [
+        fileKey("/a"): fileStats(1, 1, first: 3), fileKey("(other)"): fileStats(2, 0, first: 4),
+    ])
+    #expect(table.drain().isEmpty)
+    #expect(table.perOriginLimit == 1 && table.globalLimit == 7)
+    table.add(fileStats(1, first: 5), to: fileKey("/z"))
+    #expect(Set(table.stats.keys) == [fileKey("/z")], "the per-origin count starts again after a drain")
+}
+
+@Test func fileStatsMergeSaturatesAndKeepsTheSeenRange() {
+    var stats = fileStats(.max - 1, .max, first: 10, last: 20)
+    stats.merge(fileStats(5, 5, first: 4, last: 15))
+    #expect(stats == FileStats(count: .max, wouldBlock: .max, firstSeen: ts(4), lastSeen: ts(20)))
+}
+
+// MARK: - Row wire shape
+
+@Test func flowDeltaWireShapeIsUnchanged() throws {
+    let json = """
+        {"key":{"origin":{"process":{"isPlatform":false,"path":"/usr/bin/curl","uid":501}},"endpoint":"e.example",
+        "port":443,"transport":"tcp","direction":"outbound"},
+        "stats":{"bytesOut":1,"bytesIn":2,"allowedFlows":3,"blockedFlows":4,"wouldBlockFlows":5,"firstSeen":100,"lastSeen":200}}
+        """
+    let decoded = try JSONDecoder().decode(FlowDelta.self, from: Data(json.utf8))
+    var curl = ProcessIdentity.unknown(uid: 501)
+    curl.path = "/usr/bin/curl"
+    #expect(decoded == FlowDelta(
+        key: FlowKey(origin: FlowOrigin(process: curl, app: nil), endpoint: "e.example", port: 443, transport: .tcp, direction: .outbound),
+        stats: FlowStats(
+            bytesOut: 1, bytesIn: 2, allowedFlows: 3, blockedFlows: 4, wouldBlockFlows: 5,
+            firstSeen: Date(timeIntervalSinceReferenceDate: 100), lastSeen: Date(timeIntervalSinceReferenceDate: 200))))
+    let encoded = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(decoded)) as? [String: Any])
+    #expect(Set(encoded.keys) == ["key", "stats"])
+    let stats = try #require(encoded["stats"] as? [String: Any])
+    #expect(Set(stats.keys) == ["bytesOut", "bytesIn", "allowedFlows", "blockedFlows", "wouldBlockFlows", "firstSeen", "lastSeen"])
+    let key = try #require(encoded["key"] as? [String: Any])
+    #expect(Set(key.keys) == ["origin", "endpoint", "port", "transport", "direction"])
+}
+
+@Test func fileRowRoundTripsAsKeyAndStats() throws {
+    let row = FileRow(key: fileKey("/Users/alice/a", .rename), stats: fileStats(3, 2, first: 5, last: 9))
+    let data = try JSONEncoder().encode(row)
+    #expect(try JSONDecoder().decode(FileRow.self, from: data) == row)
+    let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    #expect(Set(object.keys) == ["key", "stats"])
+    let key = try #require(object["key"] as? [String: Any])
+    #expect(Set(key.keys) == ["origin", "path", "op"])
+    #expect(key["op"] as? String == "rename")
+    let stats = try #require(object["stats"] as? [String: Any])
+    #expect(Set(stats.keys) == ["count", "wouldBlock", "firstSeen", "lastSeen"])
+}
+
+@Test func launchedByIsPartOfAFileKeysIdentity() {
+    var origin = fileOrigin("rm")
+    let plain = FileKey(origin: origin, path: "/a", op: .delete)
+    origin.launchedBy = process("claude")
+    let launched = FileKey(origin: origin, path: "/a", op: .delete)
+    var table = KeyTable<FileKey, FileStats>(perOriginLimit: 10, globalLimit: 10)
+    table.add(fileStats(1), to: plain)
+    table.add(fileStats(1), to: launched)
+    #expect(table.stats.count == 2)
 }

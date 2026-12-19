@@ -1,6 +1,7 @@
 import Foundation
 import AgentIPC
 import FlowAggregation
+import PolicyEngine
 import PolicyModel
 import Synchronization
 import Testing
@@ -65,6 +66,7 @@ private final class Daemon: NSObject, DaemonServiceProtocol {
     var prompts: [AskPrompt] = []
     var answers: [AskReply] = []
     var histories: [(range: String, allUsers: Bool, authorization: Data)] = []
+    var fileHistories: [(range: String, allUsers: Bool, authorization: Data)] = []
 
     func status(_ reply: @escaping @Sendable (Data) -> Void) {
         reply(XPCCodec.encode(XPCResponse.ok(makeStatus())))
@@ -109,6 +111,18 @@ private final class Daemon: NSObject, DaemonServiceProtocol {
             reply(XPCCodec.encode(XPCResponse<[LiveRow]>.failure(XPCError(code: .invalidInput, message: "bad range"))))
         } else {
             reply(XPCCodec.encode(XPCResponse.ok([LiveRow(key: flowKey("h.example"), stats: flowStats(out: 1))])))
+        }
+    }
+    func fileHistory(_ range: String, allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        fileHistories.append((range, allUsers, authorization))
+        if HistoryRange(rawValue: range) == nil {
+            reply(XPCCodec.encode(XPCResponse<[FileRow]>.failure(XPCError(code: .invalidInput, message: "bad range"))))
+        } else {
+            let origin = FlowOrigin(process: processIdentity("cat"), app: nil, launchedBy: processIdentity("claude"))
+            let row = FileRow(
+                key: FileKey(origin: origin, path: "/h/file", op: .read),
+                stats: FileStats(count: 2, wouldBlock: 1, firstSeen: ts(1), lastSeen: ts(2)))
+            reply(XPCCodec.encode(XPCResponse<[FileRow]>.ok([row])))
         }
     }
     func ruleHits(_ reply: @escaping @Sendable (Data) -> Void) {
@@ -305,6 +319,36 @@ private final class Reply: Sendable {
     #expect(daemon.histories.map(\.range) == ["5m", "1h", "24h", "7d"])
     #expect(daemon.histories.map(\.allUsers) == [false, false, true, false])
     #expect(daemon.histories.map(\.authorization) == [Data([9]), Data([9]), Data([9]), Data()])
+}
+
+@Test func daemonServiceCarriesFileHistoryRanges() throws {
+    let daemon = Daemon()
+    let service: any DaemonServiceProtocol = daemon
+    let reply = Reply()
+
+    for range in HistoryRange.allCases {
+        service.fileHistory(range.rawValue, allUsers: range == .day, authorization: Data([9]), reply: reply.handler)
+    }
+    service.fileHistory("7d", allUsers: false, authorization: Data(), reply: reply.handler)
+
+    let received = reply.received
+    #expect(received.count == 4)
+    for index in 0...2 {
+        let rows = try #require(okValue(try unwrap(decoded(XPCResponse<[FileRow]>.self, received[index]))))
+        #expect(rows.map(\.key.path) == ["/h/file"])
+        #expect(rows.first?.key.origin.launchedBy == processIdentity("claude"))
+    }
+    #expect(failureValue(try #require(decoded(XPCResponse<[FileRow]>.self, received[3])))?.code == .invalidInput)
+    #expect(daemon.fileHistories.map(\.range) == ["5m", "1h", "24h", "7d"])
+    #expect(daemon.fileHistories.map(\.allUsers) == [false, false, true, false])
+    #expect(daemon.fileHistories.map(\.authorization) == [Data([9]), Data([9]), Data([9]), Data()])
+    #expect(daemon.histories.isEmpty, "file history is a separate method from flow history")
+}
+
+@Test func daemonServiceProtocolDeclaresFileHistoryWithItsArguments() {
+    let description = protocol_getMethodDescription(
+        DaemonServiceProtocol.self, Selector(("fileHistory:allUsers:authorization:reply:")), true, true)
+    #expect(description.name != nil)
 }
 
 @Test func daemonServiceSubscribePromptsRepliesWithAnEmptyListWhenNothingIsOpen() throws {

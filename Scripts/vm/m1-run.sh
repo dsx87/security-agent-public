@@ -55,8 +55,9 @@ wait_for() {
 }
 
 # The guest's /tmp is emptied on reboot; m1-check.sh must survive it for the post phase.
+# Start from an empty folder: every *.json in it is seeded as a policy.
 echo "== Copy policies and m1-check.sh to $VM ($ip)"
-g "mkdir -p m1"
+g "rm -rf m1 && mkdir m1"
 scp "${SSH_OPTS[@]}" -q "$ROOT"/Examples/policies/*.json "$ROOT/Scripts/vm/m1-check.sh" "$guest:m1/"
 
 echo "== Seed the policy store"
