@@ -16,6 +16,7 @@ struct AppSummary: Identifiable {
     let writes: UInt64
     let deletes: UInt64
     let wouldBlock: UInt64
+    let sensitive: UInt64
 }
 
 enum MonitorRange: Hashable {
@@ -88,7 +89,8 @@ enum MonitorRange: Hashable {
                     destinations: Set(rows.map(\.key.endpoint)).count, blocked: total?.blockedFlows ?? 0,
                     reads: Self.count(fileRows, ops: [.read]), writes: Self.count(fileRows, ops: [.write, .create]),
                     deletes: Self.count(fileRows, ops: [.delete]),
-                    wouldBlock: Self.sum([total?.wouldBlockFlows ?? 0, fileWouldBlock]))
+                    wouldBlock: Self.sum([total?.wouldBlockFlows ?? 0, fileWouldBlock]),
+                    sensitive: Self.sum(fileRows.map(\.stats.sensitive)))
             }
             .sorted {
                 switch $0.name.localizedStandardCompare($1.name) {

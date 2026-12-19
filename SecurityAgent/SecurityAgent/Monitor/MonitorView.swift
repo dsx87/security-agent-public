@@ -20,6 +20,7 @@ struct MonitorView: View {
                 TableColumn("Write") { Text($0.writes, format: .number) }
                 TableColumn("Delete") { Text($0.deletes, format: .number) }
                 TableColumn("Would block") { Text($0.wouldBlock, format: .number) }
+                TableColumn("Sensitive") { Text($0.sensitive, format: .number) }
             }
             .frame(minHeight: 160)
             TabView {
@@ -108,7 +109,16 @@ private struct FilesTab: View {
 
     var body: some View {
         Table(rows) {
-            TableColumn("Path") { Text($0.key.path) }
+            TableColumn("Path") { row in
+                HStack(spacing: 4) {
+                    if row.stats.sensitive > 0 {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .foregroundStyle(.orange)
+                            .accessibilityLabel("Sensitive")
+                    }
+                    Text(row.key.path)
+                }
+            }
             TableColumn("Op") { row in
                 HStack(spacing: 4) {
                     Text(row.key.op.rawValue)
