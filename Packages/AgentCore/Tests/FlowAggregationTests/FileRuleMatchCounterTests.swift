@@ -92,3 +92,9 @@ private func fileCount(
         #expect(total == expected[scope.kind], "\(scope.kind) \(scope.pattern)")
     }
 }
+
+@Test func opsMustMatch() {
+    let rows = [fileRow("/d/a", .write, count: 5)]
+    #expect(fileCount(filesRule(["/d/*"], ops: [.read]), rows) == 0)
+    #expect(fileCount(filesRule(["/d/*"], ops: [.read, .write]), rows) == 5)
+}

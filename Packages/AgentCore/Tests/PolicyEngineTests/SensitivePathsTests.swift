@@ -203,3 +203,20 @@ private let builtIn = SensitivePaths.builtIn
         for op in allOps { #expect(isSensitive(builtIn, path, op, by: stranger), "\(op) \(path)") }
     }
 }
+
+// MARK: - Process agreement
+
+@Test func chromeProfileIsSensitiveToABinaryPlantedInACopiedChromeBundle() {
+    let chromeApp = program("com.google.Chrome", team: "EQHXZ8M8AV", path: "/tmp/Google Chrome.app")
+    let planted = program("com.evil.x", team: "EVILTEAM01", path: "/tmp/Google Chrome.app/x")
+    let cookies = "/Users/alice/Library/Application Support/Google/Chrome/Default/Cookies"
+    #expect(isSensitive(builtIn, cookies, by: origin(planted, app: chromeApp)))
+}
+
+@Test func chromeProfileIsNotSensitiveToItsOwnSameTeamHelper() {
+    let chromeApp = program("com.google.Chrome", team: "EQHXZ8M8AV", path: "/Applications/Google Chrome.app")
+    let helper = program(
+        "com.google.Chrome.helper", team: "EQHXZ8M8AV", path: "/Applications/Google Chrome.app/Contents/Helper")
+    let cookies = "/Users/alice/Library/Application Support/Google/Chrome/Default/Cookies"
+    #expect(!isSensitive(builtIn, cookies, by: origin(helper, app: chromeApp)))
+}

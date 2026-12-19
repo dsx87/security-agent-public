@@ -18,7 +18,8 @@ public struct SensitivePaths: Sendable {
         }
 
         func matches(origin: FlowOrigin, op: FileOp, path: String, home: String?) -> Bool {
-            ops.contains(op) && glob?.matches(path, home: home) == true && !owners.contains { $0.matches(origin) }
+            ops.contains(op) && glob?.matches(path, home: home) == true
+                && !owners.contains { $0.matchesWithProcessAgreement(origin) }
         }
     }
 

@@ -45,7 +45,8 @@ public struct MuteList: Sendable {
     /// a rename). `~` patterns match under `home`, the process user's home.
     public func mutes(_ event: FileEvent, app: ProcessIdentity? = nil, home: String? = nil) -> Bool {
         if mutes(event.identity) { return true }
-        if apps.contains(where: { mutes(event.identity, app: app, by: $0) }) { return true }
+        let origin = FlowOrigin(process: event.identity, app: app)
+        if apps.contains(where: { $0.matchesWithProcessAgreement(origin) }) { return true }
         return !event.paths.isEmpty && event.paths.allSatisfy { mutes(path: $0, home: home) }
     }
 
@@ -56,18 +57,5 @@ public struct MuteList: Sendable {
 
     public func mutes(path: String, home: String? = nil) -> Bool {
         paths.contains { $0.matches(path, home: home) }
-    }
-
-    /// The enclosing app's signature is read from its bundle without a validity check, so a binary planted in a copied
-    /// bundle would match it. Through the app, the process (identified by eslogger) must agree: platform for a platform
-    /// entry, the same team for a signed one.
-    private func mutes(_ process: ProcessIdentity, app: ProcessIdentity?, by target: TargetMatch) -> Bool {
-        if target.matches(FlowOrigin(process: process, app: nil)) { return true }
-        guard let app, target.matches(FlowOrigin(process: app, app: nil)) else { return false }
-        switch target {
-        case .platform: return process.isPlatform
-        case .signed(_, let teamID): return process.teamID == teamID
-        case .path: return true
-        }
     }
 }

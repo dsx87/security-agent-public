@@ -996,6 +996,7 @@ func viewerWithoutACallerUIDIsNotAuthorized(allUsers: Bool) throws {
         ("unknown policy: audit", .setRuleAudit(policy: otherPolicyID, rule: "r2", audit: true)),
         ("unknown policy: delete rule", .deleteRule(policy: otherPolicyID, rule: "r2")),
         ("unknown policy: add rule", .addNetworkRule(policy: otherPolicyID, rule: netRule("r9"))),
+        ("unknown policy: add file rule", .addFileRule(policy: otherPolicyID, rule: fileRule("f9"))),
         ("unknown rule: audit", .setRuleAudit(policy: policyID, rule: "nope", audit: true)),
         ("unknown rule: delete", .deleteRule(policy: policyID, rule: "nope")),
         ("rule ids are case sensitive", .deleteRule(policy: policyID, rule: "R2")),

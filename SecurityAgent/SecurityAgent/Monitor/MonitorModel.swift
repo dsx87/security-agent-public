@@ -145,6 +145,7 @@ enum MonitorRange: Hashable {
     /// Mutes the overview row's app (`app ?? process`) for file activity.
     func muteApp(_ identity: ProcessIdentity) async {
         guard let entry = identity.targetEntry else { return }
+        errorMessage = nil
         do throws(XPCError) {
             _ = try await client.editMuteList(MuteListEdit(add: [.app(entry, name: DisplayName.forIdentity(identity))]))
         } catch {

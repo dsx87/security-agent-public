@@ -635,3 +635,62 @@ private func single(_ rules: String..., name: String = "P", n: Int = 1) throws -
         #expect(set.evaluate(origin: origin, flow: miss).verdict == .allow)
     }
 }
+
+// MARK: - Process agreement
+
+private func agreeProcess(
+    _ signingID: String?, team: String? = nil, platform: Bool = false, path: String = "/x/p", cdhash: String? = nil
+) -> ProcessIdentity {
+    ProcessIdentity(signingID: signingID, teamID: team, cdhash: cdhash, isPlatform: platform, path: path, uid: 501)
+}
+
+@Test func agreementDirectMatchOnProcessAlwaysCounts() {
+    let platform = TargetMatch.platform(signingID: "com.apple.Safari")
+    let signed = TargetMatch.signed(signingID: "com.example.app", teamID: "TEAMAAAAAA")
+    let path = TargetMatch.path("/x/p", cdhash: nil)
+    let unrelatedApp = agreeProcess("com.other", team: "OTHERTEAM1", path: "/other/app")
+    for (target, process) in [
+        (platform, agreeProcess("com.apple.Safari", platform: true)),
+        (signed, agreeProcess("com.example.app", team: "TEAMAAAAAA")),
+        (path, agreeProcess("anything")),
+    ] {
+        #expect(target.matchesWithProcessAgreement(FlowOrigin(process: process, app: nil)), "\(target) without app")
+        #expect(target.matchesWithProcessAgreement(FlowOrigin(process: process, app: unrelatedApp)), "\(target) with other app")
+    }
+}
+
+@Test func agreementPlatformAppNeedsPlatformProcess() {
+    let target = TargetMatch.platform(signingID: "com.apple.Safari")
+    let app = agreeProcess("com.apple.Safari", platform: true, path: "/Applications/Safari.app")
+    let planted = agreeProcess("com.evil.x", team: "EVILTEAM01", platform: false, path: "/tmp/Safari.app/x")
+    let helper = agreeProcess("com.apple.Safari.helper", platform: true, path: "/Applications/Safari.app/h")
+    #expect(!target.matchesWithProcessAgreement(FlowOrigin(process: planted, app: app)))
+    #expect(target.matchesWithProcessAgreement(FlowOrigin(process: helper, app: app)))
+    #expect(target.matches(FlowOrigin(process: planted, app: app)), "plain matches still takes the app on its word")
+}
+
+@Test func agreementSignedAppNeedsSameTeamProcess() {
+    let target = TargetMatch.signed(signingID: "com.google.Chrome", teamID: "EQHXZ8M8AV")
+    let app = agreeProcess("com.google.Chrome", team: "EQHXZ8M8AV", path: "/Applications/Google Chrome.app")
+    let otherTeam = agreeProcess("com.evil.x", team: "EVILTEAM01", path: "/tmp/Google Chrome.app/x")
+    let unsigned = agreeProcess("com.evil.y", team: nil, path: "/tmp/Google Chrome.app/y")
+    let sameTeamHelper = agreeProcess("com.google.Chrome.helper", team: "EQHXZ8M8AV", path: "/Applications/Google Chrome.app/h")
+    #expect(!target.matchesWithProcessAgreement(FlowOrigin(process: otherTeam, app: app)))
+    #expect(!target.matchesWithProcessAgreement(FlowOrigin(process: unsigned, app: app)))
+    #expect(target.matchesWithProcessAgreement(FlowOrigin(process: sameTeamHelper, app: app)))
+}
+
+@Test func agreementPathAppNeedsNothingMore() {
+    let target = TargetMatch.path("/Applications/Tool.app", cdhash: nil)
+    let app = agreeProcess("com.example.tool", path: "/Applications/Tool.app")
+    let helper = agreeProcess(nil, team: nil, path: "/Applications/Tool.app/Contents/MacOS/helper")
+    #expect(target.matchesWithProcessAgreement(FlowOrigin(process: helper, app: app)))
+}
+
+@Test func agreementFalseWhenNeitherProcessNorAppMatches() {
+    let target = TargetMatch.signed(signingID: "com.example.app", teamID: "TEAMAAAAAA")
+    let process = agreeProcess("com.other", team: "TEAMAAAAAA")
+    let app = agreeProcess("com.another", team: "TEAMAAAAAA")
+    #expect(!target.matchesWithProcessAgreement(FlowOrigin(process: process, app: app)))
+    #expect(!target.matchesWithProcessAgreement(FlowOrigin(process: process, app: nil)))
+}
