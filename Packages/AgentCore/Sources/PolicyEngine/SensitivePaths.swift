@@ -7,32 +7,19 @@ public struct SensitivePaths: Sendable {
         public let ops: Set<FileOp>
         /// Apps whose access to the location is normal.
         public let owners: [TargetMatch]
-        /// System services count as owners: the origin's process is a platform binary under /System, /usr/libexec or
-        /// /usr/sbin.
-        public let systemOwned: Bool
         private let glob: PathGlob?
 
         /// A pattern `PathGlob` rejects never matches.
-        public init(_ pattern: String, ops: Set<FileOp>, owners: [TargetMatch] = [], systemOwned: Bool = false) {
+        public init(_ pattern: String, ops: Set<FileOp>, owners: [TargetMatch] = []) {
             self.pattern = pattern
             self.ops = ops
             self.owners = owners
-            self.systemOwned = systemOwned
             glob = PathGlob(pattern)
         }
 
         func matches(origin: FlowOrigin, op: FileOp, path: PathGlob.Prepared, home: PathGlob.Prepared?) -> Bool {
             ops.contains(op) && glob?.matches(path, home: home) == true
-                && !(systemOwned && Self.isSystemService(origin.process))
                 && !owners.contains { $0.matchesWithProcessAgreement(origin) }
-        }
-
-        // Daemons live under /System, /usr/libexec and /usr/sbin and can't be aimed at a file. Command-line tools
-        // that can (/bin, /usr/bin, Command Line Tools under /Library/Developer) are platform too, so they stay
-        // sensitive. Non-platform binaries can't claim platform. Only the process counts, never the enclosing app.
-        private static func isSystemService(_ process: ProcessIdentity) -> Bool {
-            process.isPlatform
-                && ["/System/", "/usr/libexec/", "/usr/sbin/"].contains { process.path.hasPrefix($0) }
         }
     }
 
@@ -52,8 +39,22 @@ public struct SensitivePaths: Sendable {
         // Reading these is routine (every shell reads ~/.zshrc); changing them is the risk.
         let change: Set<FileOp> = [.write, .create, .delete, .rename]
         let every: Set<FileOp> = [.read, .write, .create, .delete, .rename, .exec]
-        // Safari runs from the App cryptex under /System on macOS 15; the owner also covers /Applications/Safari.app.
-        let safari: [TargetMatch] = [.platform(signingID: "com.apple.Safari")]
+        // Apple daemons seen reading these on a macOS 15 VM (2026-12-19). A platform entry matches the process only,
+        // so a copied tool in a fake bundle can't claim one. Command-line tools that can be aimed at a file (security,
+        // cat, sqlite3, tclsh, PlistBuddy, sftp-server) are deliberately absent. An unlisted daemon shows as sensitive.
+        let keychain: [TargetMatch] = [
+            "com.apple.securityd", "com.apple.secd", "com.apple.trustd", "com.apple.networkserviceproxy",
+            "com.apple.identityservicesd", "com.apple.accountsd", "com.apple.sharingd", "com.apple.talagent",
+            "com.apple.assistantd", "com.apple.dataaccess.dataaccessd", "com.apple.security.XPCKeychainSandboxCheck",
+            "com.apple.Spotlight", "com.apple.Safari",
+        ].map { .platform(signingID: $0) }
+        let safari: [TargetMatch] = [
+            "com.apple.Safari", "com.apple.Safari.History", "com.apple.Safari.PasswordBreachAgent",
+            "com.apple.SafariBookmarksSyncAgent", "com.apple.WebKit.Networking", "com.apple.WebKit.GPU",
+            "com.apple.WebKit.WebContent", "com.apple.cfprefsd", "com.apple.containermanagerd", "com.apple.cloudd",
+            "com.apple.deleted", "com.apple.syncdefaultsd", "com.apple.UserEventAgent", "com.apple.localizationswitcherd",
+            "com.apple.ScopedBookmarkAgent", "com.apple.appkit.xpc.openAndSavePanelService",
+        ].map { .platform(signingID: $0) }
         // Unverified: third-party signing and team ids from each vendor's published signature, not checked on a VM.
         let chrome: [TargetMatch] = [.signed(signingID: "com.google.Chrome", teamID: "EQHXZ8M8AV")]
         let firefox: [TargetMatch] = [.signed(signingID: "org.mozilla.firefox", teamID: "43AQ936H96")]
@@ -88,9 +89,9 @@ public struct SensitivePaths: Sendable {
             Entry("~/.cargo/credentials.toml", ops: every),
             Entry("**/.env", ops: every),
             Entry("**/.env.*", ops: every),
-            Entry("~/Library/Keychains/**", ops: every, systemOwned: true),
-            Entry("~/Library/Safari/**", ops: every, owners: safari, systemOwned: true),
-            Entry("~/Library/Containers/com.apple.Safari/**", ops: every, owners: safari, systemOwned: true),
+            Entry("~/Library/Keychains/**", ops: every, owners: keychain),
+            Entry("~/Library/Safari/**", ops: every, owners: safari),
+            Entry("~/Library/Containers/com.apple.Safari/**", ops: every, owners: safari),
             Entry("~/Library/Application Support/Google/Chrome/**", ops: every, owners: chrome),
             Entry("~/Library/Application Support/Firefox/Profiles/**", ops: every, owners: firefox),
             Entry("~/Library/Application Support/Arc/**", ops: every, owners: arc),
