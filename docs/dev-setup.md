@@ -518,8 +518,10 @@ CPU check (sa-dev):
 ### Results
 
 - `m1-run.sh`: pre and post phases exit 0. An in-place upgrade from a pre-M3A-merge build needed a reboot and reopening the app in the console session before the new extension activated.
-- Noise check, round 1: 11 Apple platform daemons read the login Keychain (networkserviceproxy 1 339 events, identityservicesd, accountsd, sharingd, and others), and 14 hit Safari's data (WebKit.Networking, WebKit.GPU, cfprefsd, containermanagerd, cloudd, Safari agents in the App cryptex, and others). Ruling: Keychains, browser profiles and `~/.ssh` are owned by system services, a platform process (its own identity, never via the enclosing app) outside `/bin` and `/usr/bin`. Apple signing-id owners removed.
-- Noise check, round 2 (5 min Safari, 3 shells, `git config --global`, `ssh -V`, `security find-identity`): the only sensitive row is `/usr/bin/security` reading the login keychain. Kept on purpose, since it can be aimed at the keychain. Shells reading `.zshrc` add no count.
+- Noise check, round 1 (Apple signing-id owners): too noisy. 11 Apple platform daemons read the login Keychain (networkserviceproxy 1 339 events, identityservicesd, accountsd, sharingd, and others), and 14 hit Safari's data (WebKit.Networking, WebKit.GPU, cfprefsd, containermanagerd, cloudd, Safari agents in the App cryptex, and others).
+- Noise check, round 2 (owner = platform process outside `/bin` and `/usr/bin`; 5 min Safari, 3 shells, `git config --global`, `ssh -V`, `security find-identity`): too loose. Command Line Tools `git` and `python3` (`/Library/Developer/CommandLineTools`) read `~/.ssh/id_ed25519` unflagged. The only sensitive row in the noise run was `/usr/bin/security` reading the login keychain, kept on purpose since it can be aimed at the keychain. Shells reading `.zshrc` add no count.
+- Round 3 (allow-list `/System`, `/usr/libexec`, `/usr/sbin`): review found leaks. `/usr/bin/tclsh` resolves to a platform binary under `/System`, and `sftp-server`, `jsc` and `PlistBuddy` can be aimed at the files there.
+- Final (explicit `.platform` signing-id owner lists for Keychains and Safari data, from the daemons seen on sa-dev, matched on the process only; see [Sensitive list (M3 Part B)](#sensitive-list-m3-part-b)). Final sa-dev noise recheck, on the round 3 build before the explicit lists (the lists cover every reader recorded on sa-dev that day, checked offline against history): only `security` (keychain), `cat` and CLT `git` (private key) and `sshd-session` (`authorized_keys`, from the test's own SSH logins) flagged. `m1-run.sh` passed pre and post on that build. The explicit-list build was not installed: notarization failed (the host keychain no longer returned the `sa-notary` profile), so the final lists have no VM run of their own.
 - `cat ~/.ssh/id_ed25519` gives a sensitive read row. `echo >> ~/.zshrc` gives sensitive create and write rows for zsh. A new shell's read is not sensitive.
 - One `cat` of 250 files, then a new `~/.ssh` file: 200 named rows, plus `(other)` with count 57 and sensitive 1 in history.
 - CPU, first run (clean release build of `Packages/AgentCore`, Debug app build): daemon 23.1 % + eslogger 9.9 % = 33.0 %, over 30 %. A sample put `SensitivePaths.isSensitive` at about 89 % of the pipeline. Ruling: `PathGlob.Prepared` and a pre-check, about 7.7× faster per path in a Debug microbenchmark.
@@ -527,13 +529,37 @@ CPU check (sa-dev):
 - Not run (needs the VM GUI): Monitor highlight, column and filter; Live view of the folded row; rule from selection (sheet, history count, would-block counts); Settings mute list with the admin prompt and Change log entry; Mute app; standard-user denial.
 - sa-26 (macOS 26) not run: the app there has no daemon or extension registered and needs the GUI Setup steps.
 
+## Sensitive list (M3 Part B)
+
+The built-in list in `PolicyEngine/SensitivePaths.swift` (`SensitivePaths.builtIn`). `~` is the event user's home. Ops `change` = write, create, delete, rename; `every` = read, write, create, delete, rename, exec. Display only.
+
+| Pattern | Ops | Owners (not sensitive when matched) |
+|---|---|---|
+| `~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.bashrc`, `~/.bash_profile`, `~/.profile`, `~/.gitconfig`, `~/.cargo/config.toml`, `~/.claude/settings.json`, `~/.claude.json`, `~/Library/Application Support/Code/User/settings.json`, `~/Library/LaunchAgents/**`, `/Library/LaunchAgents/**`, `/Library/LaunchDaemons/**`, `/private/var/at/**` | change | none |
+| `~/.ssh/**`, `~/.aws/**`, `~/.config/gcloud/**`, `~/.kube/**`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.cargo/credentials.toml`, `**/.env`, `**/.env.*` | every | none |
+| `~/Library/Keychains/**` | every | Keychain list (platform) |
+| `~/Library/Safari/**`, `~/Library/Containers/com.apple.Safari/**` | every | Safari list (platform) |
+| `~/Library/Application Support/Google/Chrome/**` | every | `com.google.Chrome`, team `EQHXZ8M8AV` |
+| `~/Library/Application Support/Firefox/Profiles/**` | every | `org.mozilla.firefox`, team `43AQ936H96` |
+| `~/Library/Application Support/Arc/**` | every | `company.thebrowser.Browser`, team `S6N382Y83G` |
+| `~/Library/Application Support/BraveSoftware/**` | every | `com.brave.Browser`, team `KL8N8XSYF4` |
+
+Platform owners match the process signing ID only (see [Known limits (M3 Part B)](#known-limits-m3-part-b)). Browser owners are unverified (same section).
+
+- Keychain list: `com.apple.securityd`, `com.apple.secd`, `com.apple.trustd`, `com.apple.networkserviceproxy`, `com.apple.identityservicesd`, `com.apple.accountsd`, `com.apple.sharingd`, `com.apple.talagent`, `com.apple.assistantd`, `com.apple.dataaccess.dataaccessd`, `com.apple.security.XPCKeychainSandboxCheck`, `com.apple.Spotlight`, `com.apple.Safari`, `com.apple.ScopedBookmarkAgent`.
+- Safari list: `com.apple.Safari`, `com.apple.Safari.History`, `com.apple.Safari.PasswordBreachAgent`, `com.apple.SafariBookmarksSyncAgent`, `com.apple.WebKit.Networking`, `com.apple.WebKit.GPU`, `com.apple.WebKit.WebContent`, `com.apple.cfprefsd`, `com.apple.containermanagerd`, `com.apple.cloudd`, `com.apple.deleted`, `com.apple.syncdefaultsd`, `com.apple.UserEventAgent`, `com.apple.localizationswitcherd`, `com.apple.ScopedBookmarkAgent`, `com.apple.appkit.xpc.openAndSavePanelService`, `com.apple.runningboardd`, `com.apple.Safari.SafariLinkExtension`, `com.apple.Safari.SafariWidgetExtension`, `com.apple.Safari.SearchHelper`, `com.apple.AuthenticationServicesCore.AuthenticationServicesAgent`.
+
+Both lists were taken from the daemons seen on sa-dev (2026-12-19). Unlisted daemons show as sensitive (see [Known limits (M3 Part B)](#known-limits-m3-part-b)).
+
 ## Known limits (M3 Part B)
 
 - The sensitive list is built in and not editable (MVP §4). Sensitive is display only: recording, rules and would-block counts are the same with or without it.
 - Browser owners other than Safari are unverified. Chrome, Firefox, Arc and Brave signing and team ids come from vendors' published signatures and are not checked on a VM (`SensitivePaths.swift`).
-- System services are exempt on Keychains, `~/.ssh`, Safari's profile and the other browser profiles. A platform tool outside `/bin` and `/usr/bin` aimed at them (for example `/usr/libexec/PlistBuddy`) is not shown.
+- An Apple daemon missing from the owner lists (for example on macOS 26, or with iCloud signed in) shows as sensitive.
+- `sshd-session` reading `authorized_keys` shows at each SSH login. `security` reading the keychain shows (deliberate).
 - `~` is the home of the event's user (the process uid). `sudo cat /Users/alice/.ssh/id_ed25519` (root) or another user reading alice's keys is not counted.
-- Owners and app mute entries matched through the enclosing app need the process to agree (platform, or the same team). The app bundle's signature is read without a validity check, so a muted app's helper signed by another team is not muted.
+- A `.platform` owner or app mute entry matches the process only, never through the enclosing app. A copied Apple tool stays a platform binary, and **Mute app** on a platform app does not mute its in-bundle platform helpers. A `.signed` entry through the app needs the process to have the same team.
+- The app bundle's signature is read without a validity check (`CodeIdentity.identity(of:uid:)`). A muted app's helper signed by another team is not muted.
 - Claude Code's own `~/.claude.json` writes show as sensitive.
 - A folded row shows that sensitive activity happened, not which file. LRU eviction at the global caps can drop sensitive rows like any other.
 - A literal `*` in a path acts as a wildcard in a rule from selection, since `PathGlob` has no escape. Rule-from-selection counts are lower bounds.
