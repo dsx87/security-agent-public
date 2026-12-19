@@ -207,6 +207,8 @@
             "now=$(date +%Y%m%d.%H%M%S)",
             "version=$CURRENT_PROJECT_VERSION.${now%.*}.$((10#${now#*.}))",
             "/usr/libexec/PlistBuddy -c \"Set :CFBundleVersion $version\" \"$TARGET_BUILD_DIR/$INFOPLIST_PATH\"",
+            "# The Mach service name must end with both versions too; see AgentIdentifiers.filterMachService(inInfo:).",
+            "/usr/libexec/PlistBuddy -c \"Set :NetworkExtension:NEMachServiceName $DEVELOPMENT_TEAM.$BUNDLE_ID_PREFIX.filter.xpc.$MARKETING_VERSION.$version\" \"$TARGET_BUILD_DIR/$INFOPLIST_PATH\"",
             "echo \"$version\" > \"$DERIVED_FILE_DIR/stamped-build-version\"",
           ],
         },
