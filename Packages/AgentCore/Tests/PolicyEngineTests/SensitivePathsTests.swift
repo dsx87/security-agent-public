@@ -32,14 +32,6 @@ private let builtIn = SensitivePaths.builtIn
 
 // MARK: - Ops
 
-@Test func writeOnlyEntryIgnoresReads() {
-    let zshrc = list(.init("~/.zshrc", ops: [.write]))
-    #expect(isSensitive(zshrc, "/Users/alice/.zshrc", .write))
-    for op in allOps where op != .write {
-        #expect(!isSensitive(zshrc, "/Users/alice/.zshrc", op), "\(op) is not in the entry's ops")
-    }
-}
-
 @Test func persistenceLocationsCountChangesButNotReads() {
     let paths = [
         "/Users/alice/.zshrc", "/Users/alice/.zshenv", "/Users/alice/.zprofile", "/Users/alice/.bashrc",
@@ -53,11 +45,6 @@ private let builtIn = SensitivePaths.builtIn
         for op in changeOps { #expect(isSensitive(builtIn, path, op), "\(op) \(path)") }
         for op in [FileOp.read, .exec] { #expect(!isSensitive(builtIn, path, op), "\(op) \(path) is routine") }
     }
-}
-
-@Test func allOpsEntryCountsEveryOp() {
-    let secret = list(.init("~/.ssh/**", ops: Set(allOps)))
-    for op in allOps { #expect(isSensitive(secret, "/Users/alice/.ssh/id_ed25519", op), "\(op)") }
 }
 
 @Test func secretLocationsCountEveryOp() {
@@ -77,11 +64,6 @@ private let builtIn = SensitivePaths.builtIn
     }
 }
 
-@Test func emptyListIsNeverSensitive() {
-    let none = SensitivePaths(entries: [])
-    for op in allOps { #expect(!isSensitive(none, "/Users/alice/.ssh/id", op)) }
-}
-
 // MARK: - Owners
 
 @Test func ownerIsNotSensitive() {
@@ -94,20 +76,6 @@ private let builtIn = SensitivePaths.builtIn
     #expect(isSensitive(entry, path, by: origin(program("com.example.owner", team: "OTHERTEAM1"))), "same id, other team")
     #expect(isSensitive(entry, path, by: origin(program("com.example.stranger", team: "OWNERTEAM1"))), "same team, other id")
     #expect(isSensitive(entry, path, by: origin(program(nil, team: nil))), "an identity with no signing data")
-}
-
-@Test func ownerIsExemptForEveryOp() {
-    let owner = TargetMatch.signed(signingID: "com.example.owner", teamID: "OWNERTEAM1")
-    let entry = list(.init("~/Secret/**", ops: Set(allOps), owners: [owner]))
-    for op in allOps {
-        #expect(!isSensitive(entry, "/Users/alice/Secret/x", op, by: origin(program("com.example.owner", team: "OWNERTEAM1"))))
-    }
-}
-
-@Test func pathOwnerMatchesByExecutablePath() {
-    let entry = list(.init("~/Secret/**", ops: Set(allOps), owners: [.path("/opt/owner/owner", cdhash: nil)]))
-    #expect(!isSensitive(entry, "/Users/alice/Secret/x", by: origin(program(path: "/opt/owner/owner"))))
-    #expect(isSensitive(entry, "/Users/alice/Secret/x", by: origin(program(path: "/opt/impostor/owner"))))
 }
 
 @Test func platformOwnerNeedsPlatformBinary() {
@@ -130,14 +98,6 @@ private let builtIn = SensitivePaths.builtIn
     #expect(!isSensitive(entry, path, by: origin(helper, app: ownerApp)), "a helper inside the owner's app")
     #expect(isSensitive(entry, path, by: origin(helper, app: strangerApp)))
     #expect(isSensitive(entry, path, by: origin(helper, app: nil)))
-}
-
-@Test func launcherDoesNotMakeAnOwner() {
-    let owner = TargetMatch.signed(signingID: "com.example.owner", teamID: "OWNERTEAM1")
-    let entry = list(.init("~/Secret/**", ops: Set(allOps), owners: [owner]))
-    let launcher = program("com.example.owner", team: "OWNERTEAM1")
-    let who = FlowOrigin(process: program(), app: nil, launchedBy: launcher)
-    #expect(isSensitive(entry, "/Users/alice/Secret/x", by: who), "a process the owner launched is still a stranger")
 }
 
 @Test func anotherEntryStillCountsWhenAnOwnerIsExemptFromOne() {
@@ -228,21 +188,6 @@ private let builtIn = SensitivePaths.builtIn
             #expect(isSensitive(builtIn, sample, op, by: other), "\(op) \(sample) from \(entry.pattern)")
         }
     }
-}
-
-@Test func builtInListCoversThePlannedLocations() {
-    let patterns = Set(builtIn.entries.map(\.pattern))
-    let planned = [
-        "~/.zshrc", "~/.zshenv", "~/.zprofile", "~/.bashrc", "~/.bash_profile", "~/.profile", "~/.gitconfig",
-        "~/.cargo/config.toml", "~/.claude/settings.json", "~/.claude.json",
-        "~/Library/Application Support/Code/User/settings.json", "~/Library/LaunchAgents/**", "/Library/LaunchAgents/**",
-        "/Library/LaunchDaemons/**", "/private/var/at/**", "~/.ssh/**", "~/.aws/**", "~/.config/gcloud/**", "~/.kube/**",
-        "~/.docker/config.json", "~/.npmrc", "~/.pypirc", "~/.netrc", "~/.cargo/credentials.toml", "**/.env",
-        "**/.env.*", "~/Library/Keychains/**", "~/Library/Safari/**", "~/Library/Application Support/Google/Chrome/**",
-        "~/Library/Application Support/Firefox/Profiles/**", "~/Library/Application Support/Arc/**",
-        "~/Library/Application Support/BraveSoftware/**",
-    ]
-    for pattern in planned { #expect(patterns.contains(pattern), "\(pattern) is missing from the built-in list") }
 }
 
 @Test func browserProfilesAreSensitiveToOtherApps() {

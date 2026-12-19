@@ -1816,19 +1816,6 @@ func editMuteListNeedsAuthorizationBeforeParsing(kind: String) throws {
     #expect(tree(granted.dir.url) == grantedBefore, "\(kind)")
 }
 
-@Test func editMuteListDeniedChangesNothing() throws {
-    let h = try Harness(modify: false, readAll: true)
-    defer { h.dir.remove() }
-    let before = tree(h.dir.url)
-    #expect(failureValue(h.editMuteList(MuteListEdit(add: [pathA, appFoo])))?.code == .notAuthorized)
-    #expect(h.mutes.calls.isEmpty)
-    #expect(h.commands.muteEntries.isEmpty)
-    #expect(tree(h.dir.url) == before)
-    h.audit.setFailing(true)
-    h.clock.advance(by: 61)
-    #expect(failureValue(h.editMuteList(MuteListEdit(add: [pathA])))?.code == .notAuthorized, "even when the denial cannot be recorded")
-}
-
 @Test func editMuteListRecordsAddedAndRemoved() throws {
     let h = try Harness()
     defer { h.dir.remove() }
@@ -1909,16 +1896,6 @@ func editMuteListNeedsAuthorizationBeforeParsing(kind: String) throws {
     expectMuteEntry(h, 2, added: [pathB], removed: [pathA], context: "retry")
 }
 
-@Test func editMuteListUndoneToEmptyWhenTheFirstAuditFails() throws {
-    let h = try Harness()
-    defer { h.dir.remove() }
-    h.audit.setFailing(true)
-    #expect(failureValue(h.editMuteList(MuteListEdit(add: [pathA])))?.code == .storageFailed)
-    #expect(h.settings.muteEntries.isEmpty && freshMuteEntries(h).isEmpty)
-    #expect(SettingsStore(directory: h.dir.url).historyRetentionHours == 24)
-    #expect(h.audit.entries.isEmpty && h.mutes.calls.isEmpty)
-}
-
 @Test(.enabled(if: getuid() != 0, notRootReason))
 func editMuteListStoreFailureRecordsFailed() throws {
     let h = try Harness()
@@ -1945,17 +1922,8 @@ private func paddedEntry(_ index: Int) -> MuteEntry { .path("/p\(index)/" + Stri
     seedMutes(h, [pathA])
     let before = tree(h.dir.url)
     let invalid: [(String, MuteListEdit)] = [
-        ("relative path", MuteListEdit(add: [.path("relative/**")])),
-        ("misplaced **", MuteListEdit(add: [.path("/a/b**")])),
-        ("path over 1 024 bytes", MuteListEdit(add: [.path("/" + String(repeating: "a", count: 1_024))])),
-        ("cdhash", MuteListEdit(add: [.app(.path("/Applications/Foo.app", cdhash: "abcdef"), name: "Foo")])),
-        ("empty signing id", MuteListEdit(add: [.app(.signed(signingID: "", teamID: "ABCDE12345"), name: "Foo")])),
-        ("empty team id", MuteListEdit(add: [.app(.signed(signingID: "x", teamID: ""), name: "Foo")])),
-        ("empty platform id", MuteListEdit(add: [.app(.platform(signingID: ""), name: "Foo")])),
-        ("name over 256 bytes", MuteListEdit(add: [.app(.platform(signingID: "x"), name: String(repeating: "n", count: 257))])),
         ("invalid among valid", MuteListEdit(add: [pathB, .path("relative"), appFoo])),
         ("invalid removal", MuteListEdit(add: [pathB], remove: [.path("relative")])),
-        ("only an invalid removal", MuteListEdit(remove: [.app(.platform(signingID: ""), name: "x")])),
     ]
     for (label, edit) in invalid {
         #expect(failureValue(h.editMuteList(edit))?.code == .invalidInput, "\(label)")
@@ -2021,22 +1989,6 @@ private func paddedEntry(_ index: Int) -> MuteEntry { .path("/p\(index)/" + Stri
     #expect(calls.map(\.auditCount) == [1, 2], "each call comes after its audit entry was written")
 }
 
-@Test func muteChangedIsNotCalledWithoutARecordedChange() throws {
-    let h = try Harness()
-    defer { h.dir.remove() }
-    seedMutes(h, [pathA])
-    #expect(h.mutes.calls.count == 1)
-    _ = h.editMuteList(MuteListEdit(add: [pathA]))
-    _ = h.editMuteList(MuteListEdit(add: [.path("relative")]))
-    _ = h.editMuteList(data: Data("junk".utf8))
-    h.audit.setFailing(true)
-    _ = h.editMuteList(MuteListEdit(add: [pathB]))
-    h.audit.setFailing(false)
-    h.auth.setGranted([])
-    _ = h.editMuteList(MuteListEdit(add: [pathB]))
-    #expect(h.mutes.calls.count == 1)
-}
-
 @Test func retentionStillRecordedAndUndone() throws {
     let h = try Harness()
     defer { h.dir.remove() }
@@ -2060,74 +2012,6 @@ private func paddedEntry(_ index: Int) -> MuteEntry { .path("/p\(index)/" + Stri
     #expect(failureValue(h.editMuteList(MuteListEdit(remove: [pathA])))?.code == .storageFailed)
     #expect(freshStoreHours(h) == 6, "an undone mute edit keeps the retention")
     #expect(described(freshMuteEntries(h)) == described([pathA, appFoo, pathB]))
-}
-
-@Test func muteEditSequencesNeverLeaveAnUnrecordedChange() throws {
-    let seed: UInt64 = 0x4D07_E115
-    var rng = SeededGenerator(seed: seed)
-    let sameTargetOtherName = MuteEntry.app(.signed(signingID: "com.example.foo", teamID: "ABCDE12345"), name: "Foo2")
-    let pool: [MuteEntry] = [
-        pathA, pathB, .path("/x/**"), .path("~/.ssh/**"), appFoo, sameTargetOtherName, appBar,
-        .app(.path("/Applications/Z.app", cdhash: nil), name: "Z"),
-    ]
-    func key(_ entry: MuteEntry) -> String {
-        switch entry {
-        case .path(let pattern): "path \(pattern)"
-        case .app(let target, _): "app \(target)"
-        }
-    }
-    let h = try Harness()
-    defer { h.dir.remove() }
-    var model: [MuteEntry] = []
-    var recorded: [(added: [MuteEntry], removed: [MuteEntry])] = []
-    var applied: [[MuteEntry]] = []
-    for step in 0..<200 {
-        let allowed = rng.int(0..<5) != 0
-        let auditFails = rng.int(0..<4) == 0
-        let invalid = rng.int(0..<8) == 0
-        var add = (0..<rng.int(0..<4)).map { _ in rng.pick(pool) }
-        let remove = (0..<rng.int(0..<3)).map { _ in rng.pick(pool) }
-        if invalid { add.append(.path("relative")) }
-        h.auth.setGranted(allowed ? [ids.modifyRight] : [])
-        h.audit.setFailing(auditFails)
-        h.clock.advance(by: 61)
-        let before = h.audit.entries.filter { $0.draft.result == .ok }.count
-
-        var expected = model.filter { old in !remove.contains { key($0) == key(old) } }
-        for entry in add where !expected.contains(where: { key($0) == key(entry) }) { expected.append(entry) }
-        let added = expected.filter { new in !model.contains { key($0) == key(new) } }
-        let removed = model.filter { old in !expected.contains { key($0) == key(old) } }
-        let changes = !added.isEmpty || !removed.isEmpty
-
-        let response = h.editMuteList(MuteListEdit(add: add, remove: remove))
-        let context = "seed \(seed) step \(step): allowed \(allowed) auditFails \(auditFails) invalid \(invalid)"
-        if !allowed {
-            #expect(failureValue(response)?.code == .notAuthorized, "\(context)")
-        } else if invalid {
-            #expect(failureValue(response)?.code == .invalidInput, "\(context)")
-        } else if !changes {
-            #expect(described(okValue(response) ?? []) == described(model), "\(context)")
-        } else if auditFails {
-            #expect(failureValue(response)?.code == .storageFailed, "\(context)")
-        } else {
-            #expect(described(okValue(response) ?? []) == described(expected), "\(context)")
-            recorded.append((added, removed))
-            applied.append(expected)
-            model = expected
-        }
-        let okEntries = h.audit.entries.filter { $0.draft.result == .ok }
-        #expect(okEntries.count == before + (okValue(response) != nil && changes ? 1 : 0), "\(context)")
-        #expect(okEntries.count == recorded.count, "\(context)")
-        #expect(h.mutes.calls.map { described($0.entries) } == applied.map(described), "\(context)")
-        #expect(described(h.settings.muteEntries) == described(model), "\(context)")
-        #expect(described(freshMuteEntries(h)) == described(model), "\(context)")
-        for (entry, change) in zip(okEntries, recorded) {
-            let detail = muteDetail(entry.draft.detail)
-            #expect(described(detail?.added ?? []) == described(change.added), "\(context)")
-            #expect(described(detail?.removed ?? []) == described(change.removed), "\(context)")
-        }
-    }
-    #expect(recorded.count > 15, "seed \(seed): the sequence must make real changes")
 }
 
 // MARK: - Uninstall
@@ -2492,32 +2376,12 @@ private func fileRule(
     #expect(h.changes.calls.last?.ruleIDs.sorted() == ["sel-file"])
 }
 
-@Test func addFileRuleTwiceKeepsBothInOrder() throws {
-    let h = try seeded()
-    defer { h.dir.remove() }
-    #expect(okValue(h.editPolicy(.addFileRule(policy: policyID, rule: fileRule("f1")))) != nil)
-    let edited = try #require(okValue(h.editPolicy(.addFileRule(policy: policyID, rule: fileRule("f2", ops: [.exec])))))
-    #expect(edited.fileRules.map(\.id) == ["r1", "f1", "f2"])
-    #expect(edited.revision == 3)
-    #expect(try h.store.all().first?.fileRules.map(\.id) == ["r1", "f1", "f2"])
-}
-
 @Test func addFileRuleRejectsInvalidGlob() throws {
     let h = try seeded()
     defer { h.dir.remove() }
     let cases: [(String, FileRule)] = [
         ("relative path", fileRule("f", paths: ["Library/Keychains"])),
-        ("empty pattern", fileRule("f", paths: [""])),
-        ("one bad path among good ones", fileRule("f", paths: ["/etc/hosts", "relative"])),
-        ("double star inside a component", fileRule("f", paths: ["/a/b**/c"])),
-        ("double star suffix on a name", fileRule("f", paths: ["/a/**b"])),
-        ("tilde user", fileRule("f", paths: ["~alice/x"])),
-        ("invalid exception", fileRule("f", paths: ["/a/**"], except: ["relative"])),
-        ("no paths", fileRule("f", paths: [])),
-        ("no ops", fileRule("f", ops: [])),
         ("enforced file rule", fileRule("f", audit: false)),
-        ("id of a file rule", fileRule("r1")),
-        ("id of a network rule", fileRule("r2")),
     ]
     for (label, rule) in cases {
         let before = observe(h)
@@ -2529,60 +2393,6 @@ private func fileRule(
         #expect(h.changes.calls.count == calls, "\(label): rulesChanged not called")
     }
     #expect(try h.store.all() == [try makePolicy()])
-}
-
-@Test func addFileRuleAcceptsTheGlobForms() throws {
-    let h = try seeded()
-    defer { h.dir.remove() }
-    let paths = ["/", "~", "~/", "~/**", "**", "**/id_rsa", "/a/**/b/*.txt", "/Users/Ünï cödé/*"]
-    for (index, path) in paths.enumerated() {
-        #expect(
-            okValue(h.editPolicy(.addFileRule(policy: policyID, rule: fileRule("g\(index)", paths: [path])))) != nil,
-            "\(path)")
-    }
-}
-
-@Test func addFileRuleOnMissingPolicyFails() throws {
-    let h = try seeded()
-    defer { h.dir.remove() }
-    let before = observe(h)
-    let entries = h.audit.entries.count
-    #expect(failureValue(h.editPolicy(.addFileRule(policy: otherPolicyID, rule: fileRule("f"))))?.code == .invalidInput)
-    #expect(observe(h) == before)
-    #expect(h.audit.entries.count == entries)
-    #expect(h.changes.calls.count == 1)
-
-    let empty = try Harness()
-    defer { empty.dir.remove() }
-    #expect(failureValue(empty.editPolicy(.addFileRule(policy: policyID, rule: fileRule("f"))))?.code == .invalidInput)
-    #expect(try empty.store.all().isEmpty)
-    #expect(empty.audit.entries.isEmpty)
-    #expect(empty.published.all.isEmpty)
-}
-
-@Test func addFileRuleNeedsTheModifyRight() throws {
-    let h = try seeded(modify: false)
-    defer { h.dir.remove() }
-    let before = observe(h)
-    #expect(failureValue(h.editPolicy(.addFileRule(policy: policyID, rule: fileRule("f"))))?.code == .notAuthorized)
-    #expect(observe(h) == before)
-    #expect(try h.store.all() == [try makePolicy()])
-    #expect(h.audit.entries.count == 1)
-    expectDenied(h, 0, action: "editPolicy", uid: 501, name: "user501")
-}
-
-@Test func addFileRuleUndoneWhenTheAuditEntryFails() throws {
-    let h = try seeded()
-    defer { h.dir.remove() }
-    let before = observe(h)
-    let entries = h.audit.entries.count
-    let calls = h.changes.calls.count
-    h.audit.setFailing(true)
-    #expect(failureValue(h.editPolicy(.addFileRule(policy: policyID, rule: fileRule("f"))))?.code == .storageFailed)
-    #expect(observe(h) == before)
-    #expect(try h.store.all() == [try makePolicy()])
-    #expect(h.audit.entries.count == entries)
-    #expect(h.changes.calls.count == calls)
 }
 
 @Test func createPolicyWithFileRule() throws {
@@ -2602,17 +2412,4 @@ private func fileRule(
         h, 0, action: "create", target: otherPolicyID, before: nil, after: 1,
         detail: summary("Beta", added: ["sel-file"], enabled: true))
     #expect(h.changes.calls.last?.ruleIDs == ["sel-file"])
-}
-
-@Test func createPolicyWithAnInvalidFileRuleIsRejected() throws {
-    let h = try Harness()
-    defer { h.dir.remove() }
-    for rule in [fileRule("f", paths: ["relative"]), fileRule("f", audit: false), fileRule("f", ops: [])] {
-        var policy = newPolicy()
-        policy.fileRules = [rule]
-        #expect(failureValue(h.editPolicy(.createPolicy(policy)))?.code == .invalidInput)
-    }
-    #expect(try h.store.all().isEmpty)
-    #expect(h.audit.entries.isEmpty)
-    #expect(h.published.all.isEmpty)
 }

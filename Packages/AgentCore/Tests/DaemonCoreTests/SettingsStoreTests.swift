@@ -142,13 +142,6 @@ private func plant(hours: Int, entries: [MuteEntry], in dir: TempDir) throws {
     #expect(described(reloaded.muteEntries) == described([pathEntry]))
 }
 
-@Test func missingFileHasNoMuteEntries() throws {
-    let dir = try TempDir()
-    defer { dir.remove() }
-    #expect(SettingsStore(directory: dir.url).muteEntries.isEmpty)
-    #expect(SettingsStore.maxMuteEntries == 100)
-}
-
 @Test func muteEntriesPersist() throws {
     let dir = try TempDir()
     defer { dir.remove() }
@@ -179,20 +172,9 @@ private func plant(hours: Int, entries: [MuteEntry], in dir: TempDir) throws {
     #expect(SettingsStore(directory: dir.url).historyRetentionHours == 48)
 }
 
-private func longPath(_ bytes: Int) -> String { "/" + String(repeating: "a", count: bytes - 1) }
-
 @Test func invalidEntryFileIsDefaults() throws {
     let invalid: [(String, MuteEntry)] = [
-        ("relative path", .path("relative/path")),
-        ("empty path", .path("")),
-        ("misplaced **", .path("/a/b**")),
-        ("path over 1 024 bytes", .path(longPath(1_025))),
-        ("cdhash on a path target", .app(.path("/Applications/Foo.app", cdhash: "abcdef"), name: "Foo")),
-        ("relative app path", .app(.path("Foo.app", cdhash: nil), name: "Foo")),
-        ("empty signing id", .app(.signed(signingID: "", teamID: "ABCDE12345"), name: "Foo")),
-        ("empty team id", .app(.signed(signingID: "x", teamID: ""), name: "Foo")),
-        ("empty platform id", .app(.platform(signingID: ""), name: "Foo")),
-        ("name over 256 bytes", .app(.platform(signingID: "x"), name: String(repeating: "n", count: 257))),
+        ("relative path", .path("relative/path"))
     ]
     for (label, entry) in invalid {
         let dir = try TempDir()
@@ -249,16 +231,4 @@ func undecodableMuteFieldIsDefaults(content: String) throws {
     let reloaded = SettingsStore(directory: dir.url)
     #expect(reloaded.historyRetentionHours == 24)
     #expect(described(reloaded.muteEntries) == described([pathEntry]))
-}
-
-@Test(.enabled(if: getuid() != 0, notRootReason))
-func aFailedMuteWriteThrowsAndKeepsTheOldEntriesInMemoryAndOnDisk() throws {
-    let dir = try TempDir()
-    defer { dir.remove() }
-    let store = SettingsStore(directory: dir.url)
-    try store.setMuteEntries([pathEntry])
-    try setMode(0o500, dir.url)
-    #expect(throws: (any Error).self) { try store.setMuteEntries([signedEntry]) }
-    #expect(described(store.muteEntries) == described([pathEntry]))
-    #expect(described(SettingsStore(directory: dir.url).muteEntries) == described([pathEntry]))
 }

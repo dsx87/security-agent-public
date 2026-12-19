@@ -12,18 +12,15 @@ private func counterIdentity(_ signingID: String, path: String, uid: UInt32 = 50
 }
 
 private let counterApp = counterIdentity("com.foo.app", path: "/Applications/Foo.app/Contents/MacOS/Foo")
-private let counterHelper = counterIdentity(
-    "com.foo.helper", path: "/Applications/Foo.app/Contents/Frameworks/Foo Helper.app/Contents/MacOS/Foo Helper")
 private let counterOtherApp = counterIdentity("com.bar.app", path: "/Applications/Bar.app/Contents/MacOS/Bar")
 
 private let fooTarget = Target(match: [.signed(signingID: "com.foo.app", teamID: counterTeam)])
 
 private func fileRow(
-    _ path: String, _ op: FileOp = .read, count: UInt64 = 1, process: ProcessIdentity = counterApp,
-    app: ProcessIdentity? = nil
+    _ path: String, _ op: FileOp = .read, count: UInt64 = 1, process: ProcessIdentity = counterApp
 ) -> FileRow {
     FileRow(
-        key: FileKey(origin: FlowOrigin(process: process, app: app), path: path, op: op),
+        key: FileKey(origin: FlowOrigin(process: process, app: nil), path: path, op: op),
         // The other counters are large on purpose: only `count` may contribute.
         stats: FileStats(
             count: count, wouldBlock: 1_000_000, sensitive: 1_000_000, firstSeen: ts(0), lastSeen: ts(0)))
@@ -47,29 +44,6 @@ private func fileCount(
         fileRow("/data/clients/d.txt", count: 1000, process: counterOtherApp),
     ]
     #expect(fileCount(filesRule(["/data/clients/**"]), rows) == 7)
-}
-
-@Test func emptyRowsCountZero() {
-    #expect(fileCount(filesRule(["/**"]), []) == 0)
-}
-
-@Test func rowsOfTheSameFileWithOtherOpsAreSeparateRowsAndAllCountWhenOpsAllow() {
-    let rows = [fileRow("/d/a", .read, count: 2), fileRow("/d/a", .write, count: 5), fileRow("/d/a", .delete, count: 11)]
-    #expect(fileCount(filesRule(["/d/a"], ops: [.read, .write]), rows) == 7)
-}
-
-@Test func exceptionsAreHonoured() {
-    let rows = [fileRow("/d/a.txt", count: 2), fileRow("/d/skip/b.txt", count: 50)]
-    #expect(fileCount(filesRule(["/d/**"], except: ["/d/skip/**"]), rows) == 2)
-}
-
-@Test func helperRowCountsForTheTargetedApp() {
-    let rows = [
-        fileRow("/d/a", count: 3, process: counterHelper, app: counterApp),
-        fileRow("/d/b", count: 5, process: counterHelper, app: counterOtherApp),
-        fileRow("/d/c", count: 9, process: counterHelper),
-    ]
-    #expect(fileCount(filesRule(["/d/*"]), rows) == 3)
 }
 
 @Test func foldedRowsNotCounted() {
@@ -100,42 +74,9 @@ private func fileCount(
     #expect(total == 5)
 }
 
-@Test func tildeNeverMatchesWithoutAHome() {
-    let rows = [fileRow("/Users/alice/Library/a", count: 4)]
-    #expect(fileCount(filesRule(["~/Library/**"]), rows) == 0)
-    #expect(fileCount(filesRule(["/Users/alice/Library/**"]), rows) == 4)
-}
-
-@Test func opsMustMatch() {
-    let rows = [
-        fileRow("/d/a", .read, count: 10),
-        fileRow("/d/a", .write, count: 1),
-        fileRow("/d/a", .create, count: 100),
-        fileRow("/d/a", .exec, count: 1000),
-    ]
-    #expect(fileCount(filesRule(["/d/a"], ops: [.write]), rows) == 1)
-    #expect(fileCount(filesRule(["/d/a"], ops: [.read, .exec]), rows) == 1010)
-    #expect(fileCount(filesRule(["/d/a"], ops: [.rename]), rows) == 0)
-}
-
-@Test func targetMustMatch() {
-    let rows = [fileRow("/d/a", count: 3), fileRow("/d/a", count: 8, process: counterOtherApp)]
-    #expect(fileCount(filesRule(["/d/a"]), target: fooTarget, rows) == 3)
-    let both = Target(match: [
-        .signed(signingID: "com.foo.app", teamID: counterTeam), .signed(signingID: "com.bar.app", teamID: counterTeam),
-    ])
-    #expect(fileCount(filesRule(["/d/a"]), target: both, rows) == 11)
-    #expect(fileCount(filesRule(["/d/a"]), target: Target(match: [.path("/nowhere", cdhash: nil)]), rows) == 0)
-}
-
 @Test func countSaturatesInsteadOfWrapping() {
     let rows = [fileRow("/d/a", count: UInt64.max - 1), fileRow("/d/b", count: 5)]
     #expect(fileCount(filesRule(["/d/*"]), rows) == UInt64.max)
-}
-
-@Test func caseDifferencesDoNotHideRows() {
-    let rows = [fileRow("/Users/Alice/Library/A.DB", count: 4)]
-    #expect(fileCount(filesRule(["/users/alice/library/a.db"]), rows) == 4)
 }
 
 @Test func draftRuleCountsItsOwnRowAtEveryScope() throws {

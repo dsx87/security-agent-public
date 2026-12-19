@@ -27,10 +27,7 @@ enum RuleSource {
     }
 
     func existingPolicies(in policies: [Policy]) -> [Policy] {
-        switch self {
-        case .network(let draft): draft.existingPolicies(in: policies)
-        case .file(let draft): draft.existingPolicies(in: policies)
-        }
+        policies.filter { $0.target.match.contains(targetEntry) }
     }
 }
 

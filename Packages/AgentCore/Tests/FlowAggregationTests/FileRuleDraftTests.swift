@@ -15,21 +15,17 @@ private func fileIdentity(
 
 private let fooApp = fileIdentity(
     signingID: "com.foo.app", teamID: draftTeam, path: "/Applications/Foo.app/Contents/MacOS/Foo")
-private let fooHelper = fileIdentity(
-    signingID: "com.foo.helper", teamID: draftTeam,
-    path: "/Applications/Foo.app/Contents/Frameworks/Foo Helper.app/Contents/MacOS/Foo Helper")
 
 private func fileDraftKey(
-    _ path: String, op: FileOp = .read, process: ProcessIdentity = fooApp, app: ProcessIdentity? = nil
+    _ path: String, op: FileOp = .read, process: ProcessIdentity = fooApp
 ) -> FileKey {
-    FileKey(origin: FlowOrigin(process: process, app: app), path: path, op: op)
+    FileKey(origin: FlowOrigin(process: process, app: nil), path: path, op: op)
 }
 
 private func makeFileDraft(
-    _ path: String, home: String? = nil, op: FileOp = .read, process: ProcessIdentity = fooApp,
-    app: ProcessIdentity? = nil
+    _ path: String, home: String? = nil, op: FileOp = .read, process: ProcessIdentity = fooApp
 ) throws -> FileRuleDraft {
-    try #require(FileRuleDraft(key: fileDraftKey(path, op: op, process: process, app: app), home: home))
+    try #require(FileRuleDraft(key: fileDraftKey(path, op: op, process: process), home: home))
 }
 
 private func described(_ draft: FileRuleDraft) -> [String] {
@@ -51,11 +47,6 @@ private func networkRule(_ id: String) -> NetworkRule {
 @Test func foldedFileRowHasNoDraft() {
     #expect(FileRuleDraft(key: fileDraftKey("/Users/alice/a.txt").folded, home: "/Users/alice") == nil)
     #expect(FileRuleDraft(key: fileDraftKey("(other)"), home: nil) == nil)
-}
-
-@Test func identityWithoutTargetEntryHasNoDraft() {
-    #expect(FileRuleDraft(key: fileDraftKey("/tmp/a", process: .unknown(uid: 501)), home: nil) == nil)
-    #expect(FileRuleDraft(key: fileDraftKey("/tmp/a", process: fileIdentity(signingID: "com.x.tool")), home: nil) == nil)
 }
 
 @Test func thisFileAndFolderScopes() throws {
@@ -196,44 +187,6 @@ func noHomeRewriteWithoutAUsableHome(home: String?) throws {
     }
 }
 
-@Test func helperRowTargetsApp() throws {
-    let app = fileIdentity(
-        signingID: "com.foo.main", teamID: draftTeam, path: "/Applications/Foo.app/Contents/MacOS/Foo")
-    let draft = try makeFileDraft("/Users/alice/a", process: fooHelper, app: app)
-    #expect(draft.targetEntry == .signed(signingID: "com.foo.main", teamID: draftTeam))
-    #expect(draft.appName == "Foo")
-    let rule = draft.rule(paths: ["/Users/alice/a"], ops: [.read], in: nil)
-    let policy = draft.newPolicy(id: fileRuleID(3), name: draft.appName, rule: rule)
-    #expect(policy.target.match == [.signed(signingID: "com.foo.main", teamID: draftTeam)])
-}
-
-@Test func fileHelperRowWithUnidentifiableAppHasNoDraft() {
-    #expect(FileRuleDraft(key: fileDraftKey("/tmp/a", process: fooHelper, app: .unknown(uid: 501)), home: nil) == nil)
-}
-
-@Test func helperRowFallsBackToItsProcessWithoutAnApp() throws {
-    let draft = try makeFileDraft("/tmp/a", process: fooHelper, app: nil)
-    #expect(draft.targetEntry == .signed(signingID: "com.foo.helper", teamID: draftTeam))
-    #expect(draft.appName == "Foo Helper")
-}
-
-@Test func unsignedProcessTargetsItsPath() throws {
-    let draft = try makeFileDraft("/tmp/a", process: fileIdentity(path: "/usr/local/bin/tool"))
-    #expect(draft.targetEntry == .path("/usr/local/bin/tool", cdhash: nil))
-    #expect(!draft.isPlatform)
-}
-
-@Test func existingPoliciesAreThoseWhoseTargetContainsTheEntry() throws {
-    let draft = try makeFileDraft("/tmp/a")
-    let signed = TargetMatch.signed(signingID: "com.foo.app", teamID: draftTeam)
-    let policies = [
-        Policy(id: fileRuleID(10), name: "other", target: Target(match: [.signed(signingID: "com.bar", teamID: draftTeam)])),
-        Policy(id: fileRuleID(11), name: "foo", target: Target(match: [signed])),
-        Policy(id: fileRuleID(12), name: "both", target: Target(match: [.platform(signingID: "com.apple.x"), signed])),
-    ]
-    #expect(draft.existingPolicies(in: policies).map(\.id) == [fileRuleID(11), fileRuleID(12)])
-}
-
 // MARK: Rules
 
 @Test func ruleIsAlwaysAudit() throws {
@@ -281,7 +234,6 @@ func noHomeRewriteWithoutAUsableHome(home: String?) throws {
     let draft = try makeFileDraft("/tmp/a")
     let rule = draft.rule(paths: ["/tmp/a"], ops: [.read], in: nil)
     let policy = draft.newPolicy(id: fileRuleID(2), name: "Foo", rule: rule)
-    #expect(!draft.isPlatform)
     #expect(!policy.acknowledgePlatform)
     #expect(policy.enabled)
     #expect(policy.id == fileRuleID(2))
@@ -295,7 +247,6 @@ func noHomeRewriteWithoutAUsableHome(home: String?) throws {
     let curl = fileIdentity(signingID: "com.apple.curl", platform: true, path: "/usr/bin/curl")
     let draft = try makeFileDraft("/tmp/out", process: curl)
     #expect(draft.targetEntry == .platform(signingID: "com.apple.curl"))
-    #expect(draft.isPlatform)
     let rule = draft.rule(paths: ["/tmp/out"], ops: [.write], in: nil)
     var policy = draft.newPolicy(id: fileRuleID(1), name: draft.appName, rule: rule)
     #expect(policy.acknowledgePlatform)

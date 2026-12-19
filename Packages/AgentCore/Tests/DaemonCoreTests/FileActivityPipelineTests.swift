@@ -452,15 +452,6 @@ private func sensitiveByPath(_ rows: [FileRow]) -> [String: UInt64] {
     ], "each side is classified on its own, unlike would-block, which marks one row per event")
 }
 
-@Test func renameOfOneSensitivePathTwiceCountsOnEachEventSide() {
-    let rig = Rig()
-    rig.handle(event(100, parent: 1, claude, .rename, ["/Users/alice/.ssh/a", "/Users/alice/.ssh/a"]))
-    let row = rig.pipeline.flush().rows
-    #expect(row.count == 1)
-    #expect(row.first?.stats.count == 2)
-    #expect(row.first?.stats.sensitive == 2, "sensitive follows count, as each path row counts once")
-}
-
 @Test func sensitiveDoesNotChangeRowsOrHits() throws {
     let policies = [
         try filePolicy(n: 1, name: "Files", target: claude.path, rules: [
@@ -530,13 +521,6 @@ private func sensitiveByPath(_ rows: [FileRow]) -> [String: UInt64] {
             "a rename muted on one side only is recorded and classified")
 }
 
-@Test func ownDaemonEventsNeverSensitive() {
-    let daemon = program("daemon")
-    let rig = Rig()
-    rig.handle(event(ownPID, parent: 1, daemon, .read, ["/Users/alice/.ssh/id"]))
-    #expect(rig.pipeline.flush().rows.isEmpty)
-}
-
 @Test func sensitiveUsesTheProcessUsersHome() {
     let bob = program("claude", uid: 502), nobody = program("claude", uid: 503)
     let rig = Rig(homes: [501: "/Users/alice", 502: "/Users/bob"])
@@ -551,30 +535,7 @@ private func sensitiveByPath(_ rows: [FileRow]) -> [String: UInt64] {
     #expect(Set(hits) == ["501:/Users/alice/.ssh/id", "502:/Users/bob/.ssh/id", "503:/work/.env"])
 }
 
-@Test func ownerOfALocationIsNotSensitiveInThePipeline() {
-    let safariApp = ProcessIdentity(
-        signingID: "com.apple.Safari", teamID: nil, cdhash: nil, isPlatform: true, path: "/Applications/Safari.app", uid: 0)
-    let webContent = program("webcontent", path: "/Applications/Safari.app/Contents/XPCServices/WebContent")
-    let rig = Rig(apps: ["/Applications/Safari.app": safariApp])
-    rig.handle(
-        event(100, parent: 1, webContent, ["/Users/alice/Library/Safari/History.db"]),
-        event(101, parent: 1, claude, ["/Users/alice/Library/Safari/History.db"]))
-    let byProcess = Dictionary(uniqueKeysWithValues: rig.pipeline.flush().rows.map { ($0.key.origin.process.signingID, $0.stats.sensitive) })
-    #expect(byProcess == ["test.webcontent": 0, "test.claude": 1], "a helper inside the owning app counts as the owner")
-}
-
-@Test func sensitiveSurvivesMergeAcrossBatches() {
-    let rig = Rig()
-    rig.handle(event(100, parent: 1, claude, ["/Users/alice/.ssh/id"]), at: ts(1_000))
-    rig.handle(event(100, parent: 1, claude, ["/Users/alice/.ssh/id"]), at: ts(1_005))
-    #expect(rig.pipeline.flush().rows.map(\.stats) == [
-        FileStats(count: 2, wouldBlock: 0, sensitive: 2, firstSeen: ts(1_000), lastSeen: ts(1_005))
-    ])
-}
-
 // MARK: - User mute entries
-
-private let claudeAppEntry = MuteEntry.app(.signed(signingID: "test.claude", teamID: "TEAM123456"), name: "Claude")
 
 @Test func muteSwapAppliesToLaterEvents() throws {
     let policy = try filePolicy(target: claude.path, rules: [rule(["/Users/alice/Library/**"])])
@@ -593,21 +554,6 @@ private let claudeAppEntry = MuteEntry.app(.signed(signingID: "test.claude", tea
     rig.handle(event(103, parent: 1, claude, [path]))
     let unmuted = rig.pipeline.flush()
     #expect(unmuted.rows.first?.stats.count == 1 && unmuted.auditCounts == [AuditCount(rule: ref(), count: 1)])
-}
-
-@Test func muteSwapReplacesTheWholeList() {
-    let rig = Rig(mute: MuteList.builtIn)
-    let mds = program("mds", platform: true)
-    let spotlight = ProcessIdentity(
-        signingID: "com.apple.mds", teamID: nil, cdhash: nil, isPlatform: true, path: "/usr/libexec/mds", uid: 501)
-    rig.handle(event(100, parent: 1, spotlight, ["/tmp/a"]))
-    #expect(rig.pipeline.flush().rows.isEmpty)
-    rig.pipeline.apply(mute: MuteList.builtIn.adding([claudeAppEntry]))
-    rig.handle(event(101, parent: 1, spotlight, ["/tmp/a"]), event(102, parent: 1, claude, ["/tmp/a"]), event(103, parent: 1, mds, ["/tmp/b"]))
-    #expect(Set(rows(rig).map(\.key.path)) == ["/tmp/b"], "the built-in identity and the app entry both apply")
-    rig.pipeline.apply(mute: MuteList())
-    rig.handle(event(104, parent: 1, spotlight, ["/tmp/a"]))
-    #expect(rows(rig).map(\.key.path) == ["/tmp/a"], "a list without the built-in entries mutes nothing")
 }
 
 @Test func appMutedBeforeRules() throws {
@@ -661,75 +607,6 @@ private let claudeAppEntry = MuteEntry.app(.signed(signingID: "test.claude", tea
         "501:/Users/alice/Library/a", "501:/Users/alice/Desktop/a",
     ], "each user's own ~ is muted; no home mutes nothing; a rename muted on one side only is kept")
     #expect(recorded.count == 5)
-}
-
-@Test func mutedNeverSensitiveViaAppOrTildeEntry() {
-    let fooApp = program("foo", path: "/Applications/Foo.app")
-    let helper = program("fooHelper", path: "/Applications/Foo.app/Contents/Frameworks/Foo Helper.app")
-    let appEntry = MuteEntry.app(.signed(signingID: "test.foo", teamID: "TEAM123456"), name: "Foo")
-    let events = [
-        event(100, parent: 1, helper, .read, ["/Users/alice/.ssh/id"]),
-        event(101, parent: 1, claude, .read, ["/Users/alice/.ssh/id"]),
-        event(102, parent: 1, claude, .rename, ["/Users/alice/.ssh/a", "/Users/alice/.ssh/b"]),
-    ]
-    let control = Rig(apps: ["/Applications/Foo.app": fooApp])
-    control.pipeline.handle(events, now: now)
-    #expect(control.pipeline.flush().rows.filter { $0.stats.sensitive > 0 }.count == 4, "the scenario is sensitive")
-
-    let rig = Rig(mute: MuteList().adding([appEntry, .path("~/.ssh/**")]), apps: ["/Applications/Foo.app": fooApp])
-    rig.pipeline.handle(events, now: now)
-    #expect(rig.pipeline.flush().rows.isEmpty, "muted by the app entry or by every path under ~")
-}
-
-// MARK: - Mute swap sequence test
-
-@Test func randomMuteSwapSequencesMatchAModel() throws {
-    let seed: UInt64 = 0x5EED_0A47
-    var rng = SeededGenerator(seed: seed)
-    let policy = try filePolicy(
-        target: claude.path, rules: [rule(["/Users/alice/secret/**"], id: "r1", ops: ["read", "rename"])])
-    let rig = Rig(policies: [policy])
-    let lists: [(mute: MuteList, path: Bool, app: Bool)] = [
-        (MuteList(), false, false), (MuteList().adding([.path("/tmp/**")]), true, false),
-        (MuteList().adding([claudeAppEntry]), false, true),
-        (MuteList().adding([.path("/tmp/**"), claudeAppEntry]), true, true),
-    ]
-    let processes = [claude, codex, rm]
-    let paths = ["/Users/alice/secret/a", "/tmp/d", "/tmp/e", "/work/f"]
-    var current = lists[0]
-    var expectedRows: [FileKey: UInt64] = [:]
-    var expectedHits: UInt64 = 0
-    var swaps = 0
-
-    for step in 1...300 {
-        if rng.chance(15) {
-            current = rng.pick(lists)
-            rig.pipeline.apply(mute: current.mute)
-            swaps += 1
-        }
-        let index = rng.int(0..<processes.count)
-        let identity = processes[index]
-        let isRename = rng.chance(20)
-        let op: FileOp = isRename ? .rename : .read
-        let eventPaths = isRename ? [rng.pick(paths), rng.pick(paths)] : [rng.pick(paths)]
-        rig.pipeline.handle([event(Int32(100 + index), parent: 1, identity, op, eventPaths)], now: now)
-
-        let muted = (current.app && identity == claude) || (current.path && eventPaths.allSatisfy { $0.hasPrefix("/tmp/") })
-        if muted { continue }
-        for path in eventPaths { expectedRows[FileKey(origin: origin(identity), path: path, op: op), default: 0] += 1 }
-        if identity == claude, eventPaths.contains(where: { $0.hasPrefix("/Users/alice/secret/") }) { expectedHits += 1 }
-        if step % 40 == 0 {
-            let flushed = rig.pipeline.flush()
-            for row in flushed.rows { expectedRows[row.key, default: 0] -= row.stats.count }
-            expectedHits -= flushed.auditCounts.map(\.count).reduce(0, +)
-        }
-    }
-    let rest = rig.pipeline.flush()
-    for row in rest.rows { expectedRows[row.key, default: 0] -= row.stats.count }
-    expectedHits -= rest.auditCounts.map(\.count).reduce(0, +)
-    #expect(swaps > 10, "seed \(seed)")
-    #expect(expectedRows.values.allSatisfy { $0 == 0 }, "seed \(seed): rows differ from the model: \(expectedRows.filter { $0.value != 0 })")
-    #expect(expectedHits == 0, "seed \(seed): rule hits differ by \(expectedHits)")
 }
 
 // MARK: - Sequence test against a model

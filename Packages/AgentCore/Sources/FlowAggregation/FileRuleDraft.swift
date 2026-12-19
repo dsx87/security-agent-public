@@ -17,7 +17,7 @@ public struct FileRuleDraft: Sendable {
     /// The entry a new policy targets; existing policies are offered when their target contains it.
     public let targetEntry: TargetMatch
     /// A new policy for a platform binary must set `acknowledge_platform`.
-    public var isPlatform: Bool {
+    private var isPlatform: Bool {
         if case .platform = targetEntry { true } else { false }
     }
     public let appName: String
@@ -44,10 +44,6 @@ public struct FileRuleDraft: Sendable {
         let folder = parts.count > 1
             ? Scope(kind: .folder, pattern: Self.written(Array(parts.dropLast()), home: homeParts) + "/**") : nil
         scopes = [file] + (folder.map { [$0] } ?? []) + [Scope(kind: .custom, pattern: (folder ?? file).pattern)]
-    }
-
-    public func existingPolicies(in policies: [Policy]) -> [Policy] {
-        policies.filter { $0.target.match.contains(targetEntry) }
     }
 
     /// An audit block rule; its id is unique within `policy`.
