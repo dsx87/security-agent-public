@@ -37,6 +37,29 @@ private struct GeneralTab: View {
                         .disabled(!model.canApplyRetention)
                 }
             }
+            Section("Monitor mute list") {
+                ForEach(Array((model.muteEntries ?? []).enumerated()), id: \.offset) { _, entry in
+                    HStack {
+                        Text(entry.title)
+                        Spacer()
+                        Button("Remove") { Task { await model.removeMuteEntry(entry) } }
+                            .disabled(model.isChanging)
+                    }
+                }
+                HStack {
+                    TextField("Path", text: $model.mutePath, prompt: Text(verbatim: "~/Downloads/**"))
+                        .disabled(model.muteEntries == nil || model.isChanging)
+                    Button("Add") { Task { await model.addMutePath() } }
+                        .disabled(!model.canAddMutePath)
+                }
+                Text(
+                    "Muted file activity is not recorded and never counts toward file rules. "
+                        + "Network monitoring is not affected.")
+                    .foregroundStyle(.secondary)
+                if let message = model.muteListMessage {
+                    Text(message).foregroundStyle(.secondary)
+                }
+            }
             Section("App") {
                 Toggle("Launch at login", isOn: launchAtLogin)
                 if model.launchAtLogin == .requiresApproval {
@@ -72,5 +95,15 @@ private struct GeneralTab: View {
         Binding(
             get: { model.launchAtLogin == .enabled || model.launchAtLogin == .requiresApproval },
             set: { model.setLaunchAtLogin($0) })
+    }
+}
+
+private extension MuteEntry {
+    /// An app by its name, a path by its pattern.
+    var title: String {
+        switch self {
+        case .path(let pattern): pattern
+        case .app(_, let name): name
+        }
     }
 }

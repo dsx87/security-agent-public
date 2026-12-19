@@ -142,6 +142,16 @@ enum MonitorRange: Hashable {
         RuleFromSelectionModel(client: client, source: source, allUsers: allUsers)
     }
 
+    /// Mutes the overview row's app (`app ?? process`) for file activity.
+    func muteApp(_ identity: ProcessIdentity) async {
+        guard let entry = identity.targetEntry else { return }
+        do throws(XPCError) {
+            _ = try await client.editMuteList(MuteListEdit(add: [.app(entry, name: DisplayName.forIdentity(identity))]))
+        } catch {
+            errorMessage = error.message
+        }
+    }
+
     /// The selected app's identity followed by each distinct process folded into it, each with the programs that
     /// launched it.
     var selectedIdentities: [(identity: ProcessIdentity, launchedBy: [ProcessIdentity])] {

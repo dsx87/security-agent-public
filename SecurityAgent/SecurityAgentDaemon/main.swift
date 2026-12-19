@@ -85,8 +85,8 @@ let apps = EnclosingAppCache(lookup: { CodeIdentity.identity(of: $0, uid: $1) })
 let lineage = ProcessLineage(
     apps: apps, lookup: { LiveProcess.lookUp(pid: $0) }, identity: { CodeIdentity.identity(of: $0, uid: $1) })
 let pipeline = FileActivityPipeline(
-    rules: CompiledFileRules(policies: snapshots.current.policies), mute: .builtIn, apps: apps, lineage: lineage,
-    home: { UserDirectory.home(uid: $0) })
+    rules: CompiledFileRules(policies: snapshots.current.policies), mute: MuteList.builtIn.adding(settings.muteEntries),
+    apps: apps, lineage: lineage, home: { UserDirectory.home(uid: $0) })
 let fileLive = LiveTable(table: KeyTable<FileKey, FileStats>(perOriginLimit: 200, globalLimit: 20_000))
 let activity = ESLoggerProcess(ids: ids, pipeline: pipeline, events: events)
 
@@ -124,7 +124,8 @@ let commands = DaemonCommands(
             daemonLog.debug("rule hits clear failure: \(String(describing: error), privacy: .private)")
         }
     },
-    settings: settings, retentionChanged: { [history] hours in history?.setRetention(TimeInterval(hours) * 3600) })
+    settings: settings, retentionChanged: { [history] hours in history?.setRetention(TimeInterval(hours) * 3600) },
+    muteChanged: { [pipeline] entries in pipeline.apply(mute: MuteList.builtIn.adding(entries)) })
 let listenerDelegate = DaemonListenerDelegate(
     commands: commands, live: live, files: fileLive, link: link, activity: activity, prompts: prompts,
     history: history, ids: ids, version: version)

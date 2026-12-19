@@ -105,6 +105,7 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         var status = link.status(version: version)
         status.historyRetentionHours = commands.historyRetentionHours
         status.activity = activity.status
+        status.muteList = commands.muteEntries
         reply(XPCCodec.encode(XPCResponse.ok(status)))
     }
 
@@ -243,6 +244,12 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
         adminQueue.async {
             reply(XPCCodec.encode(
                 self.commands.setHistoryRetention(hours, authorization: authorization, caller: self.caller)))
+        }
+    }
+
+    func editMuteList(_ data: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        adminQueue.async {
+            reply(XPCCodec.encode(self.commands.editMuteList(data, authorization: authorization, caller: self.caller)))
         }
     }
 

@@ -31,14 +31,19 @@ enum ChangeLogPeriod: String, CaseIterable {
     }
 }
 
-/// History retention, launch at login and the change log for the Settings window.
+/// History retention, the monitor mute list, launch at login and the change log for the Settings window.
 @MainActor @Observable final class SettingsModel {
     static let retentionRange = 1...72
 
     var retentionHours = 24
     /// The daemon's value; nil while unknown or from a daemon that predates the setting.
     private(set) var appliedRetentionHours: Int?
-    /// Set while Apply runs: the daemon's admin prompt may stay open, and a second Apply would stack another.
+    /// The daemon's user mute entries; nil while unknown or from a daemon without the setting.
+    private(set) var muteEntries: [MuteEntry]?
+    private(set) var muteListMessage: String?
+    var mutePath = ""
+    /// Set while a setting change runs: the daemon's admin prompt may stay open, and a second change would stack
+    /// another.
     private(set) var isChanging = false
     private(set) var launchAtLogin = SMAppService.Status.notRegistered
     private(set) var errorMessage: String?
@@ -71,6 +76,10 @@ enum ChangeLogPeriod: String, CaseIterable {
         (appliedRetentionHours.map { $0 != retentionHours } ?? false) && !isChanging
     }
 
+    var canAddMutePath: Bool {
+        muteEntries != nil && !isChanging && MuteEntry.path(mutePath).isValid
+    }
+
     /// Called when the window opens; the change log starts in the caller's own scope every time.
     func open() async {
         errorMessage = nil
@@ -79,7 +88,7 @@ enum ChangeLogPeriod: String, CaseIterable {
         selection = nil
         readLaunchAtLogin()
         await fetch()
-        await readRetention()
+        await readStatus()
         if let appliedRetentionHours { retentionHours = appliedRetentionHours }
     }
 
@@ -91,10 +100,34 @@ enum ChangeLogPeriod: String, CaseIterable {
         errorMessage = nil
         do throws(XPCError) {
             try await client.setHistoryRetention(hours)
-            await readRetention()
+            await readStatus()
         } catch {
-            await readRetention()
+            await readStatus()
             errorMessage = error.message
+        }
+    }
+
+    func addMutePath() async {
+        guard canAddMutePath else { return }
+        if await editMuteList(MuteListEdit(add: [.path(mutePath)])) { mutePath = "" }
+    }
+
+    func removeMuteEntry(_ entry: MuteEntry) async {
+        guard muteEntries != nil, !isChanging else { return }
+        _ = await editMuteList(MuteListEdit(remove: [entry]))
+    }
+
+    /// One edit per change, so the admin prompt confirms each.
+    private func editMuteList(_ edit: MuteListEdit) async -> Bool {
+        isChanging = true
+        defer { isChanging = false }
+        errorMessage = nil
+        do throws(XPCError) {
+            muteEntries = try await client.editMuteList(edit)
+            return true
+        } catch {
+            errorMessage = error.message
+            return false
         }
     }
 
@@ -132,12 +165,17 @@ enum ChangeLogPeriod: String, CaseIterable {
         }
     }
 
-    private func readRetention() async {
+    private func readStatus() async {
         do throws(XPCError) {
-            appliedRetentionHours = try await client.status().historyRetentionHours
+            let status = try await client.status()
+            appliedRetentionHours = status.historyRetentionHours
+            muteEntries = status.muteList
+            muteListMessage = muteEntries == nil ? "The daemon does not support the mute list." : nil
             if appliedRetentionHours == nil { errorMessage = "The daemon does not support history retention." }
         } catch {
             appliedRetentionHours = nil
+            muteEntries = nil
+            muteListMessage = nil
             errorMessage = error.message
         }
     }

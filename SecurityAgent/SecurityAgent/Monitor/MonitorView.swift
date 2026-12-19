@@ -22,6 +22,12 @@ struct MonitorView: View {
                 TableColumn("Would block") { Text($0.wouldBlock, format: .number) }
                 TableColumn("Sensitive") { Text($0.sensitive, format: .number) }
             }
+            .contextMenu(forSelectionType: AppSummary.ID.self) { identities in
+                if let identity = identities.first, identities.count == 1 {
+                    Button("Mute app") { Task { await model.muteApp(identity) } }
+                        .disabled(identity.targetEntry == nil)
+                }
+            }
             .frame(minHeight: 160)
             TabView {
                 Tab("Files", systemImage: "doc") {
