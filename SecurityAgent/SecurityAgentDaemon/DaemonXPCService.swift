@@ -85,7 +85,7 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
     ) {
         self.connection = connection
         callerUID = connection.effectiveUserIdentifier
-        caller = AuditActor(uid: callerUID, name: Self.userName(callerUID), authenticatedAs: nil)
+        caller = AuditActor(uid: callerUID, name: DisplayName.userName(uid: callerUID), authenticatedAs: nil)
         self.commands = commands
         self.live = live
         self.files = files
@@ -291,19 +291,6 @@ final class DaemonXPCService: NSObject, DaemonServiceProtocol, @unchecked Sendab
             daemonLog.error("could not read history")
             daemonLog.debug("history read failure: \(String(describing: error), privacy: .private)")
             return .failure(XPCError(code: .unavailable, message: "History is not available."))
-        }
-    }
-
-    private static func userName(_ uid: uid_t) -> String? {
-        var entry = passwd()
-        var result: UnsafeMutablePointer<passwd>?
-        var buffer = [CChar](repeating: 0, count: max(sysconf(_SC_GETPW_R_SIZE_MAX), 1024))
-        // `entry`'s strings point into `buffer`, so they are read while the buffer is pinned.
-        return buffer.withUnsafeMutableBufferPointer { storage in
-            guard getpwuid_r(uid, &entry, storage.baseAddress, storage.count, &result) == 0, result != nil,
-                  let name = entry.pw_name
-            else { return nil }
-            return String(cString: name)
         }
     }
 

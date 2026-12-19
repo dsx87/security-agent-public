@@ -73,3 +73,16 @@ private func name(_ path: String, signingID: String? = nil) -> String {
 @Test func displayNameOfAnUnknownIdentityIsUnknown() {
     #expect(DisplayName.forIdentity(.unknown(uid: 0)) == "unknown")
 }
+
+@Test func displayNameWithUserAppendsTheAccountName() {
+    #expect(DisplayName.withUser("Safari", uid: 503, userName: "tester") == "Safari — tester")
+}
+
+@Test func displayNameWithUserFallsBackToTheUID() {
+    #expect(DisplayName.withUser("Safari", uid: 777, userName: nil) == "Safari — uid 777")
+}
+
+@Test func userNameResolvesRootAndRejectsAnUnknownUID() {
+    #expect(DisplayName.userName(uid: 0) == "root")
+    #expect(DisplayName.userName(uid: 4_000_000_000) == nil)
+}

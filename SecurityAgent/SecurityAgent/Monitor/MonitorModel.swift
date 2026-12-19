@@ -50,6 +50,8 @@ enum MonitorRange: Hashable {
     @ObservationIgnored private var isActive = false
     /// Bumped by `start()` and `stop()`, so a subscribe that outlives its window session is detected.
     @ObservationIgnored private var session = 0
+    /// Account names by uid, so `apps` doesn't query Directory Services on every redraw.
+    @ObservationIgnored private var userNames: [UInt32: String?] = [:]
     /// In Live, the last update from the daemon; in a history range, the last fetch.
     @ObservationIgnored private var lastActivity: SuspendingClock.Instant?
 
@@ -68,7 +70,10 @@ enum MonitorRange: Hashable {
             .compactMap { identity -> AppSummary? in
                 let rows = network[identity] ?? []
                 let fileRows = files[identity] ?? []
-                let name = DisplayName.forIdentity(identity)
+                let name = allUsers
+                    ? DisplayName.withUser(
+                        DisplayName.forIdentity(identity), uid: identity.uid, userName: userName(identity.uid))
+                    : DisplayName.forIdentity(identity)
                 if !needle.isEmpty, !name.localizedCaseInsensitiveContains(needle),
                     !rows.contains(where: { $0.key.endpoint.localizedCaseInsensitiveContains(needle) }),
                     !fileRows.contains(where: { Self.fileRow($0, matches: needle) })
@@ -142,6 +147,13 @@ enum MonitorRange: Hashable {
             }
         }
         return identities.map { ($0, launchers[$0] ?? []) }
+    }
+
+    private func userName(_ uid: UInt32) -> String? {
+        if let cached = userNames[uid] { return cached }
+        let name = DisplayName.userName(uid: uid)
+        userNames[uid] = name
+        return name
     }
 
     private var outcomeRows: [LiveRow] {

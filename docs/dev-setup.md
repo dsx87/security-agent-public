@@ -462,7 +462,7 @@ CPU check (sa-dev):
 - Search: "spiketool" (1 h) lists bash, rm, sh, spiketool, touch and zsh. `touch` rows run by the spike tool show it as launcher; the same `touch` run over SSH shows "—".
 - Policies window: the seeded rule shows would-have-blocked 8, enforced 0 (Audit).
 - Safari (wikipedia.org): the Safari process and WebKit.Networking each have network and file rows under one origin.
-- Standard user `tester`: Monitor shows only tester's file rows. **All users** opens the admin prompt; after it, each app is listed once per user and admin's `~/Documents` rows show. The prompt text still says "network activity".
+- Standard user `tester`: Monitor shows only tester's file rows. **All users** opens the admin prompt; after it, each app is listed once per user and admin's `~/Documents` rows show. The prompt text then said "network activity"; it now says "network and file activity", and with **All users** each app name ends with its account ("Safari — tester").
 - `cat` gives a read row, `mv` a rename row on the old and the new path. `touch` and `rm` run from Terminal.app show no launcher.
 - Payload (debug build, 20 000 file rows, 200 origins with three identities each): a full snapshot is 17.9 MB of JSON, 0.28 s to encode and 0.29 s to decode. `recordFiles` holds the history lock 0.25–0.28 s for 20 000 rows. A 1 h history read takes 0.09 s.
 - Row count: after about an hour of light use, sa-dev had 59 919 distinct file keys in the last hour, so the 20 000 row cap is reached in normal use.
