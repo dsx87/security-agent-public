@@ -20,7 +20,7 @@ public struct SensitivePaths: Sendable {
             glob = PathGlob(pattern)
         }
 
-        func matches(origin: FlowOrigin, op: FileOp, path: String, home: String?) -> Bool {
+        func matches(origin: FlowOrigin, op: FileOp, path: PathGlob.Prepared, home: PathGlob.Prepared?) -> Bool {
             ops.contains(op) && glob?.matches(path, home: home) == true
                 && !(systemOwned && Self.isSystemService(origin.process))
                 && !owners.contains { $0.matchesWithProcessAgreement(origin) }
@@ -41,7 +41,9 @@ public struct SensitivePaths: Sendable {
     }
 
     public func isSensitive(origin: FlowOrigin, op: FileOp, path: String, home: String?) -> Bool {
-        entries.contains { $0.matches(origin: origin, op: op, path: path, home: home) }
+        let path = PathGlob.Prepared(path)
+        let home = home.map(PathGlob.Prepared.init)
+        return entries.contains { $0.matches(origin: origin, op: op, path: path, home: home) }
     }
 
     public static let builtIn: SensitivePaths = {
