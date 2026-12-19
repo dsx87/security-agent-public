@@ -7,7 +7,8 @@ public struct SensitivePaths: Sendable {
         public let ops: Set<FileOp>
         /// Apps whose access to the location is normal.
         public let owners: [TargetMatch]
-        /// System services count as owners: the origin's process is a platform binary outside /bin and /usr/bin.
+        /// System services count as owners: the origin's process is a platform binary under /System, /usr/libexec or
+        /// /usr/sbin.
         public let systemOwned: Bool
         private let glob: PathGlob?
 
@@ -26,11 +27,12 @@ public struct SensitivePaths: Sendable {
                 && !owners.contains { $0.matchesWithProcessAgreement(origin) }
         }
 
-        // Daemons can't be aimed at a file; the command-line tools that can (security, cat, cp, sqlite3, python3)
-        // live in /bin and /usr/bin, so they stay sensitive. Non-platform binaries can't claim platform.
-        // Only the process counts, never the enclosing app.
+        // Daemons live under /System, /usr/libexec and /usr/sbin and can't be aimed at a file. Command-line tools
+        // that can (/bin, /usr/bin, Command Line Tools under /Library/Developer) are platform too, so they stay
+        // sensitive. Non-platform binaries can't claim platform. Only the process counts, never the enclosing app.
         private static func isSystemService(_ process: ProcessIdentity) -> Bool {
-            process.isPlatform && !process.path.hasPrefix("/bin/") && !process.path.hasPrefix("/usr/bin/")
+            process.isPlatform
+                && ["/System/", "/usr/libexec/", "/usr/sbin/"].contains { process.path.hasPrefix($0) }
         }
     }
 
@@ -50,6 +52,8 @@ public struct SensitivePaths: Sendable {
         // Reading these is routine (every shell reads ~/.zshrc); changing them is the risk.
         let change: Set<FileOp> = [.write, .create, .delete, .rename]
         let every: Set<FileOp> = [.read, .write, .create, .delete, .rename, .exec]
+        // Safari runs from the App cryptex under /System on macOS 15; the owner also covers /Applications/Safari.app.
+        let safari: [TargetMatch] = [.platform(signingID: "com.apple.Safari")]
         // Unverified: third-party signing and team ids from each vendor's published signature, not checked on a VM.
         let chrome: [TargetMatch] = [.signed(signingID: "com.google.Chrome", teamID: "EQHXZ8M8AV")]
         let firefox: [TargetMatch] = [.signed(signingID: "org.mozilla.firefox", teamID: "43AQ936H96")]
@@ -73,7 +77,7 @@ public struct SensitivePaths: Sendable {
             Entry("/Library/LaunchDaemons/**", ops: change),
             Entry("/private/var/at/**", ops: change),
             // Secrets
-            Entry("~/.ssh/**", ops: every, systemOwned: true),
+            Entry("~/.ssh/**", ops: every),
             Entry("~/.aws/**", ops: every),
             Entry("~/.config/gcloud/**", ops: every),
             Entry("~/.kube/**", ops: every),
@@ -85,12 +89,12 @@ public struct SensitivePaths: Sendable {
             Entry("**/.env", ops: every),
             Entry("**/.env.*", ops: every),
             Entry("~/Library/Keychains/**", ops: every, systemOwned: true),
-            Entry("~/Library/Safari/**", ops: every, systemOwned: true),
-            Entry("~/Library/Containers/com.apple.Safari/**", ops: every, systemOwned: true),
-            Entry("~/Library/Application Support/Google/Chrome/**", ops: every, owners: chrome, systemOwned: true),
-            Entry("~/Library/Application Support/Firefox/Profiles/**", ops: every, owners: firefox, systemOwned: true),
-            Entry("~/Library/Application Support/Arc/**", ops: every, owners: arc, systemOwned: true),
-            Entry("~/Library/Application Support/BraveSoftware/**", ops: every, owners: brave, systemOwned: true),
+            Entry("~/Library/Safari/**", ops: every, owners: safari, systemOwned: true),
+            Entry("~/Library/Containers/com.apple.Safari/**", ops: every, owners: safari, systemOwned: true),
+            Entry("~/Library/Application Support/Google/Chrome/**", ops: every, owners: chrome),
+            Entry("~/Library/Application Support/Firefox/Profiles/**", ops: every, owners: firefox),
+            Entry("~/Library/Application Support/Arc/**", ops: every, owners: arc),
+            Entry("~/Library/Application Support/BraveSoftware/**", ops: every, owners: brave),
         ])
     }()
 }

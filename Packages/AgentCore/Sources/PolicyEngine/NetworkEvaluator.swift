@@ -93,15 +93,15 @@ extension TargetMatch {
         matches(origin.process) || origin.app.map(matches) == true
     }
 
-    /// As `matches(_:)`, but a match through the enclosing app needs the process to agree: a platform process for a
-    /// platform entry, the same team for a signed one. The app's signature is read from its bundle without a validity
-    /// check, so a binary planted in a copied bundle would otherwise match it; the process identity comes from
-    /// eslogger.
+    /// As `matches(_:)`, but a match through the enclosing app needs the process to agree: the same team for a signed
+    /// entry, and never for a platform one. The app's signature is read from its bundle without a validity check, so a
+    /// binary planted in a copied bundle would otherwise match it; the process identity comes from eslogger. A copied
+    /// Apple tool stays a platform binary, so a platform entry matches the process only.
     public func matchesWithProcessAgreement(_ origin: FlowOrigin) -> Bool {
         if matches(origin.process) { return true }
         guard let app = origin.app, matches(app) else { return false }
         switch self {
-        case .platform: return origin.process.isPlatform
+        case .platform: return false
         case .signed(_, let teamID): return origin.process.teamID == teamID
         case .path: return true
         }

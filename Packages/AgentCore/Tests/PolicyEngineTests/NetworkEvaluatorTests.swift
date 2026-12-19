@@ -659,14 +659,20 @@ private func agreeProcess(
     }
 }
 
-@Test func agreementPlatformAppNeedsPlatformProcess() {
+@Test func agreementPlatformEntryMatchesTheProcessItselfOnly() {
     let target = TargetMatch.platform(signingID: "com.apple.Safari")
     let app = agreeProcess("com.apple.Safari", platform: true, path: "/Applications/Safari.app")
     let planted = agreeProcess("com.evil.x", team: "EVILTEAM01", platform: false, path: "/tmp/Safari.app/x")
     let helper = agreeProcess("com.apple.Safari.helper", platform: true, path: "/Applications/Safari.app/h")
     #expect(!target.matchesWithProcessAgreement(FlowOrigin(process: planted, app: app)))
-    #expect(target.matchesWithProcessAgreement(FlowOrigin(process: helper, app: app)))
+    let copiedTool = agreeProcess("com.apple.other", platform: true, path: "/tmp/Safari.app/Contents/MacOS/tool")
+    #expect(!target.matchesWithProcessAgreement(FlowOrigin(process: helper, app: app)), "a platform helper in a platform app")
+    #expect(!target.matchesWithProcessAgreement(FlowOrigin(process: copiedTool, app: app)), "a copied Apple tool")
+    #expect(!target.matchesWithProcessAgreement(FlowOrigin(process: helper, app: nil)))
+    #expect(target.matchesWithProcessAgreement(FlowOrigin(process: app, app: nil)), "the process itself")
+    #expect(target.matchesWithProcessAgreement(FlowOrigin(process: app, app: planted)), "the process itself, any app")
     #expect(target.matches(FlowOrigin(process: planted, app: app)), "plain matches still takes the app on its word")
+    #expect(target.matches(FlowOrigin(process: helper, app: app)), "plain matches still takes the app on its word")
 }
 
 @Test func agreementSignedAppNeedsSameTeamProcess() {

@@ -127,24 +127,41 @@ private let builtIn = SensitivePaths.builtIn
 
 // MARK: - System services
 
-private let systemServiceLocations = [
-    "/Users/alice/Library/Keychains/login.keychain-db",
-    "/Users/alice/Library/Safari/History.db",
-    "/Users/alice/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
+private let keychains = "/Users/alice/Library/Keychains/login.keychain-db"
+private let safariData = "/Users/alice/Library/Safari/History.db"
+private let safariContainer =
+    "/Users/alice/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies"
+private let systemServiceLocations = [keychains, safariData, safariContainer]
+private let otherLocations = [
     "/Users/alice/Library/Application Support/Google/Chrome/Default/Cookies",
     "/Users/alice/Library/Application Support/Firefox/Profiles/abc.default/logins.json",
     "/Users/alice/Library/Application Support/Arc/User Data/Default/Cookies",
     "/Users/alice/Library/Application Support/BraveSoftware/Brave-Browser/Default/Cookies",
     "/Users/alice/.ssh/id_ed25519",
 ]
+private let allLocations = systemServiceLocations + otherLocations
+private let cltPython =
+    "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"
+private let systemDaemons = [
+    "/usr/libexec/sshd-session",
+    "/usr/sbin/cfprefsd",
+    "/usr/sbin/securityd",
+    "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking",
+    "/System/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari",
+    "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari",
+]
 
 private func platformOrigin(_ path: String, app: ProcessIdentity? = nil) -> FlowOrigin {
     origin(program("com.apple.test", team: nil, platform: true, path: path), app: app)
 }
 
-@Test func platformCommandLineToolsStaySensitiveOnSystemServiceLocations() {
-    for tool in ["/bin/cat", "/usr/bin/security", "/usr/bin/sqlite3", "/usr/bin/python3"] {
-        for path in systemServiceLocations {
+@Test func platformCommandLineToolsStaySensitiveOnEveryLocation() {
+    let tools = [
+        "/bin/cat", "/usr/bin/security", "/usr/bin/sqlite3", "/usr/bin/python3",
+        "/Library/Developer/CommandLineTools/usr/bin/git", cltPython,
+    ]
+    for tool in tools {
+        for path in allLocations {
             for op in allOps {
                 #expect(isSensitive(builtIn, path, op, by: platformOrigin(tool)), "\(tool) \(op) \(path)")
             }
@@ -153,16 +170,7 @@ private func platformOrigin(_ path: String, app: ProcessIdentity? = nil) -> Flow
 }
 
 @Test func platformSystemServicesAreNotSensitiveOnSystemServiceLocations() {
-    let services = [
-        "/usr/libexec/sshd-session",
-        "/usr/sbin/cfprefsd",
-        "/usr/sbin/securityd",
-        "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking",
-        "/System/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari",
-        "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari",
-        "/Applications/Safari.app/Contents/MacOS/Safari",
-    ]
-    for service in services {
+    for service in systemDaemons {
         for path in systemServiceLocations {
             for op in allOps {
                 #expect(!isSensitive(builtIn, path, op, by: platformOrigin(service)), "\(service) \(op) \(path)")
@@ -171,11 +179,77 @@ private func platformOrigin(_ path: String, app: ProcessIdentity? = nil) -> Flow
     }
 }
 
+@Test func platformDaemonsAreSensitiveOnLocationsWithoutASystemServiceOwner() {
+    for daemon in systemDaemons {
+        for path in otherLocations {
+            for op in allOps {
+                #expect(isSensitive(builtIn, path, op, by: platformOrigin(daemon)), "\(daemon) \(op) \(path)")
+            }
+        }
+    }
+}
+
+@Test func sshdSessionIsSensitiveOnSshAndExemptOnKeychains() {
+    let sshd = platformOrigin("/usr/libexec/sshd-session")
+    for op in allOps {
+        #expect(isSensitive(builtIn, "/Users/alice/.ssh/authorized_keys", op, by: sshd), "\(op)")
+        #expect(!isSensitive(builtIn, keychains, op, by: sshd), "\(op)")
+    }
+}
+
+@Test func libexecDaemonIsSensitiveOnAChromeProfile() {
+    let cookies = "/Users/alice/Library/Application Support/Google/Chrome/Default/Cookies"
+    for op in allOps { #expect(isSensitive(builtIn, cookies, op, by: platformOrigin("/usr/libexec/trustd")), "\(op)") }
+}
+
+@Test func safariInApplicationsIsExemptOnSafariDataButNotOnKeychains() {
+    let safari = origin(program("com.apple.Safari", team: nil, platform: true, path: "/Applications/Safari.app/Contents/MacOS/Safari"))
+    for op in allOps {
+        #expect(!isSensitive(builtIn, safariData, op, by: safari), "\(op) Safari data")
+        #expect(!isSensitive(builtIn, safariContainer, op, by: safari), "\(op) Safari container")
+        #expect(isSensitive(builtIn, keychains, op, by: safari), "\(op) Keychains")
+    }
+    for path in otherLocations { #expect(isSensitive(builtIn, path, by: safari), "\(path)") }
+}
+
+@Test func safariOwnerInApplicationsNeedsPlatformBinaryAndMatchingSigningID() {
+    let path = "/Applications/Safari.app/Contents/MacOS/Safari"
+    let claimsSafari = origin(program("com.apple.Safari", team: "TEAM000001", platform: false, path: path))
+    let otherPlatform = origin(program("com.apple.other", team: nil, platform: true, path: path))
+    for location in [safariData, safariContainer] {
+        #expect(isSensitive(builtIn, location, by: claimsSafari), "non-platform claiming the signing id: \(location)")
+        #expect(isSensitive(builtIn, location, by: otherPlatform), "platform binary with another id: \(location)")
+    }
+}
+
+@Test func safariOwnerDoesNotCoverAPlatformToolInsideSafariApp() {
+    let safariApp = program("com.apple.Safari", team: nil, platform: true, path: "/Applications/Safari.app")
+    for location in [safariData, safariContainer] {
+        #expect(isSensitive(builtIn, location, by: platformOrigin("/usr/bin/security", app: safariApp)), "\(location)")
+    }
+}
+
+@Test func systemServicePathsMatchOnDirectoryBoundariesOnly() {
+    let lookalikes = [
+        "/usr/libexecx/d", "/usr/libexec", "/usr/sbinx/d", "/usr/local/libexec/d", "/usr/local/sbin/d",
+        "/Systemx/d", "/System", "/private/usr/libexec/d", "/Users/alice/System/Library/d", "/opt/System/d",
+        "usr/libexec/d",
+    ]
+    for binary in lookalikes {
+        for path in systemServiceLocations {
+            #expect(isSensitive(builtIn, path, by: platformOrigin(binary)), "\(binary) \(path)")
+        }
+    }
+}
+
 @Test func nonPlatformBinariesStaySensitiveWhereverTheyLive() {
-    let paths = ["/usr/libexec/x", "/usr/sbin/x", "/System/Library/CoreServices/x", "/usr/bin/x", "/bin/x", "/tmp/x"]
+    let paths = [
+        "/usr/libexec/x", "/usr/sbin/x", "/System/Library/CoreServices/x", "/usr/bin/x", "/bin/x", "/tmp/x",
+        "/Applications/Safari.app/Contents/MacOS/Safari",
+    ]
     for binary in paths {
         let who = origin(program("com.apple.securityd", team: nil, platform: false, path: binary))
-        for path in systemServiceLocations {
+        for path in allLocations {
             #expect(isSensitive(builtIn, path, .read, by: who), "\(binary) \(path)")
         }
     }
@@ -184,7 +258,7 @@ private func platformOrigin(_ path: String, app: ProcessIdentity? = nil) -> Flow
 @Test func platformEnclosingAppDoesNotExemptANonPlatformProcess() {
     let safariApp = program("com.apple.Safari", team: nil, platform: true, path: "/Applications/Safari.app")
     let plugin = program("com.evil.plugin", team: "EVILTEAM01", platform: false, path: "/Applications/Safari.app/x")
-    for path in systemServiceLocations {
+    for path in allLocations {
         #expect(isSensitive(builtIn, path, .read, by: origin(plugin, app: safariApp)), "\(path)")
     }
 }
@@ -196,7 +270,8 @@ private func platformOrigin(_ path: String, app: ProcessIdentity? = nil) -> Flow
 
 @Test func platformDaemonIsExemptRegardlessOfItsEnclosingApp() {
     let thirdParty = program("com.example.host", team: "TEAM000001", path: "/Applications/Host.app")
-    #expect(!isSensitive(builtIn, "/Users/alice/.ssh/id_ed25519", by: platformOrigin("/usr/libexec/sshd-session", app: thirdParty)))
+    #expect(!isSensitive(builtIn, keychains, by: platformOrigin("/usr/libexec/sshd-session", app: thirdParty)))
+    #expect(isSensitive(builtIn, "/Users/alice/.ssh/id_ed25519", by: platformOrigin("/usr/libexec/sshd-session", app: thirdParty)))
 }
 
 @Test func platformDaemonsAreStillFlaggedOnOtherSensitiveLocations() {

@@ -198,24 +198,25 @@ private let fooEntry = MuteEntry.app(.signed(signingID: "com.example.foo", teamI
     let webContent = identity(
         "com.apple.WebKit.WebContent", platform: true, path: "/Applications/Safari.app/Contents/XPCServices/WebContent")
     #expect(list.mutes(event(safari, [ordinaryFile])))
-    #expect(list.mutes(event(webContent, [ordinaryFile]), app: safari), "a platform app's helper")
+    #expect(!list.mutes(event(webContent, [ordinaryFile]), app: safari), "a platform helper is not muted via its app")
     let impostor = identity("com.apple.Safari", path: "/tmp/Safari.app")
     #expect(!list.mutes(event(impostor, [ordinaryFile])), "a non-platform binary claiming the signing id")
     #expect(!list.mutes(event(strangerTool, [ordinaryFile]), app: impostor), "a non-platform enclosing app claiming it")
     #expect(!list.mutes(event(impostor, [ordinaryFile]), app: impostor))
 }
 
-@Test func platformAppEntryNeedsAPlatformProcessInsideTheApp() {
+@Test func platformAppEntryMutesTheProcessItselfButNotItsHelpers() {
     let list = MuteList().adding([.app(.platform(signingID: "com.apple.Safari"), name: "Safari")])
     let copiedSafari = identity("com.apple.Safari", platform: true, path: "/Users/a/x/Safari.app")
     let evil = identity("com.example.evil", team: "EVILTEAM12", path: "/Users/a/x/Safari.app/Contents/MacOS/evil")
     let platformHelper = identity(
         "com.apple.WebKit.WebContent", platform: true, path: "/Users/a/x/Safari.app/Contents/XPCServices/WebContent")
     #expect(!list.mutes(event(evil, [ordinaryFile]), app: copiedSafari), "a non-platform process in a copied platform app")
-    #expect(list.mutes(event(platformHelper, [ordinaryFile]), app: copiedSafari), "a platform helper in a platform app")
+    #expect(!list.mutes(event(platformHelper, [ordinaryFile]), app: copiedSafari), "a platform helper in a platform app")
     #expect(list.mutes(event(copiedSafari, [ordinaryFile])), "a direct process match")
     let platformNoID = identity(nil, platform: true, path: "/Users/a/x/Safari.app/Contents/MacOS/p")
-    #expect(list.mutes(event(platformNoID, [ordinaryFile]), app: copiedSafari))
+    #expect(!list.mutes(event(platformNoID, [ordinaryFile]), app: copiedSafari))
+    #expect(list.mutes(event(copiedSafari, [ordinaryFile]), app: copiedSafari), "the app process itself, with its app")
 }
 
 @Test func signedAppEntryNeedsTheSameTeamInsideTheApp() {
