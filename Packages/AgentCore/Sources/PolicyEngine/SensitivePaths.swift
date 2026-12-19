@@ -46,14 +46,16 @@ public struct SensitivePaths: Sendable {
             "com.apple.securityd", "com.apple.secd", "com.apple.trustd", "com.apple.networkserviceproxy",
             "com.apple.identityservicesd", "com.apple.accountsd", "com.apple.sharingd", "com.apple.talagent",
             "com.apple.assistantd", "com.apple.dataaccess.dataaccessd", "com.apple.security.XPCKeychainSandboxCheck",
-            "com.apple.Spotlight", "com.apple.Safari",
+            "com.apple.Spotlight", "com.apple.Safari", "com.apple.ScopedBookmarkAgent",
         ].map { .platform(signingID: $0) }
         let safari: [TargetMatch] = [
             "com.apple.Safari", "com.apple.Safari.History", "com.apple.Safari.PasswordBreachAgent",
             "com.apple.SafariBookmarksSyncAgent", "com.apple.WebKit.Networking", "com.apple.WebKit.GPU",
             "com.apple.WebKit.WebContent", "com.apple.cfprefsd", "com.apple.containermanagerd", "com.apple.cloudd",
             "com.apple.deleted", "com.apple.syncdefaultsd", "com.apple.UserEventAgent", "com.apple.localizationswitcherd",
-            "com.apple.ScopedBookmarkAgent", "com.apple.appkit.xpc.openAndSavePanelService",
+            "com.apple.ScopedBookmarkAgent", "com.apple.appkit.xpc.openAndSavePanelService", "com.apple.runningboardd",
+            "com.apple.Safari.SafariLinkExtension", "com.apple.Safari.SafariWidgetExtension", "com.apple.Safari.SearchHelper",
+            "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
         ].map { .platform(signingID: $0) }
         // Unverified: third-party signing and team ids from each vendor's published signature, not checked on a VM.
         let chrome: [TargetMatch] = [.signed(signingID: "com.google.Chrome", teamID: "EQHXZ8M8AV")]
