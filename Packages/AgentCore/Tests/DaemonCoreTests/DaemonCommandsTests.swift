@@ -2068,3 +2068,154 @@ private func populated() throws -> Harness {
     #expect(!commands.pendingUninstall)
     #expect(h.audit.entries.filter { $0.draft.action == cancelAction }.count == 1, "only the last uninstall's owner is cancelled")
 }
+
+// MARK: - File rules by edit
+
+private func fileRule(
+    _ id: String, paths: [String] = ["~/Library/**"], except: [String] = [], ops: [FileOp] = [.read, .write],
+    audit: Bool = true
+) -> FileRule {
+    FileRule(id: id, paths: paths, except: except, ops: ops, action: .block, audit: audit)
+}
+
+@Test func addFileRuleAppendsAndRecordsEdit() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    let rule = fileRule("sel-file", paths: ["~/Library/Keychains/**", "/etc/hosts"], except: ["~/Library/Keychains/tmp"])
+    let edited = try #require(okValue(h.editPolicy(.addFileRule(policy: policyID, rule: rule))))
+    #expect(edited.fileRules.map(\.id) == ["r1", "sel-file"])
+    #expect(edited.fileRules.last == rule)
+    #expect(edited.networkRules.map(\.id) == ["r2"])
+    #expect(edited.revision == 2)
+    #expect(try h.store.all() == [edited])
+    #expect(h.published.all.last == PolicySnapshot(revision: 2, policies: [edited]))
+    #expect(h.audit.entries.count == 2)
+    try expectOK(h, 1, action: "edit", target: policyID, before: 1, after: 2, detail: summary(added: ["sel-file"]))
+    #expect(h.changes.calls.last?.policyID == policyID)
+    #expect(h.changes.calls.last?.ruleIDs.sorted() == ["sel-file"])
+}
+
+@Test func addFileRuleTwiceKeepsBothInOrder() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    #expect(okValue(h.editPolicy(.addFileRule(policy: policyID, rule: fileRule("f1")))) != nil)
+    let edited = try #require(okValue(h.editPolicy(.addFileRule(policy: policyID, rule: fileRule("f2", ops: [.exec])))))
+    #expect(edited.fileRules.map(\.id) == ["r1", "f1", "f2"])
+    #expect(edited.revision == 3)
+    #expect(try h.store.all().first?.fileRules.map(\.id) == ["r1", "f1", "f2"])
+}
+
+@Test func addFileRuleRejectsInvalidGlob() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    let cases: [(String, FileRule)] = [
+        ("relative path", fileRule("f", paths: ["Library/Keychains"])),
+        ("empty pattern", fileRule("f", paths: [""])),
+        ("one bad path among good ones", fileRule("f", paths: ["/etc/hosts", "relative"])),
+        ("double star inside a component", fileRule("f", paths: ["/a/b**/c"])),
+        ("double star suffix on a name", fileRule("f", paths: ["/a/**b"])),
+        ("tilde user", fileRule("f", paths: ["~alice/x"])),
+        ("invalid exception", fileRule("f", paths: ["/a/**"], except: ["relative"])),
+        ("no paths", fileRule("f", paths: [])),
+        ("no ops", fileRule("f", ops: [])),
+        ("enforced file rule", fileRule("f", audit: false)),
+        ("id of a file rule", fileRule("r1")),
+        ("id of a network rule", fileRule("r2")),
+    ]
+    for (label, rule) in cases {
+        let before = observe(h)
+        let entries = h.audit.entries.count
+        let calls = h.changes.calls.count
+        #expect(failureValue(h.editPolicy(.addFileRule(policy: policyID, rule: rule)))?.code == .invalidInput, "\(label)")
+        #expect(observe(h) == before, "\(label): nothing changed")
+        #expect(h.audit.entries.count == entries, "\(label): no entry")
+        #expect(h.changes.calls.count == calls, "\(label): rulesChanged not called")
+    }
+    #expect(try h.store.all() == [try makePolicy()])
+}
+
+@Test func addFileRuleAcceptsTheGlobForms() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    let paths = ["/", "~", "~/", "~/**", "**", "**/id_rsa", "/a/**/b/*.txt", "/Users/Ünï cödé/*"]
+    for (index, path) in paths.enumerated() {
+        #expect(
+            okValue(h.editPolicy(.addFileRule(policy: policyID, rule: fileRule("g\(index)", paths: [path])))) != nil,
+            "\(path)")
+    }
+}
+
+@Test func addFileRuleOnMissingPolicyFails() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    let before = observe(h)
+    let entries = h.audit.entries.count
+    #expect(failureValue(h.editPolicy(.addFileRule(policy: otherPolicyID, rule: fileRule("f"))))?.code == .invalidInput)
+    #expect(observe(h) == before)
+    #expect(h.audit.entries.count == entries)
+    #expect(h.changes.calls.count == 1)
+
+    let empty = try Harness()
+    defer { empty.dir.remove() }
+    #expect(failureValue(empty.editPolicy(.addFileRule(policy: policyID, rule: fileRule("f"))))?.code == .invalidInput)
+    #expect(try empty.store.all().isEmpty)
+    #expect(empty.audit.entries.isEmpty)
+    #expect(empty.published.all.isEmpty)
+}
+
+@Test func addFileRuleNeedsTheModifyRight() throws {
+    let h = try seeded(modify: false)
+    defer { h.dir.remove() }
+    let before = observe(h)
+    #expect(failureValue(h.editPolicy(.addFileRule(policy: policyID, rule: fileRule("f"))))?.code == .notAuthorized)
+    #expect(observe(h) == before)
+    #expect(try h.store.all() == [try makePolicy()])
+    #expect(h.audit.entries.count == 1)
+    expectDenied(h, 0, action: "editPolicy", uid: 501, name: "user501")
+}
+
+@Test func addFileRuleUndoneWhenTheAuditEntryFails() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    let before = observe(h)
+    let entries = h.audit.entries.count
+    let calls = h.changes.calls.count
+    h.audit.setFailing(true)
+    #expect(failureValue(h.editPolicy(.addFileRule(policy: policyID, rule: fileRule("f"))))?.code == .storageFailed)
+    #expect(observe(h) == before)
+    #expect(try h.store.all() == [try makePolicy()])
+    #expect(h.audit.entries.count == entries)
+    #expect(h.changes.calls.count == calls)
+}
+
+@Test func createPolicyWithFileRule() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    let rule = fileRule("sel-file", paths: ["~/Library/Messages/**"], ops: [.read])
+    var policy = newPolicy()
+    policy.fileRules = [rule]
+    let created = try #require(okValue(h.editPolicy(.createPolicy(policy))))
+    #expect(created.id == otherPolicyID)
+    #expect(created.revision == 1)
+    #expect(created.fileRules == [rule])
+    #expect(created.networkRules.isEmpty)
+    #expect(try h.store.all() == [created])
+    #expect(h.published.all == [PolicySnapshot(revision: 1, policies: [created])])
+    try expectOK(
+        h, 0, action: "create", target: otherPolicyID, before: nil, after: 1,
+        detail: summary("Beta", added: ["sel-file"], enabled: true))
+    #expect(h.changes.calls.last?.ruleIDs == ["sel-file"])
+}
+
+@Test func createPolicyWithAnInvalidFileRuleIsRejected() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    for rule in [fileRule("f", paths: ["relative"]), fileRule("f", audit: false), fileRule("f", ops: [])] {
+        var policy = newPolicy()
+        policy.fileRules = [rule]
+        #expect(failureValue(h.editPolicy(.createPolicy(policy)))?.code == .invalidInput)
+    }
+    #expect(try h.store.all().isEmpty)
+    #expect(h.audit.entries.isEmpty)
+    #expect(h.published.all.isEmpty)
+}

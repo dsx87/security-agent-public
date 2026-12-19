@@ -195,12 +195,14 @@ public enum PolicyEdit: Codable, Sendable, Equatable {
     /// From either rule list.
     case deleteRule(policy: UUID, rule: String)
     case addNetworkRule(policy: UUID, rule: NetworkRule)
+    case addFileRule(policy: UUID, rule: FileRule)
     /// Rejected when a policy with this id exists.
     case createPolicy(Policy)
 
     public var policyID: UUID {
         switch self {
-        case .setEnabled(let id, _), .setRuleAudit(let id, _, _), .deleteRule(let id, _), .addNetworkRule(let id, _): id
+        case .setEnabled(let id, _), .setRuleAudit(let id, _, _), .deleteRule(let id, _), .addNetworkRule(let id, _),
+             .addFileRule(let id, _): id
         case .createPolicy(let policy): policy.id
         }
     }

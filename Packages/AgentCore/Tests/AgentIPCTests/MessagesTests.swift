@@ -906,6 +906,36 @@ private func everyPolicyEdit() throws -> [PolicyEdit] {
     #expect(back.direction == .any)
 }
 
+@Test func policyEditAddFileRuleRoundTrip() throws {
+    let rule = FileRule(
+        id: "sel-file", paths: ["~/Library/Keychains/**", "/etc/hosts"], except: ["~/Library/Keychains/tmp"],
+        ops: [.read, .write, .exec], action: .block, audit: true)
+    let edit = PolicyEdit.addFileRule(policy: editPolicyID, rule: rule)
+    let back = try #require(roundTrip(edit))
+    #expect(back == edit)
+    guard case .addFileRule(let id, let decoded) = back else {
+        Issue.record("expected addFileRule, got \(back)")
+        return
+    }
+    #expect(id == editPolicyID)
+    #expect(decoded == rule)
+    #expect(decoded.paths == ["~/Library/Keychains/**", "/etc/hosts"])
+    #expect(decoded.except == ["~/Library/Keychains/tmp"])
+    #expect(decoded.ops == [.read, .write, .exec])
+    #expect(decoded.audit)
+    #expect(back.policyID == editPolicyID)
+}
+
+@Test func policyEditAddFileRuleDiffersFromAddNetworkRuleAndByField() {
+    let rule = FileRule(id: "a", paths: ["/a"], ops: [.read], action: .block, audit: true)
+    let other = UUID(uuidString: "11111111-1111-4111-8111-111111111111") ?? UUID()
+    let edit = PolicyEdit.addFileRule(policy: editPolicyID, rule: rule)
+    #expect(edit != .addFileRule(policy: other, rule: rule))
+    #expect(edit != .addFileRule(policy: editPolicyID, rule: FileRule(id: "b", paths: ["/a"], ops: [.read], action: .block, audit: true)))
+    #expect(edit != .addFileRule(policy: editPolicyID, rule: FileRule(id: "a", paths: ["/a"], ops: [.write], action: .block, audit: true)))
+    #expect(edit != .addNetworkRule(policy: editPolicyID, rule: editRule(id: "a")))
+}
+
 @Test func policyEditPolicyIDNamesTheTargetedPolicyForEveryCase() throws {
     for edit in try everyPolicyEdit() {
         if case .createPolicy(let policy) = edit {

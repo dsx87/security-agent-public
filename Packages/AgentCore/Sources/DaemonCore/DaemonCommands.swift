@@ -356,7 +356,7 @@ public final class DaemonCommands: Sendable {
         switch edit {
         case .setEnabled(_, let enabled): enabled ? "enable" : "disable"
         case .setRuleAudit(_, _, let audit): audit ? "audit" : "enforce"
-        case .deleteRule, .addNetworkRule: "edit"
+        case .deleteRule, .addNetworkRule, .addFileRule: "edit"
         case .createPolicy: "create"
         }
     }
@@ -382,6 +382,8 @@ public final class DaemonCommands: Sendable {
             guard policy.fileRules.count + policy.networkRules.count < count else { throw noRule }
         case .addNetworkRule(_, let rule):
             policy.networkRules.append(rule)
+        case .addFileRule(_, let rule):
+            policy.fileRules.append(rule)
         case .createPolicy:
             break
         }

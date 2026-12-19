@@ -40,6 +40,7 @@ enum MonitorRange: Hashable {
     var filter = ""
     var selection: AppSummary.ID?
     var networkSelection: FlowKey?
+    var fileSelection: FileKey?
     /// Also set while a history fetch runs.
     private(set) var isSubscribing = false
     private(set) var errorMessage: String?
@@ -130,9 +131,15 @@ enum MonitorRange: Hashable {
         return draft
     }
 
+    /// The selected Files row's draft, when a rule can be made from it. `~` is the home of the row's process user.
+    var fileRuleDraft: FileRuleDraft? {
+        guard let key = fileSelection, fileRows.contains(where: { $0.key == key }) else { return nil }
+        return FileRuleDraft(key: key, home: UserDirectory.home(uid: key.origin.process.uid))
+    }
+
     /// Same history scope as the Monitor.
-    func ruleSheet(_ draft: RuleDraft) -> RuleFromSelectionModel {
-        RuleFromSelectionModel(client: client, draft: draft, allUsers: allUsers)
+    func ruleSheet(_ source: RuleSource) -> RuleFromSelectionModel {
+        RuleFromSelectionModel(client: client, source: source, allUsers: allUsers)
     }
 
     /// The selected app's identity followed by each distinct process folded into it, each with the programs that
@@ -207,6 +214,7 @@ enum MonitorRange: Hashable {
         files.removeAll()
         selection = nil
         networkSelection = nil
+        fileSelection = nil
         allUsers = false
         client.unsubscribeLive()
     }

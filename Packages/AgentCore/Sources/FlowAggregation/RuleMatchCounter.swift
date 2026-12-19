@@ -38,3 +38,20 @@ public enum RuleMatchCounter {
         ])
     }
 }
+
+/// How many history file events a file rule would have matched.
+public enum FileRuleMatchCounter {
+    /// Folded rows never count. `home` gives the home of a row's process user, for `~` patterns.
+    public static func count(rule: FileRule, target: Target, rows: [FileRow], home: (UInt32) -> String?) -> UInt64 {
+        let rules = CompiledFileRules(policies: [Policy(id: UUID(), name: "count", target: target, fileRules: [rule])])
+        var total: UInt64 = 0
+        for row in rows where !row.key.isFolded {
+            let key = row.key
+            guard !rules.matches(origin: key.origin, op: key.op, path: key.path, home: home(key.origin.process.uid))
+                .isEmpty
+            else { continue }
+            total = total.addingSaturating(row.stats.count)
+        }
+        return total
+    }
+}
