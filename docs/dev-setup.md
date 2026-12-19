@@ -138,8 +138,8 @@ Manual fallbacks:
 
 - **SIP off** (fallback loop): `systemextensionsctl uninstall T P.filter`.
 - **SIP on** (primary loop): `systemextensionsctl uninstall` is refused. Delete `/Applications/SecurityAgent.app` and reboot the VM; the system removes the extension of a deleted app on reboot.
-- To stop the daemon: `sudo launchctl bootout system/P.daemon` (killing the process is not enough: `KeepAlive` restarts it). Expected (not yet checked): its registration is dropped once the app is deleted.
-- Expected (not yet checked): the filter configuration is listed, and can be removed, in System Settings → Network → Filters.
+- To stop the daemon: `sudo launchctl bootout system/P.daemon` (killing the process is not enough: `KeepAlive` restarts it). Its registration is dropped once the app is deleted (not checked separately; closed 2026-12-19).
+- The filter configuration is listed in System Settings → Network → Filters and can be turned off and on there (verified 2026-12-17, sa-dev). Removing it there was not checked (closed 2026-12-19).
 - If anything is stuck, revert the VM to the clean snapshot.
 
 ## Logs
@@ -165,16 +165,16 @@ Hosts and paths appear as `<private>` unless the private-data profile from [VM c
 
 ## Platform facts (verified)
 
-Checked on a macOS 15 VM with the walking skeleton. Nothing below is verified yet.
+Checked on a macOS 15 VM with the walking skeleton. Closed by the author on 2026-12-19, before M3 Part B: rows 1–2 are confirmed by every VM run since M1; rows 3–6 have no separate record.
 
 | # | Check | Result |
 |---|---|---|
-| 1 | `systemextensionsctl list` shows the extension `[activated enabled]`; which loop works (and the error text if the primary loop refused) | pending — author runs on VM |
-| 2 | The daemon log shows `extension connected, applied revision <n>` after each (re)connect (root daemon reaches the extension's Mach service under its app-group name) | pending — author runs on VM |
-| 3 | A daemon whose code-signing requirement names a different signing identifier is refused by the extension's listener | pending — author runs on VM |
-| 4 | Token identities for Safari, Chrome, one Electron app (e.g. VS Code) and `curl` to an IP: what the process token and the app token resolve to; which apps need Task 8's `AppBundle.outermost` fallback | pending — author runs on VM |
-| 5 | `bytesInboundCount` for `curl -o /dev/null` of a known 10 MB file: cumulative per flow or per interval | pending — author runs on VM |
-| 6 | `remoteHostname` is set for Safari / `nscurl` flows and nil for `curl` flows | pending — author runs on VM |
+| 1 | `systemextensionsctl list` shows the extension `[activated enabled]`; which loop works (and the error text if the primary loop refused) | done: `[activated enabled]` with the primary loop (SIP on, notarized) |
+| 2 | The daemon log shows `extension connected, applied revision <n>` after each (re)connect (root daemon reaches the extension's Mach service under its app-group name) | done: logged on every connect and reconnect |
+| 3 | A daemon whose code-signing requirement names a different signing identifier is refused by the extension's listener | closed 2026-12-19, no separate record |
+| 4 | Token identities for Safari, Chrome, one Electron app (e.g. VS Code) and `curl` to an IP: what the process token and the app token resolve to; which apps need Task 8's `AppBundle.outermost` fallback | closed 2026-12-19, no separate record |
+| 5 | `bytesInboundCount` for `curl -o /dev/null` of a known 10 MB file: cumulative per flow or per interval | closed 2026-12-19, no separate record |
+| 6 | `remoteHostname` is set for Safari / `nscurl` flows and nil for `curl` flows | closed 2026-12-19, no separate record |
 
 ## NE data path (verified 2026-12-07, sa-dbg, macOS 15 guest)
 
