@@ -581,6 +581,7 @@ The lists were taken from the daemons seen on sa-dev (macOS 15, 2026-12-19) and 
 - A literal `*` in a path acts as a wildcard in a rule from selection, since `PathGlob` has no escape. Rule-from-selection counts are lower bounds.
 - Muting applies to file activity only and never counts toward rules (the Settings note: "Muted file activity is not recorded and never counts toward file rules."). A `**` mute entry mutes all file activity (admin only, audited).
 - Mute and policy edits from two windows are applied in arrival order. The Settings list does not refresh after **Mute app** until the next edit or reopen. A failed **Mute app** error stays until the next load.
+- `MuteEntry` uses Swift's synthesized `Codable`, so `settings.json` and the `editMuteList` audit detail store `{"path":{"_0":"…"}}` and `{"app":{"_0":{…},"name":"…"}}`. Renaming a case or adding a label changes the stored form and breaks loading existing settings. Deferred: a hand-written `Codable` with a fixed shape (`{"path":"…"}`) before the first release, while no saved mute lists exist.
 
 ## Known limits
 
