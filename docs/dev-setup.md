@@ -130,6 +130,16 @@ Why (verified 2026-12-17, sa-dev, macOS 15): on `.replace` the system submits th
 
 Trade-off: while a new extension waits for user approval, a daemon from the new bundle looks up the new name and cannot reach the old filter.
 
+## Installer (Release disk image)
+
+```sh
+Scripts/make-dmg.sh
+```
+
+It does a clean Release build (Developer ID signing, as in [Signing settings](#signing-settings-for-both-loops)), notarizes and staples the app, then packs it with an `Applications` link into `build/dist/SecurityAgent-<MARKETING_VERSION>-<CURRENT_PROJECT_VERSION>.dmg`, signs, notarizes and staples the image. The user drags the app to Applications and follows Setup (step 5 above). There is no `.pkg`: it needs a Developer ID Installer certificate, which is not in the build keychain. Bump `CURRENT_PROJECT_VERSION` before each shipped image, since Release does not stamp a build number.
+
+Verified 2026-12-20: `SecurityAgent-1.0-2.dmg` (2.4 MB); on sa-26 (macOS 26) with a quarantine flag, `spctl` accepts the image and the app inside as `Notarized Developer ID`.
+
 ## Removing the extension
 
 - **Settings → General → Uninstall…** (first choice). It runs in this order: policies, history and change log (deleted when the daemon stops); filter configuration; network extension (with SIP on it may wait for a reboot); daemon; launch at login. A failed step stops the run; **Retry** resumes it. Cancelling the admin prompt for the first step changes nothing.
