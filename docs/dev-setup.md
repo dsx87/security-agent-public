@@ -531,7 +531,7 @@ CPU check (sa-dev):
 - Rule from selection on a `cat` read of `~/Documents/m3b/f48`: the sheet showed the audit-only note and a history count that updated with the choice (This folder: at least 194 events). Save asked for admin; the policy `cat` (platform `com.apple.cat`, rule `sel-file`, `~/Documents/m3b/**` read, audit) was written and audited as `create`; a later `cat` of a file there counted would-block 1.
 - Mute list: adding `~/Documents/m3b/**` asked for admin and was audited as `editMuteList` (entry in the Change log after reopening Settings); new events there stopped while `~/Documents` outside it was still recorded. Removing it asked for admin, was audited, and events resumed. The Change log did not reload after an edit in the open window; fixed (it reloads after each settings edit); on the fix build, removing Terminal from the mute list showed the new entry in the open window. The audit detail shows entries in Swift's default enum form (`{"path":{"_0":"…"}}`).
 - Mute app on Terminal: asked for admin, audited as `editMuteList` with `{"platform":true,"signing_id":"com.apple.Terminal"}`; Terminal then recorded nothing while zsh, cat and syspolicyd kept recording. Unmuted afterwards.
-- Not run: standard-user denial (needs a login as `tester`); sa-26 (final build installed and notarized; Setup approvals and Full Disk Access need the GUI and an admin password).
+- Standard user (`tester`): adding a mute path asked for an administrator name and password; Cancel showed "Not authorized", left the mute list unchanged and was audited as `editMuteList` `denied` for uid 503.
 - sa-26 (macOS 26) not run: the app there has no daemon or extension registered and needs the GUI Setup steps.
 
 ## Sensitive list (M3 Part B)
