@@ -145,7 +145,7 @@ private let keychainDaemons = [
     "com.apple.securityd", "com.apple.secd", "com.apple.trustd", "com.apple.networkserviceproxy",
     "com.apple.identityservicesd", "com.apple.accountsd", "com.apple.sharingd", "com.apple.talagent",
     "com.apple.assistantd", "com.apple.dataaccess.dataaccessd", "com.apple.security.XPCKeychainSandboxCheck",
-    "com.apple.Spotlight", "com.apple.Safari", "com.apple.ScopedBookmarkAgent",
+    "com.apple.Spotlight", "com.apple.Safari", "com.apple.ScopedBookmarkAgent", "com.apple.studentd",
 ]
 private let safariDaemons = [
     "com.apple.Safari", "com.apple.Safari.History", "com.apple.Safari.PasswordBreachAgent",
@@ -248,6 +248,24 @@ private func platformOrigin(_ signingID: String, path: String = "/usr/libexec/da
     for id in Set(keychainDaemons + safariDaemons) {
         for path in otherLocations {
             #expect(isSensitive(builtIn, path, by: platformOrigin(id)), "\(id) \(path)")
+        }
+    }
+}
+
+private let scanners = [
+    ("com.apple.StorageManagement.Service", "/System/Library/PrivateFrameworks/StorageManagement.framework/Versions/A/XPCServices/StorageManagementService.xpc/Contents/MacOS/StorageManagementService"),
+    ("com.apple.apfsd", "/usr/libexec/apfsd"),
+]
+
+@Test func diskScannersAreNotSensitiveAnywhere() {
+    let everyPath = allLocations + [
+        "/Users/alice/.zshrc", "/Users/alice/.aws/credentials", "/Users/alice/project/.env", "/Library/LaunchDaemons/x.plist",
+    ]
+    for (id, binary) in scanners {
+        for path in everyPath {
+            for op in allOps { #expect(!isSensitive(builtIn, path, op, by: platformOrigin(id, path: binary)), "\(id) \(op) \(path)") }
+            let copy = origin(program(id, team: nil, platform: false, path: binary))
+            #expect(isSensitive(builtIn, path, .write, by: copy), "non-platform \(id) \(path)")
         }
     }
 }

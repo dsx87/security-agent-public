@@ -537,7 +537,7 @@ CPU check (sa-dev):
 - CPU, first run (clean release build of `Packages/AgentCore`, Debug app build): daemon 23.1 % + eslogger 9.9 % = 33.0 %, over 30 %. A sample put `SensitivePaths.isSensitive` at about 89 % of the pipeline. Ruling: `PathGlob.Prepared` and a pre-check, about 7.7× faster per path in a Debug microbenchmark.
 - CPU, re-measure: 9.8 % + 11.4 % = 21.2 % (pass). Peaks 79.9 % (daemon) and 96.1 % (eslogger).
 - Final build: `cat ~/.ssh/id_ed25519` and `>> ~/.zshrc` flagged, a new shell's `.zshrc` read not flagged; `cat` of 250 files then the key: 200 named rows plus `(other)` count 57, sensitive 1. CPU 8.3 % + 10.1 % = 18.4 % (pass).
-- GUI, final build on sa-dev: **Sensitive** filter lists bash, cat, find, security, sed, sshd-session (test commands) and `StorageManagementService` (Apple's storage scanner, which listed `~/.ssh` before this build; not on any owner list). Shield shown on the `~/.ssh` row and the folded `(other)` row in Live.
+- GUI, final build on sa-dev: **Sensitive** filter lists bash, cat, find, security, sed, sshd-session (test commands) and `StorageManagementService` (Apple's storage scanner, which listed `~/.ssh` before this build; since made a disk-scanner owner). Shield shown on the `~/.ssh` row and the folded `(other)` row in Live.
 - Rule from selection on a `cat` read of `~/Documents/m3b/f48`: the sheet showed the audit-only note and a history count that updated with the choice (This folder: at least 194 events). Save asked for admin; the policy `cat` (platform `com.apple.cat`, rule `sel-file`, `~/Documents/m3b/**` read, audit) was written and audited as `create`; a later `cat` of a file there counted would-block 1.
 - Mute list: adding `~/Documents/m3b/**` asked for admin and was audited as `editMuteList` (entry in the Change log after reopening Settings); new events there stopped while `~/Documents` outside it was still recorded. Removing it asked for admin, was audited, and events resumed. The Change log did not reload after an edit in the open window; fixed (it reloads after each settings edit); on the fix build, removing Terminal from the mute list showed the new entry in the open window. The audit detail shows entries in Swift's default enum form (`{"path":{"_0":"…"}}`).
 - Mute app on Terminal: asked for admin, audited as `editMuteList` with `{"platform":true,"signing_id":"com.apple.Terminal"}`; Terminal then recorded nothing while zsh, cat and syspolicyd kept recording. Unmuted afterwards.
@@ -550,21 +550,22 @@ The built-in list in `PolicyEngine/SensitivePaths.swift` (`SensitivePaths.builtI
 
 | Pattern | Ops | Owners (not sensitive when matched) |
 |---|---|---|
-| `~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.bashrc`, `~/.bash_profile`, `~/.profile`, `~/.gitconfig`, `~/.cargo/config.toml`, `~/.claude/settings.json`, `~/.claude.json`, `~/Library/Application Support/Code/User/settings.json`, `~/Library/LaunchAgents/**`, `/Library/LaunchAgents/**`, `/Library/LaunchDaemons/**`, `/private/var/at/**` | change | none |
-| `~/.ssh/**`, `~/.aws/**`, `~/.config/gcloud/**`, `~/.kube/**`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.cargo/credentials.toml`, `**/.env`, `**/.env.*` | every | none |
-| `~/Library/Keychains/**` | every | Keychain list (platform) |
-| `~/Library/Safari/**`, `~/Library/Containers/com.apple.Safari/**` | every | Safari list (platform) |
-| `~/Library/Application Support/Google/Chrome/**` | every | `com.google.Chrome`, team `EQHXZ8M8AV` |
-| `~/Library/Application Support/Firefox/Profiles/**` | every | `org.mozilla.firefox`, team `43AQ936H96` |
-| `~/Library/Application Support/Arc/**` | every | `company.thebrowser.Browser`, team `S6N382Y83G` |
-| `~/Library/Application Support/BraveSoftware/**` | every | `com.brave.Browser`, team `KL8N8XSYF4` |
+| `~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.bashrc`, `~/.bash_profile`, `~/.profile`, `~/.gitconfig`, `~/.cargo/config.toml`, `~/.claude/settings.json`, `~/.claude.json`, `~/Library/Application Support/Code/User/settings.json`, `~/Library/LaunchAgents/**`, `/Library/LaunchAgents/**`, `/Library/LaunchDaemons/**`, `/private/var/at/**` | change | disk scanners |
+| `~/.ssh/**`, `~/.aws/**`, `~/.config/gcloud/**`, `~/.kube/**`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.cargo/credentials.toml`, `**/.env`, `**/.env.*` | every | disk scanners |
+| `~/Library/Keychains/**` | every | Keychain list (platform), disk scanners |
+| `~/Library/Safari/**`, `~/Library/Containers/com.apple.Safari/**` | every | Safari list (platform), disk scanners |
+| `~/Library/Application Support/Google/Chrome/**` | every | `com.google.Chrome`, team `EQHXZ8M8AV`; disk scanners |
+| `~/Library/Application Support/Firefox/Profiles/**` | every | `org.mozilla.firefox`, team `43AQ936H96`; disk scanners |
+| `~/Library/Application Support/Arc/**` | every | `company.thebrowser.Browser`, team `S6N382Y83G`; disk scanners |
+| `~/Library/Application Support/BraveSoftware/**` | every | `com.brave.Browser`, team `KL8N8XSYF4`; disk scanners |
 
 Platform owners match the process signing ID only (see [Known limits (M3 Part B)](#known-limits-m3-part-b)). Browser owners are unverified (same section).
 
-- Keychain list: `com.apple.securityd`, `com.apple.secd`, `com.apple.trustd`, `com.apple.networkserviceproxy`, `com.apple.identityservicesd`, `com.apple.accountsd`, `com.apple.sharingd`, `com.apple.talagent`, `com.apple.assistantd`, `com.apple.dataaccess.dataaccessd`, `com.apple.security.XPCKeychainSandboxCheck`, `com.apple.Spotlight`, `com.apple.Safari`, `com.apple.ScopedBookmarkAgent`.
+- Keychain list: `com.apple.securityd`, `com.apple.secd`, `com.apple.trustd`, `com.apple.networkserviceproxy`, `com.apple.identityservicesd`, `com.apple.accountsd`, `com.apple.sharingd`, `com.apple.talagent`, `com.apple.assistantd`, `com.apple.dataaccess.dataaccessd`, `com.apple.security.XPCKeychainSandboxCheck`, `com.apple.Spotlight`, `com.apple.Safari`, `com.apple.ScopedBookmarkAgent`, `com.apple.studentd`.
+- Disk scanners (owners of every entry): `com.apple.StorageManagement.Service` (storage sizes for System Settings), `com.apple.apfsd` (APFS maintenance).
 - Safari list: `com.apple.Safari`, `com.apple.Safari.History`, `com.apple.Safari.PasswordBreachAgent`, `com.apple.SafariBookmarksSyncAgent`, `com.apple.WebKit.Networking`, `com.apple.WebKit.GPU`, `com.apple.WebKit.WebContent`, `com.apple.cfprefsd`, `com.apple.containermanagerd`, `com.apple.cloudd`, `com.apple.deleted`, `com.apple.syncdefaultsd`, `com.apple.UserEventAgent`, `com.apple.localizationswitcherd`, `com.apple.ScopedBookmarkAgent`, `com.apple.appkit.xpc.openAndSavePanelService`, `com.apple.runningboardd`, `com.apple.Safari.SafariLinkExtension`, `com.apple.Safari.SafariWidgetExtension`, `com.apple.Safari.SearchHelper`, `com.apple.AuthenticationServicesCore.AuthenticationServicesAgent`.
 
-Both lists were taken from the daemons seen on sa-dev (2026-12-19). Unlisted daemons show as sensitive (see [Known limits (M3 Part B)](#known-limits-m3-part-b)).
+The lists were taken from the daemons seen on sa-dev (macOS 15, 2026-12-19) and sa-26 (macOS 26, 2026-12-20). Unlisted daemons show as sensitive (see [Known limits (M3 Part B)](#known-limits-m3-part-b)).
 
 ## Known limits (M3 Part B)
 

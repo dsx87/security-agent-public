@@ -39,7 +39,7 @@ public struct SensitivePaths: Sendable {
         // Reading these is routine (every shell reads ~/.zshrc); changing them is the risk.
         let change: Set<FileOp> = [.write, .create, .delete, .rename]
         let every: Set<FileOp> = [.read, .write, .create, .delete, .rename, .exec]
-        // Apple daemons seen reading these on a macOS 15 VM (2026-12-19). A platform entry matches the process only,
+        // Apple daemons seen reading these on a macOS 15 VM (2026-12-19) and on macOS 26 (2026-12-20). A platform entry matches the process only,
         // so a copied tool in a fake bundle can't claim one. Command-line tools that can be aimed at a file (security,
         // cat, sqlite3, tclsh, PlistBuddy, sftp-server) are deliberately absent. An unlisted daemon shows as sensitive.
         let keychain: [TargetMatch] = [
@@ -47,7 +47,12 @@ public struct SensitivePaths: Sendable {
             "com.apple.identityservicesd", "com.apple.accountsd", "com.apple.sharingd", "com.apple.talagent",
             "com.apple.assistantd", "com.apple.dataaccess.dataaccessd", "com.apple.security.XPCKeychainSandboxCheck",
             "com.apple.Spotlight", "com.apple.Safari", "com.apple.ScopedBookmarkAgent",
+            "com.apple.studentd",  // macOS 26: read the login keychain once (sa-26, 2026-12-20)
         ].map { .platform(signingID: $0) }
+        // Daemons that walk the whole disk, owners of every entry: storage sizes for System Settings, and APFS
+        // maintenance (macOS 26, 43,838 reads in 9 s on sa-26).
+        let scanners: [TargetMatch] = ["com.apple.StorageManagement.Service", "com.apple.apfsd"]
+            .map { .platform(signingID: $0) }
         let safari: [TargetMatch] = [
             "com.apple.Safari", "com.apple.Safari.History", "com.apple.Safari.PasswordBreachAgent",
             "com.apple.SafariBookmarksSyncAgent", "com.apple.WebKit.Networking", "com.apple.WebKit.GPU",
@@ -62,7 +67,7 @@ public struct SensitivePaths: Sendable {
         let firefox: [TargetMatch] = [.signed(signingID: "org.mozilla.firefox", teamID: "43AQ936H96")]
         let arc: [TargetMatch] = [.signed(signingID: "company.thebrowser.Browser", teamID: "S6N382Y83G")]
         let brave: [TargetMatch] = [.signed(signingID: "com.brave.Browser", teamID: "KL8N8XSYF4")]
-        return SensitivePaths(entries: [
+        let entries: [Entry] = [
             // Persistence
             Entry("~/.zshrc", ops: change),
             Entry("~/.zshenv", ops: change),
@@ -98,6 +103,7 @@ public struct SensitivePaths: Sendable {
             Entry("~/Library/Application Support/Firefox/Profiles/**", ops: every, owners: firefox),
             Entry("~/Library/Application Support/Arc/**", ops: every, owners: arc),
             Entry("~/Library/Application Support/BraveSoftware/**", ops: every, owners: brave),
-        ])
+        ]
+        return SensitivePaths(entries: entries.map { Entry($0.pattern, ops: $0.ops, owners: $0.owners + scanners) })
     }()
 }
