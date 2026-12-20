@@ -105,6 +105,7 @@ enum ChangeLogPeriod: String, CaseIterable {
             await readStatus()
             errorMessage = error.message
         }
+        await fetch()
     }
 
     func addMutePath() async {
@@ -117,18 +118,21 @@ enum ChangeLogPeriod: String, CaseIterable {
         _ = await editMuteList(MuteListEdit(remove: [entry]))
     }
 
-    /// One edit per change, so the admin prompt confirms each.
+    /// One edit per change, so the admin prompt confirms each. Every attempt is audited, allowed or denied, so the change log reloads after it.
     private func editMuteList(_ edit: MuteListEdit) async -> Bool {
         isChanging = true
         defer { isChanging = false }
         errorMessage = nil
+        let changed: Bool
         do throws(XPCError) {
             muteEntries = try await client.editMuteList(edit)
-            return true
+            changed = true
         } catch {
             errorMessage = error.message
-            return false
+            changed = false
         }
+        await fetch()
+        return changed
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
