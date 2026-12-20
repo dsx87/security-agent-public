@@ -20,19 +20,61 @@ public struct PathGlob: Sendable {
         segments = parts.map { $0 == "**" ? .anyComponents : .glob(Array($0)) }
     }
 
+    /// A path split and lowercased once, to match against many globs.
+    public struct Prepared: Sendable {
+        fileprivate let parts: [[Character]]
+
+        public init(_ path: String) {
+            parts = PathGlob.components(path).map { Array($0) }
+        }
+    }
+
     /// Without a home, a `~` pattern never matches. A pattern under `/tmp`, `/var` or `/etc` also matches the same path
     /// under `/private`, since `eslogger` reports resolved paths.
     public func matches(_ path: String, home: String?) -> Bool {
-        var pattern = segments
+        matches(Prepared(path), home: home.map(Prepared.init))
+    }
+
+    public func matches(_ path: Prepared, home: Prepared?) -> Bool {
+        var homeParts: [[Character]] = []
         if startsAtHome {
             guard let home else { return false }
             // A `*` in the home path is not supported: it acts as a wildcard.
-            pattern = Self.components(home).map { .glob(Array($0)) } + pattern
+            homeParts = home.parts
         }
-        let parts = Self.components(path).map { Array($0) }
-        if Self.matches(pattern[...], parts[...]) { return true }
-        guard parts.first == Array("private"), let first = pattern.first, Self.isPrivateAliased(first) else { return false }
-        return Self.matches(pattern[...], parts.dropFirst())
+        let parts = path.parts
+        if mayMatch(homeParts, parts[...]), Self.matches(pattern(homeParts)[...], parts[...]) { return true }
+        guard parts.first == Self.privateName, let first = homeParts.first.map(Segment.glob) ?? segments.first,
+              Self.isPrivateAliased(first), mayMatch(homeParts, parts.dropFirst())
+        else { return false }
+        return Self.matches(pattern(homeParts)[...], parts.dropFirst())
+    }
+
+    private static let privateName = Array("private")
+
+    private func pattern(_ homeParts: [[Character]]) -> [Segment] {
+        homeParts.map { .glob($0) } + segments
+    }
+
+    /// A cheap necessary condition: each glob before the first `**` and after the last one matches the path component
+    /// at the same offset from that end.
+    private func mayMatch(_ homeParts: [[Character]], _ parts: ArraySlice<[Character]>) -> Bool {
+        let count = homeParts.count + segments.count
+        func segment(_ i: Int) -> Segment { i < homeParts.count ? .glob(homeParts[i]) : segments[i - homeParts.count] }
+        var lead = 0
+        while lead < count, case .glob(let chars) = segment(lead) {
+            guard lead < parts.count, Self.componentMatches(chars, parts[parts.startIndex + lead]) else { return false }
+            lead += 1
+        }
+        if lead == count { return parts.count == count }
+        var trail = 0
+        while trail < count - lead, case .glob(let chars) = segment(count - 1 - trail) {
+            guard trail < parts.count - lead, Self.componentMatches(chars, parts[parts.endIndex - 1 - trail]) else {
+                return false
+            }
+            trail += 1
+        }
+        return true
     }
 
     private static func components(_ text: String) -> [String] {

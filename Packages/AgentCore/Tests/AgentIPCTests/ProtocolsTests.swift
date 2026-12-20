@@ -134,6 +134,9 @@ private final class Daemon: NSObject, DaemonServiceProtocol {
     func setHistoryRetention(_ hours: Int, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
         reply(XPCCodec.encode(XPCResponse<Empty>.ok(Empty())))
     }
+    func editMuteList(_ data: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
+        reply(XPCCodec.encode(XPCResponse<[MuteEntry]>.ok([])))
+    }
     func uninstall(authorization: Data, reply: @escaping @Sendable (Data) -> Void) {
         reply(XPCCodec.encode(XPCResponse<Empty>.ok(Empty())))
     }

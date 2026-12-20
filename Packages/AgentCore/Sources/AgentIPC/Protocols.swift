@@ -31,6 +31,9 @@ import Foundation
     func auditEntries(allUsers: Bool, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
     /// `hours` is 1–72; replies `XPCResponse<Empty>`.
     func setHistoryRetention(_ hours: Int, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
+    /// `data` is a `MuteListEdit`; replies `XPCResponse<[MuteEntry]>` with the stored user entries. Only a daemon whose
+    /// `DaemonStatus.muteList` is set exports it.
+    func editMuteList(_ data: Data, authorization: Data, reply: @escaping @Sendable (Data) -> Void)
     /// Arms deletion of the daemon's data at its next stop, for this connection; replies `XPCResponse<Empty>`.
     func uninstall(authorization: Data, reply: @escaping @Sendable (Data) -> Void)
     /// Disarms this connection's uninstall, if any; replies `XPCResponse<Empty>`.

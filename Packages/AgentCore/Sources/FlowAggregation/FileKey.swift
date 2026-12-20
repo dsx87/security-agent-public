@@ -39,12 +39,15 @@ public struct FileStats: AggregationStats {
     public var count: UInt64
     /// Events that matched at least one file rule.
     public var wouldBlock: UInt64
+    /// Events on a sensitive path; display only.
+    public var sensitive: UInt64
     public var firstSeen: Date
     public var lastSeen: Date
 
-    public init(count: UInt64, wouldBlock: UInt64, firstSeen: Date, lastSeen: Date) {
+    public init(count: UInt64, wouldBlock: UInt64, sensitive: UInt64 = 0, firstSeen: Date, lastSeen: Date) {
         self.count = count
         self.wouldBlock = wouldBlock
+        self.sensitive = sensitive
         self.firstSeen = firstSeen
         self.lastSeen = lastSeen
     }
@@ -52,6 +55,7 @@ public struct FileStats: AggregationStats {
     public mutating func merge(_ other: FileStats) {
         count = count.addingSaturating(other.count)
         wouldBlock = wouldBlock.addingSaturating(other.wouldBlock)
+        sensitive = sensitive.addingSaturating(other.sensitive)
         firstSeen = min(firstSeen, other.firstSeen)
         lastSeen = max(lastSeen, other.lastSeen)
     }

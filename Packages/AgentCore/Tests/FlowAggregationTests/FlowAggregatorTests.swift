@@ -724,8 +724,49 @@ private func fileKey(_ path: String, _ op: FileOp = .read, origin: FlowOrigin = 
     FileKey(origin: origin, path: path, op: op)
 }
 
-private func fileStats(_ count: UInt64, _ wouldBlock: UInt64 = 0, first: Int = 0, last: Int? = nil) -> FileStats {
-    FileStats(count: count, wouldBlock: wouldBlock, firstSeen: ts(first), lastSeen: ts(last ?? first))
+private func fileStats(
+    _ count: UInt64, _ wouldBlock: UInt64 = 0, sensitive: UInt64 = 0, first: Int = 0, last: Int? = nil
+) -> FileStats {
+    FileStats(count: count, wouldBlock: wouldBlock, sensitive: sensitive, firstSeen: ts(first), lastSeen: ts(last ?? first))
+}
+
+@Test func foldKeepsSensitiveCount() {
+    var table = KeyTable<FileKey, FileStats>(perOriginLimit: 2, globalLimit: 100)
+    table.add(fileStats(1, sensitive: 1, first: 10), to: fileKey("/a"))
+    table.add(fileStats(2, first: 11), to: fileKey("/b"))
+    table.add(fileStats(4, sensitive: 4, first: 12), to: fileKey("/c"))
+    table.add(fileStats(8, sensitive: 3, first: 9, last: 20), to: fileKey("/d"))
+    table.add(fileStats(16, sensitive: 16, first: 13), to: fileKey("/e", .write))
+    table.add(fileStats(32, sensitive: 5, first: 14), to: fileKey("(other)"))
+    table.add(fileStats(64, sensitive: 2, first: 15), to: fileKey("/a"))
+    #expect(table.stats == [
+        fileKey("/a"): fileStats(65, sensitive: 3, first: 10, last: 15),
+        fileKey("/b"): fileStats(2, first: 11),
+        fileKey("(other)"): fileStats(44, sensitive: 12, first: 9, last: 20),
+        fileKey("(other)", .write): fileStats(16, sensitive: 16, first: 13),
+    ])
+}
+
+@Test func foldedSensitiveCountSurvivesADrain() {
+    var table = KeyTable<FileKey, FileStats>(perOriginLimit: 1, globalLimit: 100)
+    table.add(fileStats(1, first: 1), to: fileKey("/a"))
+    table.add(fileStats(1, sensitive: 1, first: 2), to: fileKey("/b"))
+    table.add(fileStats(1, sensitive: 1, first: 3), to: fileKey("/c"))
+    let drained = Dictionary(uniqueKeysWithValues: table.drain().map { ($0.key, $0.stats) })
+    #expect(drained[fileKey("(other)")]?.sensitive == 2)
+    #expect(drained[fileKey("/a")]?.sensitive == 0)
+}
+
+@Test func fileStatsMergeSaturatesSensitive() {
+    var stats = fileStats(1, sensitive: .max - 1)
+    stats.merge(fileStats(1, sensitive: 5))
+    #expect(stats.sensitive == .max)
+    stats.merge(fileStats(1, sensitive: 1))
+    #expect(stats.sensitive == .max)
+}
+
+@Test func fileStatsSensitiveDefaultsToZero() {
+    #expect(FileStats(count: 1, wouldBlock: 0, firstSeen: ts(0), lastSeen: ts(0)).sensitive == 0)
 }
 
 @Test func foldKeepsWouldBlock() {
@@ -814,7 +855,7 @@ private func fileStats(_ count: UInt64, _ wouldBlock: UInt64 = 0, first: Int = 0
 }
 
 @Test func fileRowRoundTripsAsKeyAndStats() throws {
-    let row = FileRow(key: fileKey("/Users/alice/a", .rename), stats: fileStats(3, 2, first: 5, last: 9))
+    let row = FileRow(key: fileKey("/Users/alice/a", .rename), stats: fileStats(3, 2, sensitive: 1, first: 5, last: 9))
     let data = try JSONEncoder().encode(row)
     #expect(try JSONDecoder().decode(FileRow.self, from: data) == row)
     let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -823,7 +864,8 @@ private func fileStats(_ count: UInt64, _ wouldBlock: UInt64 = 0, first: Int = 0
     #expect(Set(key.keys) == ["origin", "path", "op"])
     #expect(key["op"] as? String == "rename")
     let stats = try #require(object["stats"] as? [String: Any])
-    #expect(Set(stats.keys) == ["count", "wouldBlock", "firstSeen", "lastSeen"])
+    #expect(Set(stats.keys) == ["count", "wouldBlock", "sensitive", "firstSeen", "lastSeen"])
+    #expect(stats["sensitive"] as? Int == 1)
 }
 
 @Test func launchedByIsPartOfAFileKeysIdentity() {

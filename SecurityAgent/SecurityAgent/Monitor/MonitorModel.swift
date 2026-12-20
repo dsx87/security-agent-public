@@ -16,6 +16,7 @@ struct AppSummary: Identifiable {
     let writes: UInt64
     let deletes: UInt64
     let wouldBlock: UInt64
+    let sensitive: UInt64
 }
 
 enum MonitorRange: Hashable {
@@ -39,6 +40,7 @@ enum MonitorRange: Hashable {
     var filter = ""
     var selection: AppSummary.ID?
     var networkSelection: FlowKey?
+    var fileSelection: FileKey?
     /// Also set while a history fetch runs.
     private(set) var isSubscribing = false
     private(set) var errorMessage: String?
@@ -88,7 +90,8 @@ enum MonitorRange: Hashable {
                     destinations: Set(rows.map(\.key.endpoint)).count, blocked: total?.blockedFlows ?? 0,
                     reads: Self.count(fileRows, ops: [.read]), writes: Self.count(fileRows, ops: [.write, .create]),
                     deletes: Self.count(fileRows, ops: [.delete]),
-                    wouldBlock: Self.sum([total?.wouldBlockFlows ?? 0, fileWouldBlock]))
+                    wouldBlock: Self.sum([total?.wouldBlockFlows ?? 0, fileWouldBlock]),
+                    sensitive: Self.sum(fileRows.map(\.stats.sensitive)))
             }
             .sorted {
                 switch $0.name.localizedStandardCompare($1.name) {
@@ -128,9 +131,26 @@ enum MonitorRange: Hashable {
         return draft
     }
 
+    /// The selected Files row's draft, when a rule can be made from it. `~` is the home of the row's process user.
+    var fileRuleDraft: FileRuleDraft? {
+        guard let key = fileSelection, fileRows.contains(where: { $0.key == key }) else { return nil }
+        return FileRuleDraft(key: key, home: UserDirectory.home(uid: key.origin.process.uid))
+    }
+
     /// Same history scope as the Monitor.
-    func ruleSheet(_ draft: RuleDraft) -> RuleFromSelectionModel {
-        RuleFromSelectionModel(client: client, draft: draft, allUsers: allUsers)
+    func ruleSheet(_ source: RuleSource) -> RuleFromSelectionModel {
+        RuleFromSelectionModel(client: client, source: source, allUsers: allUsers)
+    }
+
+    /// Mutes the overview row's app (`app ?? process`) for file activity.
+    func muteApp(_ identity: ProcessIdentity) async {
+        guard let entry = identity.targetEntry else { return }
+        errorMessage = nil
+        do throws(XPCError) {
+            _ = try await client.editMuteList(MuteListEdit(add: [.app(entry, name: DisplayName.forIdentity(identity))]))
+        } catch {
+            errorMessage = error.message
+        }
     }
 
     /// The selected app's identity followed by each distinct process folded into it, each with the programs that
@@ -205,6 +225,7 @@ enum MonitorRange: Hashable {
         files.removeAll()
         selection = nil
         networkSelection = nil
+        fileSelection = nil
         allUsers = false
         client.unsubscribeLive()
     }

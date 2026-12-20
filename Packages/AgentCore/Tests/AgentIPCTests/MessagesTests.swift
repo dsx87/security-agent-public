@@ -906,6 +906,36 @@ private func everyPolicyEdit() throws -> [PolicyEdit] {
     #expect(back.direction == .any)
 }
 
+@Test func policyEditAddFileRuleRoundTrip() throws {
+    let rule = FileRule(
+        id: "sel-file", paths: ["~/Library/Keychains/**", "/etc/hosts"], except: ["~/Library/Keychains/tmp"],
+        ops: [.read, .write, .exec], action: .block, audit: true)
+    let edit = PolicyEdit.addFileRule(policy: editPolicyID, rule: rule)
+    let back = try #require(roundTrip(edit))
+    #expect(back == edit)
+    guard case .addFileRule(let id, let decoded) = back else {
+        Issue.record("expected addFileRule, got \(back)")
+        return
+    }
+    #expect(id == editPolicyID)
+    #expect(decoded == rule)
+    #expect(decoded.paths == ["~/Library/Keychains/**", "/etc/hosts"])
+    #expect(decoded.except == ["~/Library/Keychains/tmp"])
+    #expect(decoded.ops == [.read, .write, .exec])
+    #expect(decoded.audit)
+    #expect(back.policyID == editPolicyID)
+}
+
+@Test func policyEditAddFileRuleDiffersFromAddNetworkRuleAndByField() {
+    let rule = FileRule(id: "a", paths: ["/a"], ops: [.read], action: .block, audit: true)
+    let other = UUID(uuidString: "11111111-1111-4111-8111-111111111111") ?? UUID()
+    let edit = PolicyEdit.addFileRule(policy: editPolicyID, rule: rule)
+    #expect(edit != .addFileRule(policy: other, rule: rule))
+    #expect(edit != .addFileRule(policy: editPolicyID, rule: FileRule(id: "b", paths: ["/a"], ops: [.read], action: .block, audit: true)))
+    #expect(edit != .addFileRule(policy: editPolicyID, rule: FileRule(id: "a", paths: ["/a"], ops: [.write], action: .block, audit: true)))
+    #expect(edit != .addNetworkRule(policy: editPolicyID, rule: editRule(id: "a")))
+}
+
 @Test func policyEditPolicyIDNamesTheTargetedPolicyForEveryCase() throws {
     for edit in try everyPolicyEdit() {
         if case .createPolicy(let policy) = edit {
@@ -1069,6 +1099,89 @@ func auditKindOfAnUnknownActionIsOther(action: String) {
 @Test func auditKindHasTheFourGroupsTheViewFiltersBy() throws {
     #expect(Set(AuditKind.allCases) == [.policy, .settings, .protection, .other])
     for kind in AuditKind.allCases { #expect(roundTrip(kind) == kind) }
+}
+
+@Test func auditKindOfEditMuteList() {
+    #expect(AuditKind.of(action: "editMuteList") == .settings)
+    #expect(AuditKind.of(action: "editmutelist") == .other)
+    #expect(AuditKind.of(action: "editMuteList ") == .other)
+    #expect(AuditKind.of(action: "setHistoryRetention") == .settings, "the other setting is unchanged")
+}
+
+// MARK: - MuteEntry
+
+/// `MuteEntry ==` ignores an app's name, so round trips compare these.
+private func shape(_ entries: [MuteEntry]) -> [String] {
+    entries.map { entry in
+        switch entry {
+        case .path(let pattern): "path \(pattern.debugDescription)"
+        case .app(let target, let name): "app \(target) \(name.debugDescription)"
+        }
+    }
+}
+
+private let muteEntryVariants: [MuteEntry] = [
+    .path("/Users/admin/Library/Caches/**"), .path("~/Documents/**"), .path("**/node_modules/**"),
+    .app(.signed(signingID: "com.example.foo", teamID: "ABCDE12345"), name: "Foo"),
+    .app(.platform(signingID: "com.apple.Safari"), name: "Safari"),
+    .app(.path("/Applications/Foo.app", cdhash: nil), name: ""),
+    .app(.signed(signingID: "com.example.ünï", teamID: "ABCDE12345"), name: "日本語 \u{1F600} \"quoted\"\n"),
+]
+
+@Test func muteEntryRoundTrip() throws {
+    for entry in muteEntryVariants {
+        let back = try #require(roundTrip(entry))
+        #expect(shape([back]) == shape([entry]), "\(entry)")
+    }
+    let back = try #require(roundTrip(muteEntryVariants))
+    #expect(shape(back) == shape(muteEntryVariants), "the array keeps its order")
+}
+
+@Test func muteEntryRoundTripKeepsTheNameThatEqualityIgnores() throws {
+    let one = MuteEntry.app(.platform(signingID: "x"), name: "One")
+    let two = MuteEntry.app(.platform(signingID: "x"), name: "Two")
+    #expect(one == two)
+    let backOne: MuteEntry = try #require(roundTrip(one))
+    let backTwo: MuteEntry = try #require(roundTrip(two))
+    #expect(shape([backOne]) == shape([one]))
+    #expect(shape([backTwo]) != shape([one]))
+}
+
+@Test func muteListEditRoundTrips() throws {
+    let edit = MuteListEdit(add: [muteEntryVariants[3], muteEntryVariants[0]], remove: [muteEntryVariants[4]])
+    let back = try #require(roundTrip(edit))
+    #expect(shape(back.add) == shape(edit.add))
+    #expect(shape(back.remove) == shape(edit.remove))
+    let empty = try #require(roundTrip(MuteListEdit()))
+    #expect(empty.add.isEmpty && empty.remove.isEmpty)
+    #expect(MuteListEdit(remove: [muteEntryVariants[0]]).add.isEmpty)
+}
+
+@Test func muteEntryRejectsAnUnknownShape() {
+    #expect(throws: XPCError.self) { try XPCCodec.decode(MuteEntry.self, from: json(#"{"bogus":{}}"#)) }
+    #expect(throws: XPCError.self) { try XPCCodec.decode(MuteListEdit.self, from: json(#"{"add":[{"bogus":{}}],"remove":[]}"#)) }
+}
+
+@Test func daemonStatusDecodesWithoutMuteList() throws {
+    let legacy = try XPCCodec.decode(
+        DaemonStatus.self,
+        from: json(
+            #"{"version":"1.2.3","snapshotRevision":4,"extensionConnected":true,"historyRetentionHours":6,"activity":{"state":"running","restarts":0,"decodeFailures":0}}"#
+        ))
+    #expect(legacy.muteList == nil, "a daemon without the setting")
+    #expect(legacy.historyRetentionHours == 6 && legacy.activity?.state == .running && legacy.version == "1.2.3")
+    #expect(status().muteList == nil, "a new status has none until it is set")
+}
+
+@Test func daemonStatusRoundTripsMuteListAndItsAbsence() throws {
+    var with = status()
+    with.muteList = [muteEntryVariants[3], muteEntryVariants[1]]
+    #expect(shape(try #require(roundTrip(with)).muteList ?? []) == shape(with.muteList ?? []))
+    #expect(try #require(roundTrip(status())).muteList == nil)
+    var empty = status()
+    empty.muteList = []
+    let back = try #require(roundTrip(empty))
+    #expect(back.muteList != nil && back.muteList?.isEmpty == true, "an empty list stays set: the app gates on it")
 }
 
 // MARK: - AuditEntry export

@@ -20,14 +20,28 @@ struct MonitorView: View {
                 TableColumn("Write") { Text($0.writes, format: .number) }
                 TableColumn("Delete") { Text($0.deletes, format: .number) }
                 TableColumn("Would block") { Text($0.wouldBlock, format: .number) }
+                TableColumn("Sensitive") { Text($0.sensitive, format: .number) }
+            }
+            .contextMenu(forSelectionType: AppSummary.ID.self) { identities in
+                if let identity = identities.first, identities.count == 1 {
+                    Button("Mute app") { Task { await model.muteApp(identity) } }
+                        .disabled(identity.targetEntry == nil)
+                }
             }
             .frame(minHeight: 160)
             TabView {
-                Tab("Files", systemImage: "doc") { FilesTab(rows: model.fileRows) }
+                Tab("Files", systemImage: "doc") {
+                    FilesTab(rows: model.fileRows, selection: $model.fileSelection) {
+                        Button("+ Rule from selection") {
+                            if let draft = model.fileRuleDraft { ruleSheet = model.ruleSheet(.file(draft)) }
+                        }
+                        .disabled(model.fileRuleDraft == nil)
+                    }
+                }
                 Tab("Network", systemImage: "network") {
                     NetworkTab(rows: model.networkRows, selection: $model.networkSelection) {
                         Button("+ Rule from selection") {
-                            if let draft = model.ruleDraft { ruleSheet = model.ruleSheet(draft) }
+                            if let draft = model.ruleDraft { ruleSheet = model.ruleSheet(.network(draft)) }
                         }
                         .disabled(model.ruleDraft == nil)
                     }
@@ -103,12 +117,23 @@ private struct NetworkTab<Actions: View>: View {
     }
 }
 
-private struct FilesTab: View {
+private struct FilesTab<Actions: View>: View {
     let rows: [FileRow]
+    @Binding var selection: FileKey?
+    @ViewBuilder let actions: Actions
 
     var body: some View {
-        Table(rows) {
-            TableColumn("Path") { Text($0.key.path) }
+        Table(rows, selection: $selection) {
+            TableColumn("Path") { row in
+                HStack(spacing: 4) {
+                    if row.stats.sensitive > 0 {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .foregroundStyle(.orange)
+                            .accessibilityLabel("Sensitive")
+                    }
+                    Text(row.key.path)
+                }
+            }
             TableColumn("Op") { row in
                 HStack(spacing: 4) {
                     Text(row.key.op.rawValue)
@@ -122,6 +147,13 @@ private struct FilesTab: View {
             TableColumn("Count") { Text($0.stats.count, format: .number) }
             TableColumn("Last seen") { Text($0.stats.lastSeen.formatted(date: .omitted, time: .standard)) }
             TableColumn("Would block") { Text($0.stats.wouldBlock, format: .number) }
+        }
+        .safeAreaInset(edge: .bottom) {
+            HStack {
+                Spacer()
+                actions
+            }
+            .padding(8)
         }
     }
 }
@@ -170,6 +202,7 @@ extension OutcomeFilter {
         case .active: "Active"
         case .blocked: "Blocked"
         case .wouldBlock: "Would block"
+        case .sensitive: "Sensitive"
         }
     }
 }

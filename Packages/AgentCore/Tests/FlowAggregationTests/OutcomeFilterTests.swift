@@ -5,7 +5,7 @@ import Testing
 private let now = ts(10_000)
 
 @Test func outcomeFilterCasesIterateInDeclaredOrder() {
-    #expect(OutcomeFilter.allCases == [.all, .active, .blocked, .wouldBlock])
+    #expect(OutcomeFilter.allCases == [.all, .active, .blocked, .wouldBlock, .sensitive])
 }
 
 @Test func allMatchesEveryStats() {
@@ -116,7 +116,7 @@ private let now = ts(10_000)
             for age in ages {
                 let s = stats(allowed: 1, blocked: blocked, wouldBlock: would, last: ts(10_000 - age))
                 let expected: [OutcomeFilter: Bool] = [
-                    .all: true, .active: age <= 60, .blocked: blocked > 0, .wouldBlock: would > 0,
+                    .all: true, .active: age <= 60, .blocked: blocked > 0, .wouldBlock: would > 0, .sensitive: false,
                 ]
                 for f in OutcomeFilter.allCases {
                     #expect(
@@ -130,8 +130,8 @@ private let now = ts(10_000)
 
 // MARK: - File rows
 
-private func fileStats(count: UInt64 = 1, wouldBlock: UInt64 = 0, last: Date = ts(0)) -> FileStats {
-    FileStats(count: count, wouldBlock: wouldBlock, firstSeen: ts(0), lastSeen: last)
+private func fileStats(count: UInt64 = 1, wouldBlock: UInt64 = 0, sensitive: UInt64 = 0, last: Date = ts(0)) -> FileStats {
+    FileStats(count: count, wouldBlock: wouldBlock, sensitive: sensitive, firstSeen: ts(0), lastSeen: last)
 }
 
 @Test func blockedNeverMatchesAFileRow() {
@@ -162,13 +162,37 @@ private func fileStats(count: UInt64 = 1, wouldBlock: UInt64 = 0, last: Date = t
     let ages = [0, 1, 59, 60, 61, 3600]
     for count in counts {
         for would in counts {
-            for age in ages {
-                let s = fileStats(count: count, wouldBlock: would, last: ts(10_000 - age))
-                let expected: [OutcomeFilter: Bool] = [.all: true, .active: age <= 60, .blocked: false, .wouldBlock: would > 0]
-                for f in OutcomeFilter.allCases {
-                    #expect(f.matches(s, now: now) == expected[f], "\(f) count=\(count) wouldBlock=\(would) age=\(age)")
+            for sensitive in counts {
+                for age in ages {
+                    let s = fileStats(count: count, wouldBlock: would, sensitive: sensitive, last: ts(10_000 - age))
+                    let expected: [OutcomeFilter: Bool] = [
+                        .all: true, .active: age <= 60, .blocked: false, .wouldBlock: would > 0, .sensitive: sensitive > 0,
+                    ]
+                    for f in OutcomeFilter.allCases {
+                        #expect(
+                            f.matches(s, now: now) == expected[f],
+                            "\(f) count=\(count) wouldBlock=\(would) sensitive=\(sensitive) age=\(age)")
+                    }
                 }
             }
         }
     }
+}
+
+@Test func outcomeSensitiveMatchesFileRowsOnly() {
+    #expect(OutcomeFilter.sensitive.matches(fileStats(sensitive: 1), now: now))
+    #expect(OutcomeFilter.sensitive.matches(fileStats(sensitive: .max, last: now), now: now))
+    #expect(!OutcomeFilter.sensitive.matches(fileStats(count: .max, wouldBlock: .max, sensitive: 0, last: now), now: now))
+    let networkSamples = [
+        stats(), stats(allowed: 1, last: now), stats(blocked: 3, last: ts(0)), stats(wouldBlock: 2, last: now),
+        stats(out: .max, in: .max, allowed: .max, blocked: .max, wouldBlock: .max, first: ts(0), last: now),
+    ]
+    for s in networkSamples {
+        #expect(!OutcomeFilter.sensitive.matches(s, now: now), "network row \(s)")
+    }
+}
+
+@Test func sensitiveIgnoresRecencyAndOtherCounters() {
+    #expect(OutcomeFilter.sensitive.matches(fileStats(count: 1, wouldBlock: 0, sensitive: 1, last: ts(0)), now: now))
+    #expect(!OutcomeFilter.sensitive.matches(fileStats(count: 9, wouldBlock: 9, sensitive: 0, last: now), now: now))
 }

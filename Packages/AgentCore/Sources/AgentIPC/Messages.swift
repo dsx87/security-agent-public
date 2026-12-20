@@ -40,6 +40,8 @@ public struct DaemonStatus: Codable, Sendable {
     public var historyRetentionHours: Int?
     /// Nil from a daemon without the file activity source.
     public var activity: ActivityStatus?
+    /// The user's mute entries, without the built-in list. Nil from a daemon without the setting.
+    public var muteList: [MuteEntry]?
 
     public init(
         version: String, snapshotRevision: UInt64, extensionConnected: Bool, extensionAppliedRevision: UInt64?,
@@ -195,14 +197,66 @@ public enum PolicyEdit: Codable, Sendable, Equatable {
     /// From either rule list.
     case deleteRule(policy: UUID, rule: String)
     case addNetworkRule(policy: UUID, rule: NetworkRule)
+    case addFileRule(policy: UUID, rule: FileRule)
     /// Rejected when a policy with this id exists.
     case createPolicy(Policy)
 
     public var policyID: UUID {
         switch self {
-        case .setEnabled(let id, _), .setRuleAudit(let id, _, _), .deleteRule(let id, _), .addNetworkRule(let id, _): id
+        case .setEnabled(let id, _), .setRuleAudit(let id, _, _), .deleteRule(let id, _), .addNetworkRule(let id, _),
+             .addFileRule(let id, _): id
         case .createPolicy(let policy): policy.id
         }
+    }
+}
+
+/// A user entry in the file activity mute list. `name` is for display only: two app entries are equal when their
+/// targets are.
+public enum MuteEntry: Codable, Sendable, Equatable {
+    case path(String)
+    case app(TargetMatch, name: String)
+
+    private static let maxBytes = 1_024
+    private static let maxNameBytes = 256
+
+    public var isValid: Bool {
+        switch self {
+        case .path(let pattern):
+            return pattern.utf8.count <= Self.maxBytes && PathGlob(pattern) != nil
+        case .app(let target, let name):
+            guard name.utf8.count <= Self.maxNameBytes else { return false }
+            switch target {
+            case .signed(let signingID, let teamID):
+                return Self.isValidField(signingID) && Self.isValidField(teamID)
+            case .platform(let signingID):
+                return Self.isValidField(signingID)
+            case .path(let path, let cdhash):
+                return Self.isValidField(path) && path.hasPrefix("/") && cdhash == nil
+            }
+        }
+    }
+
+    public static func == (lhs: MuteEntry, rhs: MuteEntry) -> Bool {
+        switch (lhs, rhs) {
+        case (.path(let a), .path(let b)): a == b
+        case (.app(let a, _), .app(let b, _)): a == b
+        default: false
+        }
+    }
+
+    private static func isValidField(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.count <= maxBytes
+    }
+}
+
+/// One change to the mute list, sent to `editMuteList`: entries to remove, then entries to add.
+public struct MuteListEdit: Codable, Sendable {
+    public var add: [MuteEntry]
+    public var remove: [MuteEntry]
+
+    public init(add: [MuteEntry] = [], remove: [MuteEntry] = []) {
+        self.add = add
+        self.remove = remove
     }
 }
 
@@ -270,7 +324,7 @@ public enum AuditKind: String, Codable, Sendable, CaseIterable {
         case "import", "create", "edit", "delete", "enable", "disable", "enforce", "audit", "importPolicy",
              "deletePolicy", "editPolicy":
             .policy
-        case "setHistoryRetention":
+        case "setHistoryRetention", "editMuteList":
             .settings
         case "daemonStart", "daemonStop", "daemonUncleanStop", "filterStopped", "filterStarted", "auditLogReset",
              "uninstall", "uninstallCancelled", "fullDiskAccessLost", "fullDiskAccessRestored":

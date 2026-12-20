@@ -130,6 +130,16 @@ Why (verified 2026-12-17, sa-dev, macOS 15): on `.replace` the system submits th
 
 Trade-off: while a new extension waits for user approval, a daemon from the new bundle looks up the new name and cannot reach the old filter.
 
+## Installer (Release disk image)
+
+```sh
+Scripts/make-dmg.sh
+```
+
+It does a clean Release build (Developer ID signing, as in [Signing settings](#signing-settings-for-both-loops)), notarizes and staples the app, then packs it with an `Applications` link into `build/dist/SecurityAgent-<MARKETING_VERSION>-<CURRENT_PROJECT_VERSION>.dmg`, signs, notarizes and staples the image. The user drags the app to Applications and follows Setup (step 5 above). There is no `.pkg`: it needs a Developer ID Installer certificate, which is not in the build keychain. Bump `CURRENT_PROJECT_VERSION` before each shipped image, since Release does not stamp a build number.
+
+Verified 2026-12-20: `SecurityAgent-1.0-2.dmg` (2.4 MB); on sa-26 (macOS 26) with a quarantine flag, `spctl` accepts the image and the app inside as `Notarized Developer ID`.
+
 ## Removing the extension
 
 - **Settings → General → Uninstall…** (first choice). It runs in this order: policies, history and change log (deleted when the daemon stops); filter configuration; network extension (with SIP on it may wait for a reboot); daemon; launch at login. A failed step stops the run; **Retry** resumes it. Cancelling the admin prompt for the first step changes nothing.
@@ -482,7 +492,7 @@ CPU check (sa-dev):
 
 - `fork` and `exit` are not subscribed. Candidate events `truncate`, `link` and `clone` are not seen.
 - Read and write are inferred (see [eslogger facts](#eslogger-facts-verified-2026-12-16-sa-dbgsa-dev-macos-15-sa-26-macos-2662)).
-- Muted activity never counts toward rules.
+- Muted activity never counts toward rules (see the Settings note in [Known limits (M3 Part B)](#known-limits-m3-part-b)).
 - Path matching is case-insensitive.
 - Safari's WebKit processes get their own row.
 - Launched-by is for file rows only. It skips platform binaries (shells, `touch`, `rm`), so a non-platform interpreter shows as the launcher. It stops at ancestors that exited unseen.
@@ -496,6 +506,82 @@ CPU check (sa-dev):
 - Setup step 5 shows "checking" forever if eslogger fails for a non-Full-Disk-Access reason.
 - A second executable in an app's `Contents/MacOS` is attributed to the app on the file side only. The NE side keeps the executable path.
 - Search filters apps, not rows. Searching `claude` shows the `rm` app, whose Files tab lists all its rows, including ones not launched by claude.
+
+## Manual check (M3 Part B)
+
+Run on sa-dev with the M3B build of the daemon and app (see [Build, notarize, copy, activate](#build-notarize-copy-activate)).
+
+1. `Scripts/vm/install.sh --vm sa-dev`, then `Scripts/vm/m1-run.sh --vm sa-dev`. Expected: both phases exit 0.
+2. Noise check: use Safari for 5 minutes, open three Terminal shells, and run `git config --global`, `ssh -V` and `security find-identity`. Expected: the **Sensitive** filter lists no app for Safari's profile or the Keychain. Run on sa-dev, then sa-26. Until it holds, adjust owners and ops, and log each change as a `Ruling:`.
+3. `cat ~/.ssh/id_ed25519` and `echo >> ~/.zshrc` show highlighted rows. Expected: **Sensitive** lists only those apps, the overview counts match, and a new shell (which reads `.zshrc`) adds no count.
+4. One `cat` of 250 files in `~/Documents`, then `cat ~/.ssh/id_ed25519`. Expected: the folded row shows a sensitive count in Live and in 1 h history.
+5. From a `~/Documents/x` write row, **+ Rule from selection** (This folder, write). Expected: an audit rule `~/Documents/**` is saved, the history count shows, then the would-block counts. As a standard user, the rule is written with that user's `~`.
+6. Settings mute list: add `~/Documents/**`. Expected: the admin prompt appears, new `~/Documents` events stop, and the Change log has `editMuteList` with the added entry. Remove it: events resume.
+7. **Mute app** on Terminal's row. Expected: only its file activity is muted.
+8. As a standard user without admin, the mute list cannot be changed. Expected: the denied entry is recorded.
+
+CPU check (sa-dev):
+
+1. Run a clean `swift build -c release` of `Packages/AgentCore` (the VM has Command Line Tools, not Xcode). Sample the CPU of the daemon and eslogger with `ps` once per second.
+2. Pass if the two averages sum to at most 30 % of one core. Above 30 %: log a ruling before changing anything.
+
+### Results
+
+- `m1-run.sh`: pre and post phases exit 0. An in-place upgrade from a pre-M3A-merge build needed a reboot and reopening the app in the console session before the new extension activated.
+- Noise check, round 1 (Apple signing-id owners): too noisy. 11 Apple platform daemons read the login Keychain (networkserviceproxy 1 339 events, identityservicesd, accountsd, sharingd, and others), and 14 hit Safari's data (WebKit.Networking, WebKit.GPU, cfprefsd, containermanagerd, cloudd, Safari agents in the App cryptex, and others).
+- Noise check, round 2 (owner = platform process outside `/bin` and `/usr/bin`; 5 min Safari, 3 shells, `git config --global`, `ssh -V`, `security find-identity`): too loose. Command Line Tools `git` and `python3` (`/Library/Developer/CommandLineTools`) read `~/.ssh/id_ed25519` unflagged. The only sensitive row in the noise run was `/usr/bin/security` reading the login keychain, kept on purpose since it can be aimed at the keychain. Shells reading `.zshrc` add no count.
+- Round 3 (allow-list `/System`, `/usr/libexec`, `/usr/sbin`): review found leaks. `/usr/bin/tclsh` resolves to a platform binary under `/System`, and `sftp-server`, `jsc` and `PlistBuddy` can be aimed at the files there.
+- Final (explicit `.platform` signing-id owner lists for Keychains and Safari data, from the daemons seen on sa-dev, matched on the process only; see [Sensitive list (M3 Part B)](#sensitive-list-m3-part-b)). Final sa-dev noise recheck, on the round 3 build before the explicit lists (the lists cover every reader recorded on sa-dev that day, checked offline against history): only `security` (keychain), `cat` and CLT `git` (private key) and `sshd-session` (`authorized_keys`, from the test's own SSH logins) flagged. `m1-run.sh` passed pre and post on that build. Final build (877dfbf) on sa-dev: `m1-run.sh` pre and post exit 0; noise check (5 sites in Safari over 5 min, 3 zsh and 3 bash shells, `git config --global`, `ssh -V`, `security find-identity`) flagged only `security` (login keychain) and `sshd-session` (`authorized_keys`); 7 origins touched Safari data or Keychains 835 times with no other sensitive count.
+- `cat ~/.ssh/id_ed25519` gives a sensitive read row. `echo >> ~/.zshrc` gives sensitive create and write rows for zsh. A new shell's read is not sensitive.
+- One `cat` of 250 files, then a new `~/.ssh` file: 200 named rows, plus `(other)` with count 57 and sensitive 1 in history.
+- CPU, first run (clean release build of `Packages/AgentCore`, Debug app build): daemon 23.1 % + eslogger 9.9 % = 33.0 %, over 30 %. A sample put `SensitivePaths.isSensitive` at about 89 % of the pipeline. Ruling: `PathGlob.Prepared` and a pre-check, about 7.7× faster per path in a Debug microbenchmark.
+- CPU, re-measure: 9.8 % + 11.4 % = 21.2 % (pass). Peaks 79.9 % (daemon) and 96.1 % (eslogger).
+- Final build: `cat ~/.ssh/id_ed25519` and `>> ~/.zshrc` flagged, a new shell's `.zshrc` read not flagged; `cat` of 250 files then the key: 200 named rows plus `(other)` count 57, sensitive 1. CPU 8.3 % + 10.1 % = 18.4 % (pass).
+- GUI, final build on sa-dev: **Sensitive** filter lists bash, cat, find, security, sed, sshd-session (test commands) and `StorageManagementService` (Apple's storage scanner, which listed `~/.ssh` before this build; since made a disk-scanner owner). Shield shown on the `~/.ssh` row and the folded `(other)` row in Live.
+- Rule from selection on a `cat` read of `~/Documents/m3b/f48`: the sheet showed the audit-only note and a history count that updated with the choice (This folder: at least 194 events). Save asked for admin; the policy `cat` (platform `com.apple.cat`, rule `sel-file`, `~/Documents/m3b/**` read, audit) was written and audited as `create`; a later `cat` of a file there counted would-block 1.
+- Mute list: adding `~/Documents/m3b/**` asked for admin and was audited as `editMuteList` (entry in the Change log after reopening Settings); new events there stopped while `~/Documents` outside it was still recorded. Removing it asked for admin, was audited, and events resumed. The Change log did not reload after an edit in the open window; fixed (it reloads after each settings edit); on the fix build, removing Terminal from the mute list showed the new entry in the open window. The audit detail shows entries in Swift's default enum form (`{"path":{"_0":"…"}}`).
+- Mute app on Terminal: asked for admin, audited as `editMuteList` with `{"platform":true,"signing_id":"com.apple.Terminal"}`; Terminal then recorded nothing while zsh, cat and syspolicyd kept recording. Unmuted afterwards.
+- Standard user (`tester`): adding a mute path asked for an administrator name and password; Cancel showed "Not authorized", left the mute list unchanged and was audited as `editMuteList` `denied` for uid 503.
+- sa-26 (macOS 26.6.2, Release build 1.0 (2) from `SecurityAgent-1.0-2.dmg`, 2026-12-20): the quarantined app showed the "downloaded from the Internet … checked for malicious software" prompt; Setup's five steps completed. M1 regression (`m1-run.sh --vm sa-26`): pre and post phases all PASS. Step 3: `cat ~/.ssh/id_ed25519`, `ssh-keygen` and bash appending to `~/.zshrc` were sensitive; zsh reading `~/.zshrc` was not. Noise (5 Safari sites over about 5 minutes, 3 zsh and 3 bash shells, `ssh -V`, `security find-identity`): sensitive only for `sshd-session` on `authorized_keys`, `/usr/bin/security` on the login keychain, and two new macOS 26 daemons: `studentd` read the login keychain once, and `apfsd` walked the whole file system (43,838 reads in 9 s, folded into `(other)`) with 1 sensitive path. Nine other origins (Safari, WebKit Networking, networkserviceproxy and six daemons) touched Safari data or Keychains 249 times with no sensitive count. GUI checks and CPU not run on sa-26 (no command line tools there; the VM window does not take computer-use clicks).
+
+## Sensitive list (M3 Part B)
+
+The built-in list in `PolicyEngine/SensitivePaths.swift` (`SensitivePaths.builtIn`). `~` is the event user's home. Ops `change` = write, create, delete, rename; `every` = read, write, create, delete, rename, exec. Display only.
+
+| Pattern | Ops | Owners (not sensitive when matched) |
+|---|---|---|
+| `~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.bashrc`, `~/.bash_profile`, `~/.profile`, `~/.gitconfig`, `~/.cargo/config.toml`, `~/.claude/settings.json`, `~/.claude.json`, `~/Library/Application Support/Code/User/settings.json`, `~/Library/LaunchAgents/**`, `/Library/LaunchAgents/**`, `/Library/LaunchDaemons/**`, `/private/var/at/**` | change | disk scanners |
+| `~/.ssh/**`, `~/.aws/**`, `~/.config/gcloud/**`, `~/.kube/**`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.cargo/credentials.toml`, `**/.env`, `**/.env.*` | every | disk scanners |
+| `~/Library/Keychains/**` | every | Keychain list (platform), disk scanners |
+| `~/Library/Safari/**`, `~/Library/Containers/com.apple.Safari/**` | every | Safari list (platform), disk scanners |
+| `~/Library/Application Support/Google/Chrome/**` | every | `com.google.Chrome`, team `EQHXZ8M8AV`; disk scanners |
+| `~/Library/Application Support/Firefox/Profiles/**` | every | `org.mozilla.firefox`, team `43AQ936H96`; disk scanners |
+| `~/Library/Application Support/Arc/**` | every | `company.thebrowser.Browser`, team `S6N382Y83G`; disk scanners |
+| `~/Library/Application Support/BraveSoftware/**` | every | `com.brave.Browser`, team `KL8N8XSYF4`; disk scanners |
+
+Platform owners match the process signing ID only (see [Known limits (M3 Part B)](#known-limits-m3-part-b)). Browser owners are unverified (same section).
+
+- Keychain list: `com.apple.securityd`, `com.apple.secd`, `com.apple.trustd`, `com.apple.networkserviceproxy`, `com.apple.identityservicesd`, `com.apple.accountsd`, `com.apple.sharingd`, `com.apple.talagent`, `com.apple.assistantd`, `com.apple.dataaccess.dataaccessd`, `com.apple.security.XPCKeychainSandboxCheck`, `com.apple.Spotlight`, `com.apple.Safari`, `com.apple.ScopedBookmarkAgent`, `com.apple.studentd`.
+- Disk scanners (owners of every entry): `com.apple.StorageManagement.Service` (storage sizes for System Settings), `com.apple.apfsd` (APFS maintenance).
+- Safari list: `com.apple.Safari`, `com.apple.Safari.History`, `com.apple.Safari.PasswordBreachAgent`, `com.apple.SafariBookmarksSyncAgent`, `com.apple.WebKit.Networking`, `com.apple.WebKit.GPU`, `com.apple.WebKit.WebContent`, `com.apple.cfprefsd`, `com.apple.containermanagerd`, `com.apple.cloudd`, `com.apple.deleted`, `com.apple.syncdefaultsd`, `com.apple.UserEventAgent`, `com.apple.localizationswitcherd`, `com.apple.ScopedBookmarkAgent`, `com.apple.appkit.xpc.openAndSavePanelService`, `com.apple.runningboardd`, `com.apple.Safari.SafariLinkExtension`, `com.apple.Safari.SafariWidgetExtension`, `com.apple.Safari.SearchHelper`, `com.apple.AuthenticationServicesCore.AuthenticationServicesAgent`.
+
+The lists were taken from the daemons seen on sa-dev (macOS 15, 2026-12-19) and sa-26 (macOS 26, 2026-12-20). Unlisted daemons show as sensitive (see [Known limits (M3 Part B)](#known-limits-m3-part-b)).
+
+## Known limits (M3 Part B)
+
+- The sensitive list is built in and not editable (MVP §4). Sensitive is display only: recording, rules and would-block counts are the same with or without it.
+- Browser owners other than Safari are unverified. Chrome, Firefox, Arc and Brave signing and team ids come from vendors' published signatures and are not checked on a VM (`SensitivePaths.swift`).
+- An Apple daemon missing from the owner lists (for example on macOS 26, or with iCloud signed in) shows as sensitive.
+- `sshd-session` reading `authorized_keys` shows at each SSH login. `security` reading the keychain shows (deliberate).
+- `~` is the home of the event's user (the process uid). `sudo cat /Users/alice/.ssh/id_ed25519` (root) or another user reading alice's keys is not counted.
+- A `.platform` owner or app mute entry matches the process only, never through the enclosing app. A copied Apple tool stays a platform binary, and **Mute app** on a platform app does not mute its in-bundle platform helpers. A `.signed` entry through the app needs the process to have the same team.
+- The app bundle's signature is read without a validity check (`CodeIdentity.identity(of:uid:)`). A muted app's helper signed by another team is not muted.
+- Claude Code's own `~/.claude.json` writes show as sensitive.
+- A folded row shows that sensitive activity happened, not which file. LRU eviction at the global caps can drop sensitive rows like any other.
+- A literal `*` in a path acts as a wildcard in a rule from selection, since `PathGlob` has no escape. Rule-from-selection counts are lower bounds.
+- Muting applies to file activity only and never counts toward rules (the Settings note: "Muted file activity is not recorded and never counts toward file rules."). A `**` mute entry mutes all file activity (admin only, audited).
+- Mute and policy edits from two windows are applied in arrival order. The Settings list does not refresh after **Mute app** until the next edit or reopen. A failed **Mute app** error stays until the next load.
+- `MuteEntry` uses Swift's synthesized `Codable`, so `settings.json` and the `editMuteList` audit detail store `{"path":{"_0":"…"}}` and `{"app":{"_0":{…},"name":"…"}}`. Renaming a case or adding a label changes the stored form and breaks loading existing settings. Deferred: a hand-written `Codable` with a fixed shape (`{"path":"…"}`) before the first release, while no saved mute lists exist.
 
 ## Known limits
 

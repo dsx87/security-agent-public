@@ -996,6 +996,7 @@ func viewerWithoutACallerUIDIsNotAuthorized(allUsers: Bool) throws {
         ("unknown policy: audit", .setRuleAudit(policy: otherPolicyID, rule: "r2", audit: true)),
         ("unknown policy: delete rule", .deleteRule(policy: otherPolicyID, rule: "r2")),
         ("unknown policy: add rule", .addNetworkRule(policy: otherPolicyID, rule: netRule("r9"))),
+        ("unknown policy: add file rule", .addFileRule(policy: otherPolicyID, rule: fileRule("f9"))),
         ("unknown rule: audit", .setRuleAudit(policy: policyID, rule: "nope", audit: true)),
         ("unknown rule: delete", .deleteRule(policy: policyID, rule: "nope")),
         ("rule ids are case sensitive", .deleteRule(policy: policyID, rule: "R2")),
@@ -1733,6 +1734,287 @@ func retentionStoreFailureStillRepliesStorageFailedWhenTheFailedEntryCannotBeRec
     }
 }
 
+// MARK: - Mute list
+
+private let muteAction = "editMuteList"
+private let muteTarget = "mute_list"
+private let pathA = MuteEntry.path("/data/a/**")
+private let pathB = MuteEntry.path("~/Library/Caches/**")
+private let appFoo = MuteEntry.app(.signed(signingID: "com.example.foo", teamID: "ABCDE12345"), name: "Foo")
+private let appBar = MuteEntry.app(.platform(signingID: "com.apple.bar"), name: "Bar")
+
+private func freshMuteEntries(_ h: Harness) -> [MuteEntry] { SettingsStore(directory: h.dir.url).muteEntries }
+
+private func seedMutes(_ h: Harness, _ entries: [MuteEntry], sourceLocation: SourceLocation = #_sourceLocation) {
+    #expect(okValue(h.editMuteList(MuteListEdit(add: entries))) != nil, sourceLocation: sourceLocation)
+}
+
+private struct MuteDetail {
+    var keys: Set<String>
+    var added: [MuteEntry]
+    var removed: [MuteEntry]
+}
+
+private func muteDetail(_ data: Data) -> MuteDetail? {
+    guard let lists = try? JSONDecoder().decode([String: [MuteEntry]].self, from: data) else { return nil }
+    return MuteDetail(keys: Set(lists.keys), added: lists["added"] ?? [], removed: lists["removed"] ?? [])
+}
+
+private func expectMuteEntry(
+    _ h: Harness, _ index: Int, added: [MuteEntry], removed: [MuteEntry], context: String = "",
+    sourceLocation: SourceLocation = #_sourceLocation
+) {
+    let entries = h.audit.entries
+    guard entries.indices.contains(index) else {
+        Issue.record("no entry \(index) (\(entries.count) written) \(context)", sourceLocation: sourceLocation)
+        return
+    }
+    let draft = entries[index].draft
+    #expect(draft.result == .ok, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.action == muteAction, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.target == muteTarget, "\(context)", sourceLocation: sourceLocation)
+    #expect(draft.revBefore == nil && draft.revAfter == nil, "\(context)", sourceLocation: sourceLocation)
+    #expect(
+        draft.actor == AuditActor(uid: 501, name: "user501", authenticatedAs: "admin"), "\(context)",
+        sourceLocation: sourceLocation)
+    #expect(entries[index].at == h.clock.now, "\(context)", sourceLocation: sourceLocation)
+    let text = String(decoding: draft.detail, as: UTF8.self)
+    #expect(text.hasPrefix(#"{"added":["#), "\(context): \(text)", sourceLocation: sourceLocation)
+    guard let detail = muteDetail(draft.detail) else {
+        Issue.record("detail is not {added, removed}: \(text) \(context)", sourceLocation: sourceLocation)
+        return
+    }
+    #expect(detail.keys == ["added", "removed"], "\(context): \(text)", sourceLocation: sourceLocation)
+    #expect(described(detail.added) == described(added), "\(context): \(text)", sourceLocation: sourceLocation)
+    #expect(described(detail.removed) == described(removed), "\(context): \(text)", sourceLocation: sourceLocation)
+}
+
+@Test(arguments: ["garbage", "oversize", "invalid entry"])
+func editMuteListNeedsAuthorizationBeforeParsing(kind: String) throws {
+    let data: Data
+    switch kind {
+    case "garbage": data = Data("not json".utf8)
+    case "oversize": data = Data(repeating: 0x20, count: 70_000)
+    default: data = XPCCodec.encode(MuteListEdit(add: [.path("relative")]))
+    }
+
+    let refused = try Harness(modify: false)
+    defer { refused.dir.remove() }
+    let before = tree(refused.dir.url)
+    #expect(failureValue(refused.editMuteList(data: data))?.code == .notAuthorized, "\(kind)")
+    #expect(refused.audit.entries.count == 1, "\(kind)")
+    expectDenied(refused, 0, action: muteAction, uid: 501, name: "user501", context: kind)
+    #expect(refused.auth.calls == [FakeAuthorization.Call(externalForm: authForm, right: ids.modifyRight)], "\(kind)")
+    #expect(refused.mutes.calls.isEmpty, "\(kind)")
+    #expect(tree(refused.dir.url) == before, "\(kind)")
+
+    let granted = try Harness()
+    defer { granted.dir.remove() }
+    let grantedBefore = tree(granted.dir.url)
+    #expect(failureValue(granted.editMuteList(data: data))?.code == .invalidInput, "\(kind)")
+    #expect(granted.audit.entries.isEmpty, "\(kind): a rejected edit is not recorded")
+    #expect(granted.mutes.calls.isEmpty, "\(kind)")
+    #expect(tree(granted.dir.url) == grantedBefore, "\(kind)")
+}
+
+@Test func editMuteListRecordsAddedAndRemoved() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    let first = try #require(okValue(h.editMuteList(MuteListEdit(add: [pathA, appFoo]))))
+    #expect(described(first) == described([pathA, appFoo]))
+    expectMuteEntry(h, 0, added: [pathA, appFoo], removed: [], context: "first")
+    let text = String(decoding: h.audit.entries[0].draft.detail, as: UTF8.self)
+    #expect(text.hasSuffix(#""removed":[]}"#), "an empty list is written, not omitted: \(text)")
+
+    h.clock.advance(by: 5)
+    let renamed = MuteEntry.app(.signed(signingID: "com.example.foo", teamID: "ABCDE12345"), name: "Renamed")
+    let second = try #require(okValue(h.editMuteList(
+        MuteListEdit(add: [renamed, pathB, pathB, appBar], remove: [pathA, .path("/never/added/**")]))))
+    #expect(
+        described(second) == described([appFoo, pathB, appBar]),
+        "the old list minus the removals, then the new entries in order; the stored name stays")
+    expectMuteEntry(h, 1, added: [pathB, appBar], removed: [pathA], context: "second")
+    #expect(h.audit.entries.count == 2)
+    #expect(described(h.settings.muteEntries) == described(second))
+    #expect(described(freshMuteEntries(h)) == described(second))
+    #expect(described(h.commands.muteEntries) == described(second))
+    #expect(h.retentions.all.isEmpty)
+}
+
+@Test func editMuteListRemovesByTargetIgnoringName() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    seedMutes(h, [appFoo, pathA])
+    let other = MuteEntry.app(.signed(signingID: "com.example.foo", teamID: "ABCDE12345"), name: "Other name")
+    let result = try #require(okValue(h.editMuteList(MuteListEdit(remove: [other]))))
+    #expect(described(result) == described([pathA]))
+    expectMuteEntry(h, 1, added: [], removed: [appFoo], context: "the removed entry is recorded as stored")
+}
+
+@Test func noOpEditWritesNoEntry() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    let empty = try #require(okValue(h.editMuteList(MuteListEdit())))
+    #expect(empty.isEmpty)
+    #expect(h.audit.entries.isEmpty && h.mutes.calls.isEmpty)
+    #expect(entryNames(h.dir.url).contains("settings.json") == false, "nothing is written")
+
+    seedMutes(h, [pathA, appFoo, pathB])
+    let seeded = tree(h.dir.url)
+    let noOps: [(String, MuteListEdit)] = [
+        ("empty", MuteListEdit()),
+        ("add existing", MuteListEdit(add: [pathA, MuteEntry.app(.signed(signingID: "com.example.foo", teamID: "ABCDE12345"), name: "Renamed")])),
+        ("remove absent", MuteListEdit(remove: [appBar, .path("/nope/**")])),
+        ("remove and re-add", MuteListEdit(add: [pathA], remove: [pathA])),
+        ("remove the built-in", MuteListEdit(remove: [.path("/dev/**"), .path("/private/var/db/uuidtext/**")])),
+    ]
+    for (label, edit) in noOps {
+        let result = try #require(okValue(h.editMuteList(edit)), "\(label)")
+        #expect(described(result) == described([pathA, appFoo, pathB]), "\(label): the list and its order are unchanged")
+        #expect(h.audit.entries.count == 1, "\(label)")
+        #expect(h.mutes.calls.count == 1, "\(label): nothing to apply")
+        #expect(tree(h.dir.url) == seeded, "\(label)")
+    }
+}
+
+@Test func editMuteListUndoneWhenAuditFails() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    seedMutes(h, [pathA, appFoo])
+    #expect(okValue(h.setHistoryRetention(12)) != nil)
+    let stored = described([pathA, appFoo])
+    h.audit.setFailing(true)
+    #expect(failureValue(h.editMuteList(MuteListEdit(add: [pathB], remove: [pathA])))?.code == .storageFailed)
+    #expect(described(h.settings.muteEntries) == stored)
+    #expect(described(freshMuteEntries(h)) == stored, "restored on disk, not emptied")
+    #expect(SettingsStore(directory: h.dir.url).historyRetentionHours == 12, "the retention is untouched")
+    #expect(h.audit.entries.count == 2)
+    #expect(h.mutes.calls.count == 1 && h.retentions.all == [12])
+
+    h.audit.setFailing(false)
+    let retry = try #require(okValue(h.editMuteList(MuteListEdit(add: [pathB], remove: [pathA]))))
+    #expect(described(retry) == described([appFoo, pathB]))
+    expectMuteEntry(h, 2, added: [pathB], removed: [pathA], context: "retry")
+}
+
+@Test(.enabled(if: getuid() != 0, notRootReason))
+func editMuteListStoreFailureRecordsFailed() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    try setMode(0o500, h.dir.url)
+    #expect(failureValue(h.editMuteList(MuteListEdit(add: [pathA])))?.code == .storageFailed)
+    #expect(h.audit.entries.count == 1)
+    let draft = h.audit.entries[0].draft
+    #expect(draft.result == .failed)
+    #expect(draft.action == muteAction)
+    #expect(draft.target == muteTarget)
+    #expect(draft.actor == AuditActor(uid: 501, name: "user501", authenticatedAs: "admin"))
+    #expect(h.mutes.calls.isEmpty)
+    #expect(h.settings.muteEntries.isEmpty)
+    try setMode(0o700, h.dir.url)
+    #expect(freshMuteEntries(h).isEmpty)
+}
+
+private func paddedEntry(_ index: Int) -> MuteEntry { .path("/p\(index)/" + String(repeating: "a", count: 990)) }
+
+@Test func editMuteListRejectsInvalidAndOverCap() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    seedMutes(h, [pathA])
+    let before = tree(h.dir.url)
+    let invalid: [(String, MuteListEdit)] = [
+        ("invalid among valid", MuteListEdit(add: [pathB, .path("relative"), appFoo])),
+        ("invalid removal", MuteListEdit(add: [pathB], remove: [.path("relative")])),
+    ]
+    for (label, edit) in invalid {
+        #expect(failureValue(h.editMuteList(edit))?.code == .invalidInput, "\(label)")
+        #expect(h.audit.entries.count == 1, "\(label)")
+        #expect(h.mutes.calls.count == 1, "\(label)")
+        #expect(tree(h.dir.url) == before, "\(label)")
+    }
+    #expect(failureValue(h.editMuteList(data: Data(#"{"add":[{"bogus":1}],"remove":[]}"#.utf8)))?.code == .invalidInput)
+    #expect(failureValue(h.editMuteList(data: Data()))?.code == .invalidInput)
+    #expect(described(h.settings.muteEntries) == described([pathA]))
+}
+
+@Test func muteListCapIs100Entries() throws {
+    func many(_ range: Range<Int>) -> [MuteEntry] { range.map { .path("/muted/\($0)/**") } }
+    let h = try Harness()
+    defer { h.dir.remove() }
+    #expect(failureValue(h.editMuteList(MuteListEdit(add: many(0..<101))))?.code == .invalidInput, "101 at once")
+    #expect(h.audit.entries.isEmpty && h.settings.muteEntries.isEmpty)
+
+    #expect(okValue(h.editMuteList(MuteListEdit(add: many(0..<99)))) != nil)
+    let hundred = try #require(okValue(h.editMuteList(MuteListEdit(add: many(99..<100)))))
+    #expect(hundred.count == 100, "the 100th entry is accepted")
+    #expect(failureValue(h.editMuteList(MuteListEdit(add: many(100..<101))))?.code == .invalidInput, "the 101st is not")
+    #expect(h.settings.muteEntries.count == 100 && h.audit.entries.count == 2)
+    #expect(h.mutes.calls.count == 2)
+
+    #expect(okValue(h.editMuteList(MuteListEdit(add: many(100..<101), remove: many(0..<1)))) != nil, "swap one at the cap")
+    #expect(h.settings.muteEntries.count == 100)
+    #expect(okValue(h.editMuteList(MuteListEdit(add: many(1..<101)))) != nil, "re-adding present entries is a no-op")
+    #expect(failureValue(h.editMuteList(MuteListEdit(add: many(200..<202), remove: many(1..<2))))?.code == .invalidInput)
+    #expect(h.settings.muteEntries.count == 100)
+    #expect(h.audit.entries.count == 3)
+
+    let g = try Harness()
+    defer { g.dir.remove() }
+    let duplicated = many(0..<100) + many(0..<1)
+    #expect(duplicated.count == 101)
+    #expect(okValue(g.editMuteList(MuteListEdit(add: duplicated)))?.count == 100, "the cap counts the stored list, not the edit")
+}
+
+@Test func editMuteListRejectsAnEditOver64KiB() throws {
+    let over = XPCCodec.encode(MuteListEdit(add: (0..<66).map(paddedEntry)))
+    let under = XPCCodec.encode(MuteListEdit(add: (0..<60).map(paddedEntry)))
+    try #require(over.count > 64 * 1_024 && under.count < 64 * 1_024, "the sizes straddle the limit")
+    let h = try Harness()
+    defer { h.dir.remove() }
+    let before = tree(h.dir.url)
+    #expect(failureValue(h.editMuteList(data: over))?.code == .invalidInput, "valid entries, but the edit is too large")
+    #expect(tree(h.dir.url) == before && h.audit.entries.isEmpty && h.mutes.calls.isEmpty)
+    #expect(okValue(h.editMuteList(data: under))?.count == 60)
+    #expect(h.audit.entries.count == 1)
+}
+
+@Test func muteChangedCalledAfterRecord() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    let first = try #require(okValue(h.editMuteList(MuteListEdit(add: [pathA, appFoo]))))
+    let second = try #require(okValue(h.editMuteList(MuteListEdit(add: [pathB], remove: [pathA]))))
+    let calls = h.mutes.calls
+    #expect(calls.count == 2)
+    #expect(described(calls[0].entries) == described(first) && described(calls[0].entries) == described([pathA, appFoo]))
+    #expect(described(calls[1].entries) == described(second) && described(calls[1].entries) == described([appFoo, pathB]))
+    #expect(calls.map(\.auditCount) == [1, 2], "each call comes after its audit entry was written")
+}
+
+@Test func retentionStillRecordedAndUndone() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    seedMutes(h, [pathA, appFoo])
+    #expect(okValue(h.setHistoryRetention(6)) != nil)
+    expectRetentionEntry(h, 1, before: 24, after: 6)
+    #expect(h.retentions.all == [6])
+    #expect(freshStoreHours(h) == 6)
+    #expect(described(freshMuteEntries(h)) == described([pathA, appFoo]), "a retention change keeps the mute entries")
+
+    h.audit.setFailing(true)
+    #expect(failureValue(h.setHistoryRetention(72))?.code == .storageFailed)
+    #expect(freshStoreHours(h) == 6, "undone")
+    #expect(described(freshMuteEntries(h)) == described([pathA, appFoo]), "an undone retention change keeps the mute entries")
+    #expect(h.retentions.all == [6] && h.audit.entries.count == 2)
+
+    h.audit.setFailing(false)
+    #expect(okValue(h.editMuteList(MuteListEdit(add: [pathB]))) != nil)
+    #expect(freshStoreHours(h) == 6, "a mute edit keeps the retention")
+    h.audit.setFailing(true)
+    #expect(failureValue(h.editMuteList(MuteListEdit(remove: [pathA])))?.code == .storageFailed)
+    #expect(freshStoreHours(h) == 6, "an undone mute edit keeps the retention")
+    #expect(described(freshMuteEntries(h)) == described([pathA, appFoo, pathB]))
+}
+
 // MARK: - Uninstall
 
 private let uninstallAction = "uninstall"
@@ -2067,4 +2349,68 @@ private func populated() throws -> Harness {
     }
     #expect(!commands.pendingUninstall)
     #expect(h.audit.entries.filter { $0.draft.action == cancelAction }.count == 1, "only the last uninstall's owner is cancelled")
+}
+
+// MARK: - File rules by edit
+
+private func fileRule(
+    _ id: String, paths: [String] = ["~/Library/**"], except: [String] = [], ops: [FileOp] = [.read, .write],
+    audit: Bool = true
+) -> FileRule {
+    FileRule(id: id, paths: paths, except: except, ops: ops, action: .block, audit: audit)
+}
+
+@Test func addFileRuleAppendsAndRecordsEdit() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    let rule = fileRule("sel-file", paths: ["~/Library/Keychains/**", "/etc/hosts"], except: ["~/Library/Keychains/tmp"])
+    let edited = try #require(okValue(h.editPolicy(.addFileRule(policy: policyID, rule: rule))))
+    #expect(edited.fileRules.map(\.id) == ["r1", "sel-file"])
+    #expect(edited.fileRules.last == rule)
+    #expect(edited.networkRules.map(\.id) == ["r2"])
+    #expect(edited.revision == 2)
+    #expect(try h.store.all() == [edited])
+    #expect(h.published.all.last == PolicySnapshot(revision: 2, policies: [edited]))
+    #expect(h.audit.entries.count == 2)
+    try expectOK(h, 1, action: "edit", target: policyID, before: 1, after: 2, detail: summary(added: ["sel-file"]))
+    #expect(h.changes.calls.last?.policyID == policyID)
+    #expect(h.changes.calls.last?.ruleIDs.sorted() == ["sel-file"])
+}
+
+@Test func addFileRuleRejectsInvalidGlob() throws {
+    let h = try seeded()
+    defer { h.dir.remove() }
+    let cases: [(String, FileRule)] = [
+        ("relative path", fileRule("f", paths: ["Library/Keychains"])),
+        ("enforced file rule", fileRule("f", audit: false)),
+    ]
+    for (label, rule) in cases {
+        let before = observe(h)
+        let entries = h.audit.entries.count
+        let calls = h.changes.calls.count
+        #expect(failureValue(h.editPolicy(.addFileRule(policy: policyID, rule: rule)))?.code == .invalidInput, "\(label)")
+        #expect(observe(h) == before, "\(label): nothing changed")
+        #expect(h.audit.entries.count == entries, "\(label): no entry")
+        #expect(h.changes.calls.count == calls, "\(label): rulesChanged not called")
+    }
+    #expect(try h.store.all() == [try makePolicy()])
+}
+
+@Test func createPolicyWithFileRule() throws {
+    let h = try Harness()
+    defer { h.dir.remove() }
+    let rule = fileRule("sel-file", paths: ["~/Library/Messages/**"], ops: [.read])
+    var policy = newPolicy()
+    policy.fileRules = [rule]
+    let created = try #require(okValue(h.editPolicy(.createPolicy(policy))))
+    #expect(created.id == otherPolicyID)
+    #expect(created.revision == 1)
+    #expect(created.fileRules == [rule])
+    #expect(created.networkRules.isEmpty)
+    #expect(try h.store.all() == [created])
+    #expect(h.published.all == [PolicySnapshot(revision: 1, policies: [created])])
+    try expectOK(
+        h, 0, action: "create", target: otherPolicyID, before: nil, after: 1,
+        detail: summary("Beta", added: ["sel-file"], enabled: true))
+    #expect(h.changes.calls.last?.ruleIDs == ["sel-file"])
 }

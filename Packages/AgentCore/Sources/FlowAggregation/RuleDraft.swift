@@ -28,16 +28,8 @@ public struct RuleDraft: Sendable {
     public init?(key: FlowKey) {
         guard !key.isFolded else { return nil }
         let identity = key.origin.app ?? key.origin.process
-        if identity.isPlatform, let signingID = identity.signingID, !signingID.isEmpty {
-            targetEntry = .platform(signingID: signingID)
-        } else if !identity.isPlatform, let signingID = identity.signingID, !signingID.isEmpty,
-                  let teamID = identity.teamID, !teamID.isEmpty {
-            targetEntry = .signed(signingID: signingID, teamID: teamID)
-        } else if !identity.path.isEmpty {
-            targetEntry = .path(identity.path, cdhash: nil)
-        } else {
-            return nil
-        }
+        guard let targetEntry = identity.targetEntry else { return nil }
+        self.targetEntry = targetEntry
         appName = DisplayName.forIdentity(identity)
         destinations = Self.destinationChoices(endpoint: key.endpoint)
         direction = switch key.direction {
@@ -53,7 +45,8 @@ public struct RuleDraft: Sendable {
     /// An audit rule for any port and protocol; its id is unique within `policy`.
     public func rule(_ choice: DestinationChoice, action: NetworkAction, in policy: Policy?) -> NetworkRule {
         NetworkRule(
-            id: Self.uniqueID(for: choice, in: policy), dest: choice.dest, direction: direction, action: action,
+            id: Self.uniqueID(label: choice.dest.hosts.first ?? choice.dest.cidrs.first ?? "", in: policy),
+            dest: choice.dest, direction: direction, action: action,
             ask: action == .ask ? AskSettings(timeoutSeconds: 30, defaultAnswer: .block) : nil, audit: true)
     }
 
@@ -92,9 +85,10 @@ public struct RuleDraft: Sendable {
         return IPAddress(groups.joined(separator: ":") + "::").map { "\($0)/64" }
     }
 
-    private static func uniqueID(for choice: DestinationChoice, in policy: Policy?) -> String {
-        let pattern = choice.dest.hosts.first ?? choice.dest.cidrs.first ?? ""
-        let sanitized = String(String.UnicodeScalarView(pattern.lowercased().unicodeScalars.map { scalar in
+    /// `sel-` and `label` with characters outside letters, digits, `.` and `-` replaced, suffixed to be unique within
+    /// `policy`'s rules.
+    static func uniqueID(label: String, in policy: Policy?) -> String {
+        let sanitized = String(String.UnicodeScalarView(label.lowercased().unicodeScalars.map { scalar in
             scalar.isASCII && (scalar.properties.isAlphabetic || ("0"..."9").contains(scalar) || scalar == "." || scalar == "-")
                 ? scalar : "-"
         }))

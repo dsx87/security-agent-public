@@ -23,6 +23,8 @@ import PolicyModel
     /// Whether the daemon on the current connection exports `fileHistory`; nil until a `status()` reply. Calling a
     /// selector the daemon does not export invalidates the connection, with the prompt subscription and the grant.
     @ObservationIgnored private var daemonHasFiles: Bool?
+    /// Whether the daemon on the current connection exports `editMuteList`; nil until a `status()` reply.
+    @ObservationIgnored private var daemonHasMuteList: Bool?
 
     private static let promptRetryInterval = Duration.seconds(10)
 
@@ -40,7 +42,10 @@ import PolicyModel
     func status() async throws(XPCError) -> DaemonStatus {
         let drops = self.drops
         let status = try await call(DaemonStatus.self) { service, reply in service.status(reply) }
-        if drops == self.drops { daemonHasFiles = status.activity != nil }
+        if drops == self.drops {
+            daemonHasFiles = status.activity != nil
+            daemonHasMuteList = status.muteList != nil
+        }
         return status
     }
 
@@ -74,6 +79,21 @@ import PolicyModel
         let authorization = try await authorize(ids.modifyRight)
         _ = try await call(AgentIPC.Empty.self) { service, reply in
             service.setHistoryRetention(hours, authorization: authorization, reply: reply)
+        }
+    }
+
+    /// Replies with the user's stored entries.
+    func editMuteList(_ edit: MuteListEdit) async throws(XPCError) -> [MuteEntry] {
+        if daemonHasMuteList == nil { _ = try await status() }
+        // Still nil: the connection dropped after the status reply.
+        guard let hasMuteList = daemonHasMuteList else { throw Self.unreachable }
+        guard hasMuteList else {
+            throw XPCError(code: .unavailable, message: "The daemon does not support the mute list.")
+        }
+        let authorization = try await authorize(ids.modifyRight)
+        let data = XPCCodec.encode(edit)
+        return try await call([MuteEntry].self) { service, reply in
+            service.editMuteList(data, authorization: authorization, reply: reply)
         }
     }
 
@@ -313,6 +333,7 @@ import PolicyModel
         drops += 1
         holdsReadAllGrant = false
         daemonHasFiles = nil
+        daemonHasMuteList = nil
         retryPrompts()
     }
 }

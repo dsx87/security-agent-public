@@ -151,6 +151,37 @@ final class RetentionRecorder: Sendable {
     var callback: @Sendable (Int) -> Void { { [self] hours in storage.withLock { $0.append(hours) } } }
 }
 
+/// Every `muteChanged` call: the entries passed and how many audit entries had been written at that moment.
+final class MuteRecorder: Sendable {
+    struct Call {
+        let entries: [MuteEntry]
+        let auditCount: Int
+    }
+
+    private let storage = Mutex<[Call]>([])
+    private let audit: RecordedAudit
+
+    init(audit: RecordedAudit) { self.audit = audit }
+
+    var calls: [Call] { storage.withLock { $0 } }
+    var callback: @Sendable ([MuteEntry]) -> Void {
+        { [self] entries in
+            let count = audit.entries.count
+            storage.withLock { $0.append(Call(entries: entries, auditCount: count)) }
+        }
+    }
+}
+
+/// `MuteEntry ==` ignores an app's name, so tests that care about the stored name compare these instead.
+func described(_ entries: [MuteEntry]) -> [String] {
+    entries.map { entry in
+        switch entry {
+        case .path(let pattern): "path \(pattern.debugDescription)"
+        case .app(let target, let name): "app \(target) \(name.debugDescription)"
+        }
+    }
+}
+
 func caller(_ uid: UInt32) -> AuditActor {
     AuditActor(uid: uid, name: "user\(uid)", authenticatedAs: nil)
 }
@@ -169,6 +200,7 @@ struct Harness {
     let changes: RulesChangedRecorder
     let settings: SettingsStore
     let retentions: RetentionRecorder
+    let mutes: MuteRecorder
     let commands: DaemonCommands
 
     init(modify: Bool = true, readAll: Bool = true, live: LiveState = LiveState()) throws {
@@ -189,10 +221,13 @@ struct Harness {
         settings = SettingsStore(directory: dir.url)
         let retentions = RetentionRecorder()
         self.retentions = retentions
+        let mutes = MuteRecorder(audit: audit)
+        self.mutes = mutes
         commands = DaemonCommands(
             store: store, snapshots: snapshots, live: live, auth: auth, ids: Self.ids,
             publish: published.publish, audit: audit, now: { clock.now }, clock: { clock.monotonic },
-            rulesChanged: changes.callback, settings: settings, retentionChanged: retentions.callback)
+            rulesChanged: changes.callback, settings: settings, retentionChanged: retentions.callback,
+            muteChanged: mutes.callback)
     }
 
     func importPolicy(_ data: Data, as actor: AuditActor = caller(501)) -> XPCResponse<Policy> {
@@ -213,6 +248,14 @@ struct Harness {
 
     func setHistoryRetention(_ hours: Int, as actor: AuditActor = caller(501)) -> XPCResponse<Empty> {
         commands.setHistoryRetention(hours, authorization: authForm, caller: actor)
+    }
+
+    func editMuteList(_ edit: MuteListEdit, as actor: AuditActor = caller(501)) -> XPCResponse<[MuteEntry]> {
+        editMuteList(data: XPCCodec.encode(edit), as: actor)
+    }
+
+    func editMuteList(data: Data, as actor: AuditActor = caller(501)) -> XPCResponse<[MuteEntry]> {
+        commands.editMuteList(data, authorization: authForm, caller: actor)
     }
 
     func uninstall(owner: AskRelay.Subscriber, as actor: AuditActor = caller(501)) -> XPCResponse<Empty> {

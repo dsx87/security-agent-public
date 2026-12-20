@@ -440,3 +440,43 @@ private extension IPAddress {
         self.init(text)
     }
 }
+
+// MARK: Shared target entry
+
+private func sharedEntryIdentities() -> [(label: String, process: ProcessIdentity, app: ProcessIdentity?)] {
+    let platform = draftIdentity(signingID: "com.apple.curl", platform: true, path: "/usr/bin/curl")
+    return [
+        ("signed", fooApp, nil),
+        ("platform", platform, nil),
+        ("unsigned path", draftIdentity(path: "/usr/local/bin/tool", cdhash: "abcdef"), nil),
+        ("signing id without team", draftIdentity(signingID: "com.x.tool", path: "/opt/x/tool"), nil),
+        ("platform without signing id", draftIdentity(platform: true, path: "/usr/libexec/tool"), nil),
+        ("signed without path", draftIdentity(signingID: "com.x.tool", teamID: draftTeam), nil),
+        ("helper with app", fooHelper, fooApp),
+        ("helper without app", fooHelper, nil),
+    ]
+}
+
+@Test func identityTargetEntryFollowsPlatformSignedPathOrder() {
+    #expect(draftIdentity(signingID: "com.apple.curl", platform: true, path: "/usr/bin/curl").targetEntry
+        == .platform(signingID: "com.apple.curl"))
+    #expect(draftIdentity(signingID: "com.apple.curl", teamID: draftTeam, platform: true, path: "/usr/bin/curl").targetEntry
+        == .platform(signingID: "com.apple.curl"))
+    #expect(fooApp.targetEntry == .signed(signingID: "com.foo.app", teamID: draftTeam))
+    #expect(draftIdentity(path: "/opt/tool", cdhash: "abcdef").targetEntry == .path("/opt/tool", cdhash: nil))
+    #expect(draftIdentity(signingID: "com.x.tool", teamID: "", path: "/opt/x/tool").targetEntry == .path("/opt/x/tool", cdhash: nil))
+    #expect(draftIdentity(signingID: "com.x.tool").targetEntry == nil)
+    #expect(draftIdentity(signingID: "", teamID: draftTeam).targetEntry == nil)
+    #expect(ProcessIdentity.unknown(uid: 501).targetEntry == nil)
+}
+
+@Test func networkAndFileDraftsPickTheSameTargetEntry() throws {
+    for (label, process, app) in sharedEntryIdentities() {
+        let network = RuleDraft(key: draftKey("api.example.com", process: process, app: app))
+        let file = FileRuleDraft(
+            key: FileKey(origin: FlowOrigin(process: process, app: app), path: "/tmp/a", op: .read), home: nil)
+        #expect(network?.targetEntry == file?.targetEntry, "\(label)")
+        #expect(network?.targetEntry == (app ?? process).targetEntry, "\(label)")
+        #expect(network?.appName == file?.appName, "\(label)")
+    }
+}

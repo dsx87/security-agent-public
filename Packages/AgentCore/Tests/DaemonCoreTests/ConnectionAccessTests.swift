@@ -24,7 +24,8 @@ private func commands(auth: any AuthorizationChecking, dir: TempDir) throws -> D
     DaemonCommands(
         store: try PolicyStore(directory: dir.url), snapshots: SnapshotState(), live: LiveState(), auth: auth, ids: ids,
         publish: { _ in }, audit: RecordedAudit(), now: { Date() }, rulesChanged: { _, _ in },
-        settings: SettingsStore(directory: dir.url), retentionChanged: { _ in })
+        settings: SettingsStore(directory: dir.url), retentionChanged: { _ in },
+        muteChanged: { _ in })
 }
 
 // MARK: - Own user

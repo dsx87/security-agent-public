@@ -20,6 +20,15 @@ public struct FileRule: Codable, Sendable, Equatable {
         case id, paths, except, ops, action, audit
     }
 
+    public init(id: String, paths: [String], except: [String] = [], ops: [FileOp], action: FileAction, audit: Bool) {
+        self.id = id
+        self.paths = paths
+        self.except = except
+        self.ops = ops
+        self.action = action
+        self.audit = audit
+    }
+
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         try self.init(c, action: c.decode(FileAction.self, forKey: .action))

@@ -21,18 +21,20 @@ public final class DaemonCommands: Sendable {
     private let rulesChanged: @Sendable (UUID, [String]) -> Void
     private let settings: SettingsStore
     private let retentionChanged: @Sendable (Int) -> Void
+    private let muteChanged: @Sendable ([MuteEntry]) -> Void
     private let mutations = Mutex(())
     private let lastDenied = Mutex([String: ContinuousClock.Instant]())
     private let pending = Mutex<(owner: AskRelay.Subscriber, actor: AuditActor)?>(nil)
 
     /// `rulesChanged` is called after a published change with the policy id and the ids of rules it added or removed;
-    /// `retentionChanged` after a recorded history retention change, with the new hours.
+    /// `retentionChanged` after a recorded history retention change, with the new hours; `muteChanged` after a recorded
+    /// mute list change, with the user's entries.
     public init(
         store: PolicyStore, snapshots: SnapshotState, live: LiveState, auth: any AuthorizationChecking,
         ids: AgentIdentifiers, publish: @escaping @Sendable (PolicySnapshot) -> Void, audit: any AuditRecording,
         now: @escaping @Sendable () -> Date, clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
         rulesChanged: @escaping @Sendable (UUID, [String]) -> Void, settings: SettingsStore,
-        retentionChanged: @escaping @Sendable (Int) -> Void
+        retentionChanged: @escaping @Sendable (Int) -> Void, muteChanged: @escaping @Sendable ([MuteEntry]) -> Void
     ) {
         self.store = store
         self.snapshots = snapshots
@@ -46,6 +48,7 @@ public final class DaemonCommands: Sendable {
         self.rulesChanged = rulesChanged
         self.settings = settings
         self.retentionChanged = retentionChanged
+        self.muteChanged = muteChanged
     }
 
     /// A new policy keeps its file revision (at least 1); re-importing an existing id stores `stored.revision + 1`.
@@ -130,32 +133,70 @@ public final class DaemonCommands: Sendable {
         guard SettingsStore.historyRetentionHoursRange.contains(hours) else {
             return .failure(XPCError(code: .invalidInput, message: "History retention must be 1 to 72 hours."))
         }
-        let target = "history_retention"
         return mutations.withLock { _ in
             let old = settings.historyRetentionHours
             let detail = Data(#"{"after":\#(hours),"before":\#(old)}"#.utf8)
-            do {
-                try settings.setHistoryRetentionHours(hours)
-            } catch {
-                return .failure(failed(action, target, actor, "store the setting", error))
-            }
-            do {
-                try audit.append(
-                    AuditDraft(
-                        actor: actor, action: action, target: target, revBefore: nil, revAfter: nil, result: .ok,
-                        detail: detail),
-                    at: now())
-            } catch {
-                do {
-                    try settings.setHistoryRetentionHours(old)
-                } catch {
-                    daemonLog.fault("could not undo a setting change whose audit entry failed")
-                    daemonLog.debug("setting undo failure: \(String(describing: error), privacy: .private)")
-                }
-                return .failure(storageFailed("record the change", error))
+            if let error = changeSetting(
+                action, "history_retention", actor, detail: detail,
+                store: { try settings.setHistoryRetentionHours(hours) },
+                undo: { try settings.setHistoryRetentionHours(old) })
+            {
+                return .failure(error)
             }
             retentionChanged(hours)
             return .ok(Empty())
+        }
+    }
+
+    /// The user's mute entries, without the built-in list.
+    public var muteEntries: [MuteEntry] { settings.muteEntries }
+
+    /// `edit` is a `MuteListEdit`. The new list is the old one without `remove`, then each `add` not already in it.
+    /// Replies with the stored entries; an edit that changes nothing is not recorded.
+    public func editMuteList(_ edit: Data, authorization: Data, caller: AuditActor) -> XPCResponse<[MuteEntry]> {
+        let action = "editMuteList"
+        guard let actor = authorize(authorization, right: ids.modifyRight, method: action, caller: caller) else {
+            return .failure(Self.notAuthorized)
+        }
+        guard edit.count <= Self.maxMuteEditBytes else {
+            return .failure(XPCError(code: .invalidInput, message: "The edit is larger than 64 KiB."))
+        }
+        let change: MuteListEdit
+        do throws(XPCError) {
+            change = try XPCCodec.decode(MuteListEdit.self, from: edit)
+        } catch {
+            return .failure(error)
+        }
+        guard (change.add + change.remove).allSatisfy(\.isValid) else {
+            return .failure(XPCError(code: .invalidInput, message: "A mute entry is not valid."))
+        }
+        return mutations.withLock { _ in
+            let old = settings.muteEntries
+            var entries = old.filter { !change.remove.contains($0) }
+            for entry in change.add where !entries.contains(entry) { entries.append(entry) }
+            let added = entries.filter { !old.contains($0) }
+            let removed = old.filter { !entries.contains($0) }
+            guard !added.isEmpty || !removed.isEmpty else { return .ok(old) }
+            guard entries.count <= SettingsStore.maxMuteEntries else {
+                let message = "The mute list can have at most \(SettingsStore.maxMuteEntries) entries."
+                return .failure(XPCError(code: .invalidInput, message: message))
+            }
+            let detail: Data
+            do {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                detail = try encoder.encode(["added": added, "removed": removed])
+            } catch {
+                return .failure(storageFailed("record the change", error))
+            }
+            if let error = changeSetting(
+                action, "mute_list", actor, detail: detail, store: { try settings.setMuteEntries(entries) },
+                undo: { try settings.setMuteEntries(old) })
+            {
+                return .failure(error)
+            }
+            muteChanged(entries)
+            return .ok(entries)
         }
     }
 
@@ -268,6 +309,34 @@ public final class DaemonCommands: Sendable {
 
     // MARK: Mutations (inside `mutations`)
 
+    /// Stores a setting and records it; undoes the store when the entry cannot be written.
+    private func changeSetting(
+        _ action: String, _ target: String, _ actor: AuditActor, detail: Data, store: () throws -> Void,
+        undo: () throws -> Void
+    ) -> XPCError? {
+        do {
+            try store()
+        } catch {
+            return failed(action, target, actor, "store the setting", error)
+        }
+        do {
+            try audit.append(
+                AuditDraft(
+                    actor: actor, action: action, target: target, revBefore: nil, revAfter: nil, result: .ok,
+                    detail: detail),
+                at: now())
+        } catch {
+            do {
+                try undo()
+            } catch {
+                daemonLog.fault("could not undo a setting change whose audit entry failed")
+                daemonLog.debug("setting undo failure: \(String(describing: error), privacy: .private)")
+            }
+            return storageFailed("record the change", error)
+        }
+        return nil
+    }
+
     /// Runs `body` inside `mutations` with the stored policies, or fails with a `failed` entry when they can't be read.
     private func withPolicies<T: Codable & Sendable>(
         _ action: String, _ id: UUID, _ actor: AuditActor, _ body: ([Policy]) -> XPCResponse<T>
@@ -356,7 +425,7 @@ public final class DaemonCommands: Sendable {
         switch edit {
         case .setEnabled(_, let enabled): enabled ? "enable" : "disable"
         case .setRuleAudit(_, _, let audit): audit ? "audit" : "enforce"
-        case .deleteRule, .addNetworkRule: "edit"
+        case .deleteRule, .addNetworkRule, .addFileRule: "edit"
         case .createPolicy: "create"
         }
     }
@@ -382,6 +451,8 @@ public final class DaemonCommands: Sendable {
             guard policy.fileRules.count + policy.networkRules.count < count else { throw noRule }
         case .addNetworkRule(_, let rule):
             policy.networkRules.append(rule)
+        case .addFileRule(_, let rule):
+            policy.fileRules.append(rule)
         case .createPolicy:
             break
         }
@@ -411,6 +482,7 @@ public final class DaemonCommands: Sendable {
         return XPCError(code: .storageFailed, message: "Could not \(action).")
     }
 
+    private static let maxMuteEditBytes = 64 * 1_024
     private static let notAuthorized = XPCError(code: .notAuthorized, message: "Not authorized.")
     private static let noRule = XPCError(code: .invalidInput, message: "The policy has no rule with this id.")
 }
