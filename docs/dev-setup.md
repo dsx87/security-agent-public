@@ -138,6 +138,8 @@ Scripts/make-dmg.sh
 
 It does a clean Release build (Developer ID signing, as in [Signing settings](#signing-settings-for-both-loops)), notarizes and staples the app, then packs it with an `Applications` link into `build/dist/SecurityAgent-<MARKETING_VERSION>-<CURRENT_PROJECT_VERSION>.dmg`, signs, notarizes and staples the image. The user drags the app to Applications and follows Setup (step 5 above). There is no `.pkg`: it needs a Developer ID Installer certificate, which is not in the build keychain. Bump `CURRENT_PROJECT_VERSION` before each shipped image, since Release does not stamp a build number.
 
+The Release build is Apple Silicon (arm64) only. Results for 1.0 are in [Release 1.0 smoke test](#release-10-smoke-test-2026-12-23).
+
 Verified 2026-12-20: `SecurityAgent-1.0-2.dmg` (2.4 MB); on sa-26 (macOS 26) with a quarantine flag, `spctl` accepts the image and the app inside as `Notarized Developer ID`.
 
 ## Removing the extension
@@ -582,6 +584,24 @@ The lists were taken from the daemons seen on sa-dev (macOS 15, 2026-12-19) and 
 - Muting applies to file activity only and never counts toward rules (the Settings note: "Muted file activity is not recorded and never counts toward file rules."). A `**` mute entry mutes all file activity (admin only, audited).
 - Mute and policy edits from two windows are applied in arrival order. The Settings list does not refresh after **Mute app** until the next edit or reopen. A failed **Mute app** error stays until the next load.
 - `MuteEntry` has a hand-written `Codable` with a fixed shape: `{"path":"…"}` or `{"app":{…target…},"name":"…"}` (the target in the same form as policy rules). `settings.json` and the `editMuteList` audit detail use it. The earlier `{"path":{"_0":"…"}}` form no longer loads: on a VM that ran an M3B build with saved mutes (sa-dev, sa-26), delete `/Library/Application Support/com.igorpivnyk.SecurityAgent/settings.json` before installing, or the whole file falls back to the defaults.
+
+## Release 1.0 smoke test (2026-12-23)
+
+Each image was copied to the VM with a quarantine flag, and `spctl` accepted it as `Notarized Developer ID`. Images and builds:
+
+- `SecurityAgent-1.0-3.dmg`, built from 15c4f67: tested on `sa-rel`, a fresh clone of `sa-dev-clean` (macOS 15.7.7).
+- `SecurityAgent-1.0-4.dmg`, built from the last code change before `v1.0`, SHA-256 `edab055415415c3902f217f2c2dec4cfe20d4256cbfebb69ade12ffedfc8c9fb`: tested on sa-26 (macOS 26.6.2). It differs from build 3 only in the uninstall sheet. **This is the released image.**
+
+| Check | macOS 15, build 3 | macOS 26, build 4 |
+|---|---|---|
+| Gatekeeper, Setup | pass | pass |
+| `m1-run.sh` | pass, both phases | not repeated: it passed on 1.0 (2) and the network code has not changed |
+| `block-example-com.json` | covered by `m1-run.sh` | `/usr/bin/curl` to `example.com` blocked, `apple.com` allowed |
+| Mute entry after a daemon restart | kept; the muted file is not recorded, one outside is | same |
+| Disk and keychain daemons not sensitive | `apfsd`: 91,838 events, 0 sensitive | `studentd`: 213 events including keychains, 0 sensitive; `apfsd` was not seen |
+| Uninstall | data and daemon removed, extension removed at the next restart; **Quit** did nothing (fixed in build 4) | data and daemon removed, extension removed at the next restart, **Quit** closes the app |
+
+Found and fixed: **Quit** in the finished Uninstall sheet did nothing, on sa-26 (1.0 (2)) and sa-rel (build 3). AppKit ignores `terminate` while a sheet is open (`preventsApplicationTerminationWhenModal`), which would also block the menu's **Quit** and a restart of the Mac. `UninstallView` clears the flag once the uninstall is done. The fix was checked on macOS 26 only.
 
 ## Known limits
 
