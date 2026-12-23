@@ -254,6 +254,26 @@ private let fooEntry = MuteEntry.app(.signed(signingID: "com.example.foo", teamI
     #expect([signed].contains(.app(.signed(signingID: "a", teamID: "T"), name: "Renamed")))
 }
 
+@Test func entryJSONShapeIsFixed() throws {
+    let cases: [(MuteEntry, String)] = [
+        (.path("~/Library/Caches/**"), #"{"path":"~\/Library\/Caches\/**"}"#),
+        (.app(.signed(signingID: "com.example.foo", teamID: "ABCDE12345"), name: "Foo"),
+         #"{"app":{"signing_id":"com.example.foo","team_id":"ABCDE12345"},"name":"Foo"}"#),
+        (.app(.platform(signingID: "com.apple.Safari"), name: "Safari"),
+         #"{"app":{"platform":true,"signing_id":"com.apple.Safari"},"name":"Safari"}"#),
+        (.app(.path("/Applications/Foo.app", cdhash: nil), name: ""),
+         #"{"app":{"path":"\/Applications\/Foo.app"},"name":""}"#),
+    ]
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .sortedKeys
+    for (entry, json) in cases {
+        #expect(String(decoding: try encoder.encode(entry), as: UTF8.self) == json)
+        let decoded = try JSONDecoder().decode(MuteEntry.self, from: Data(json.utf8))
+        #expect(described([decoded]) == described([entry]), "\(json)")
+    }
+    #expect(throws: DecodingError.self) { try JSONDecoder().decode(MuteEntry.self, from: Data(#"{"path":{"_0":"/a"}}"#.utf8)) }
+}
+
 /// `count` bytes of a name or path field made of two-byte characters plus, when odd, one ASCII character.
 private func sized(_ count: Int, prefix: String = "") -> String {
     let rest = count - prefix.utf8.count
