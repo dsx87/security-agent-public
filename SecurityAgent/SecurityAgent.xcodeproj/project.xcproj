@@ -288,7 +288,7 @@
     "CODE_SIGN_INJECT_BASE_ENTITLEMENTS": "NO",
     "CODE_SIGN_STYLE": "Manual",
     "COPY_PHASE_STRIP": "NO",
-    "CURRENT_PROJECT_VERSION": "3",
+    "CURRENT_PROJECT_VERSION": "4",
     "DEAD_CODE_STRIPPING": "YES",
     "DEBUG_INFORMATION_FORMAT[config=Debug]": "dwarf",
     "DEBUG_INFORMATION_FORMAT[config=Release]": "dwarf-with-dsym",

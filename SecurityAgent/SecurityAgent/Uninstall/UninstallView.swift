@@ -18,6 +18,11 @@ struct UninstallView: View {
         .padding()
         .frame(width: 520, alignment: .leading)
         .interactiveDismissDisabled(uninstaller.isRunning)
+        // An open sheet makes AppKit ignore every quit: the Quit button, the menu's Quit and a restart of the Mac.
+        .onChange(of: uninstaller.isDone) { _, isDone in
+            guard isDone else { return }
+            for window in NSApp.windows { window.preventsApplicationTerminationWhenModal = false }
+        }
     }
 
     private var confirmation: some View {
