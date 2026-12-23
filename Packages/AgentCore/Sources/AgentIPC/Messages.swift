@@ -236,6 +236,32 @@ public enum MuteEntry: Codable, Sendable, Equatable {
         }
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case path, app, name
+    }
+
+    /// Stored as `{"path":"…"}` or `{"app":{…target…},"name":"…"}`; the shape is fixed so saved settings outlive
+    /// case renames.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let pattern = try c.decodeIfPresent(String.self, forKey: .path) {
+            self = .path(pattern)
+        } else {
+            self = try .app(c.decode(TargetMatch.self, forKey: .app), name: c.decode(String.self, forKey: .name))
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .path(let pattern):
+            try c.encode(pattern, forKey: .path)
+        case .app(let target, let name):
+            try c.encode(target, forKey: .app)
+            try c.encode(name, forKey: .name)
+        }
+    }
+
     public static func == (lhs: MuteEntry, rhs: MuteEntry) -> Bool {
         switch (lhs, rhs) {
         case (.path(let a), .path(let b)): a == b
