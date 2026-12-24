@@ -77,7 +77,7 @@ Component responsibilities, IPC rules, peer code-signing checks and per-method a
 
 ### Installation (base §4.1)
 
-Onboarding steps 1–5 (location, daemon, NE extension, filter, Full Disk Access). Step 6 (`fence` CLI) is dropped. Updates, Uninstall, and Health and repair as specified, minus mode lock.
+Onboarding covers location, daemon, NE extension, filter and Full Disk Access. One **Install** button does the daemon, extension and filter (changed 2026-12-24; base §4.1 has one screen per step). Full Disk Access is optional: without it there is no file activity, and neither Setup nor the menu-bar icon warns. Step 6 (`fence` CLI) is dropped. Updates, Uninstall, and Health and repair as specified, minus mode lock.
 
 ### Policy model (base §5)
 

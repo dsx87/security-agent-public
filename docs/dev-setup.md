@@ -107,14 +107,12 @@ After editing `project.xcproj` by hand, run `xcrun xcprojformatter --update Secu
    sudo rm -rf /Applications/SecurityAgent.app
    sudo ditto "/Volumes/My Shared Files/build/Build/Products/Debug/SecurityAgent.app" /Applications/SecurityAgent.app
    ```
-5. **Activate** in the VM: open the app from `/Applications`. It is a menu-bar agent and opens **Setup** at launch if any step is not ok. Setup has five steps, each with an action shown only while it is not ok:
-   - **1. Location:** **Move to Applications**.
-   - **2. Daemon:** **Register**. Approve in System Settings → General → Login Items & Extensions.
-   - **3. Network extension:** **Activate**. Approve in the same place.
-   - **4. Filter:** **Enable**. Allow the content filter in the system prompt.
-   - **5. Full Disk Access:** **Open Privacy Settings**, turn on SecurityAgent. See [Manual check (M3 Part A)](#manual-check-m3-part-a).
+5. **Activate** in the VM: open the app from `/Applications`. It is a menu-bar agent and opens **Setup** at launch if location, daemon, extension or filter is not ok.
+   - **Move to Applications** shows only outside `/Applications`, where **Install** is disabled.
+   - **Install** registers the daemon, opens System Settings → General → Login Items & Extensions and requests the extension. Turn on SecurityAgent in two places there: as a background item and under Network Extensions. The filter turns on once the extension is active; allow it in the system prompt.
+   - **File monitoring (optional):** **Open Privacy Settings**, turn on SecurityAgent. See [Manual check (M3 Part A)](#manual-check-m3-part-a).
 
-   Steps 2–4 are disabled outside `/Applications`. At launch, from `/Applications`, the app submits the extension activation and registers the daemon again if it is registered but not enabled. If the daemon is not registered (a fresh install), launch does nothing: click **Register**, **Activate** and **Enable** in Setup.
+   At launch, from `/Applications`, the app submits the extension activation and registers the daemon again if it is registered but not enabled. It never turns on the filter then. If the daemon is not registered (a fresh install), launch does nothing: click **Install** in Setup. If the app quits before the extension is approved, click **Install** again after the next launch.
 
    The menu has Open Monitor, Setup…, Protection Status, Policies…, Settings… and Quit.
 
@@ -136,7 +134,7 @@ Trade-off: while a new extension waits for user approval, a daemon from the new 
 Scripts/make-dmg.sh
 ```
 
-It does a clean Release build (Developer ID signing, as in [Signing settings](#signing-settings-for-both-loops)), notarizes and staples the app, then packs it with an `Applications` link into `build/dist/SecurityAgent-<MARKETING_VERSION>-<CURRENT_PROJECT_VERSION>.dmg`, signs, notarizes and staples the image. The user drags the app to Applications and follows Setup (step 5 above). There is no `.pkg`: it needs a Developer ID Installer certificate, which is not in the build keychain. Bump `CURRENT_PROJECT_VERSION` before each shipped image, since Release does not stamp a build number.
+It does a clean Release build (Developer ID signing, as in [Signing settings](#signing-settings-for-both-loops)), notarizes and staples the app, then packs it with an `Applications` link into `build/dist/SecurityAgent-<MARKETING_VERSION>-<CURRENT_PROJECT_VERSION>.dmg`, signs, notarizes and staples the image. The user drags the app to Applications and clicks **Install** in Setup (step 5 above). There is no `.pkg`: it needs a Developer ID Installer certificate, which is not in the build keychain. Bump `CURRENT_PROJECT_VERSION` before each shipped image, since Release does not stamp a build number.
 
 The Release build is Apple Silicon (arm64) only. Results for 1.0 are in [Release 1.0 smoke test](#release-10-smoke-test-2026-12-23).
 
@@ -447,9 +445,9 @@ Fixtures: 9 per macOS version in `Packages/AgentCore/Tests/DaemonCoreTests/Fixtu
 
 Run on sa-dev with the daemon and the app from the same M3A build, in `/Applications` (see [Build, notarize, copy, activate](#build-notarize-copy-activate)).
 
-1. Before the grant: Setup step 5 shows the instructions, and the menu-bar shield warns.
+1. Before the grant: Setup shows the instructions under **File monitoring (optional)**. The menu-bar shield does not warn; Protection Status shows "No Full Disk Access".
 2. Click **Open Privacy Settings** and turn on SecurityAgent.
-   Expected: step 5 shows "Granted" within about 15 s; the audit log has `fullDiskAccessLost`, then `fullDiskAccessRestored`; Protection Status shows File activity running.
+   Expected: Full Disk Access shows "Granted" within about 15 s; the audit log has `fullDiskAccessLost`, then `fullDiskAccessRestored`; Protection Status shows File activity running.
 3. In `~/Documents`, run `touch`, `cat`, `mv` and `rm`.
    Expected: the Files tab shows the right ops under the same app row as that app's network flows (Safari and curl).
 4. Run `bash -c "touch ~/Documents/x; rm ~/Documents/x"` from the spike tool (Task 1).
@@ -505,7 +503,7 @@ CPU check (sa-dev):
 - The first line arrives about 4.9 s after boot, so earlier file activity is not recorded.
 - Full Disk Access can only be granted by hand.
 - Safari file and flow rows can split on hosts like 26.7.3, where the platform flag reads false.
-- Setup step 5 shows "checking" forever if eslogger fails for a non-Full-Disk-Access reason.
+- Full Disk Access in Setup shows "checking" forever if eslogger fails for a non-Full-Disk-Access reason.
 - A second executable in an app's `Contents/MacOS` is attributed to the app on the file side only. The NE side keeps the executable path.
 - Search filters apps, not rows. Searching `claude` shows the `rm` app, whose Files tab lists all its rows, including ones not launched by claude.
 
@@ -602,6 +600,15 @@ Each image was copied to the VM with a quarantine flag, and `spctl` accepted it 
 | Uninstall | data and daemon removed, extension removed at the next restart; **Quit** did nothing (fixed in build 4) | data and daemon removed, extension removed at the next restart, **Quit** closes the app |
 
 Found and fixed: **Quit** in the finished Uninstall sheet did nothing, on sa-26 (1.0 (2)) and sa-rel (build 3). AppKit ignores `terminate` while a sheet is open (`preventsApplicationTerminationWhenModal`), which would also block the menu's **Quit** and a restart of the Mac. `UninstallView` clears the flag once the uninstall is done. The fix was checked on macOS 26 only.
+
+## Setup approvals (verified 2026-12-24, macOS 15.7.7 and 26.6.2, clean VMs)
+
+- `SMAppService.daemon` reports `.notFound`, not `.notRegistered`, before the first registration.
+- `register()` throws "Operation not permitted" while the status is `.requiresApproval`. macOS also shows a banner ("Background Items Added" on 15, "App Background Activity" on 26).
+- `openSystemSettingsLoginItems()` opens Login Items & Extensions with the daemon's switch in view, under **Allow in the Background** (15) or **App Background Activity** (26).
+- The extension request shows an alert on top of Settings: **OK** (default) or **Open System Settings**. The second opens the Network Extensions sheet with the extension's switch, over the same page; **Done** returns to the daemon's switch.
+- Each switch asks for the admin password. The order does not matter.
+- On a small screen the banners can cover the switches.
 
 ## Known limits
 
