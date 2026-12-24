@@ -426,6 +426,7 @@ Full Disk Access (sa-dev, SIP on):
 
 - The responsible process is the app bundle `SecurityAgent`. Grant that, not `/usr/bin/eslogger`. After the first refused launch, macOS lists `SecurityAgent` by itself, turned off.
 - Without the grant, eslogger exits with status 1 in 0.05–0.17 s. Stderr: `ES_NEW_CLIENT_RESULT_ERR_NOT_PERMITTED`. The daemon retries every 10 s.
+- The exit is collected with `Process.terminationHandler`, not `waitUntilExit()`. On macOS 15.7.7 the daemon hung in `waitUntilExit()` after eslogger had exited, so the retries stopped and a later grant went unnoticed. Release 1.0 has this bug. Stress test in the VM: `waitUntilExit()` hung once in 2 134 runs, `terminationHandler` never in 43 686.
 - The first grant asks for the admin password. Revoking does not.
 - Revoking while eslogger runs: it keeps running until it exits. The next launch fails.
 - Re-grant: the daemon picks it up within about 10 s, with no restart and no password.
@@ -609,6 +610,17 @@ Found and fixed: **Quit** in the finished Uninstall sheet did nothing, on sa-26 
 - The extension request shows an alert on top of Settings: **OK** (default) or **Open System Settings**. The second opens the Network Extensions sheet with the extension's switch, over the same page; **Done** returns to the daemon's switch.
 - Each switch asks for the admin password. The order does not matter.
 - On a small screen the banners can cover the switches.
+- `OSSystemExtensionRequest.deactivationRequest` always asks for the admin password: its right, `com.apple.system-extensions.admin`, is `authenticate-admin-nonshared`, so a password entered for another right does not count.
+
+One-button Setup, Debug builds of 2026-12-24:
+
+- First install (both): the filter prompt appears by itself within 0.1 s of the extension's approval. Two passwords (daemon, extension) and one **Allow**. The icon does not warn without Full Disk Access.
+- Settings visits: one is enough if both switches are turned on in it. Otherwise **Install** opens Settings again; that happened on 15.
+- App quit before any approval, daemon approved while it was closed (26): the app opens Setup at the next launch, and **Install** opens Settings for the extension. macOS shows no second extension alert then: use **By Category** → **Network Extensions** ⓘ.
+- Uninstall, then **Install** without a restart (15): works. The new extension copy activates next to the old one, which stays `[terminated waiting to uninstall on reboot]`. The daemon needs no new approval and Full Disk Access is kept.
+- Filter turned off in Settings, then a newer build installed (15): the filter stays off, the icon warns, and **Re-enable** turns it on with no prompt.
+- Restart after the install (26): daemon, extension and filter come back, and Setup stays closed without Full Disk Access.
+- Full Disk Access (both): Setup shows "Granted" and Files lists activity. On 26 the running daemon picked it up 4 s after the grant. macOS offers to quit and reopen the app; **Later** works too.
 
 ## Known limits
 
