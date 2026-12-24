@@ -87,6 +87,16 @@ final class ESLoggerProcess: ActivitySource, @unchecked Sendable {
         let errors = Pipe()
         process.standardOutput = output
         process.standardError = errors
+
+        // The exit is reported once, after the process ended and stdout and stderr reached EOF, so a fast exit keeps
+        // its stderr and no line arrives after it. Not `waitUntilExit`: it can miss the exit and block forever.
+        let finished = DispatchGroup()
+        let exit = Mutex((status: Int32(0), stderrTail: ""))
+        finished.enter()
+        process.terminationHandler = { process in
+            exit.withLock { $0.status = process.terminationStatus }
+            finished.leave()
+        }
         let launched: Bool
         do {
             launched = try child.withLock { child in
@@ -96,19 +106,19 @@ final class ESLoggerProcess: ActivitySource, @unchecked Sendable {
                 return true
             }
         } catch {
+            finished.leave()
             daemonLog.error("could not launch eslogger")
             daemonLog.debug("eslogger launch failure: \(String(describing: error), privacy: .private)")
             perform(supervisor.launchFailed())
             return
         }
-        guard launched else { return }
+        guard launched else {
+            finished.leave()
+            return
+        }
         splitter = LineSplitter()
         perform(supervisor.launched())
 
-        // The exit is reported once, after stdout and stderr reach EOF, so a fast exit keeps its stderr and no line
-        // arrives after it.
-        let finished = DispatchGroup()
-        let exit = Mutex<(status: Int32, stderrTail: String)?>(nil)
         finished.enter()
         finished.enter()
         let descriptor = output.fileHandleForReading.fileDescriptor
@@ -128,13 +138,11 @@ final class ESLoggerProcess: ActivitySource, @unchecked Sendable {
                 if tail.count > Self.stderrLimit { tail = tail.suffix(Self.stderrLimit) }
             }
             try? errors.fileHandleForReading.close()
-            process.waitUntilExit()
-            let status = process.terminationStatus
-            exit.withLock { $0 = (status, String(decoding: tail, as: UTF8.self)) }
+            exit.withLock { $0.stderrTail = String(decoding: tail, as: UTF8.self) }
             finished.leave()
         }
         finished.notify(queue: queue) {
-            guard let (status, stderrTail) = exit.withLock({ $0 }) else { return }
+            let (status, stderrTail) = exit.withLock { $0 }
             self.exited(status: status, stderrTail: stderrTail)
         }
     }
