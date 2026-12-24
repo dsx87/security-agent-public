@@ -621,6 +621,8 @@ One-button Setup, Debug builds of 2026-12-24:
 - Filter turned off in Settings, then a newer build installed (15): the filter stays off, the icon warns, and **Re-enable** turns it on with no prompt.
 - Restart after the install (26): daemon, extension and filter come back, and Setup stays closed without Full Disk Access.
 - Full Disk Access (both): Setup shows "Granted" and Files lists activity. On 26 the running daemon picked it up 4 s after the grant. macOS offers to quit and reopen the app; **Later** works too.
+- Not tested: **Don't Allow** in the filter prompt. By the code, the save fails, the Filter row shows the error, and **Install** asks again.
+- Not tested on 15: quitting the app before the approvals.
 
 ## Known limits
 
