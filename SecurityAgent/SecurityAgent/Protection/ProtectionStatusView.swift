@@ -54,7 +54,7 @@ final class ProtectionStatus {
         return StepState(isOK: daemonStatus.extensionConnected, detail: reason)
     }
 
-    /// Setup step 5. `starting` stays `.checking` until the daemon knows whether eslogger has access.
+    /// Optional in Setup. `starting` stays `.checking` until the daemon knows whether eslogger has access.
     var fullDiskAccess: StepState {
         guard hasQueriedDaemon else { return .checking }
         guard let activity = daemonStatus?.activity else {
@@ -86,13 +86,15 @@ final class ProtectionStatus {
             detail: [state, detail, counters].compactMap(\.self).joined(separator: " · "))
     }
 
+    /// File monitoring is optional, so missing Full Disk Access is not a problem; any other file-activity failure is.
     var isOK: Bool {
-        [daemon, steps.systemExtension, steps.filter, extensionLink, lastFilterStop, fileActivity].allSatisfy(\.isOK)
+        [daemon, steps.systemExtension, steps.filter, extensionLink, lastFilterStop].allSatisfy(\.isOK)
+            && (fileActivity.isOK || daemonStatus?.activity?.state == .noFullDiskAccess)
     }
 
-    /// `nil` until every step has reported its first state.
+    /// `nil` until every install step has reported its first state.
     var needsSetup: Bool? {
-        let all = [steps.location, steps.daemon, steps.systemExtension, steps.filter, fullDiskAccess]
+        let all = [steps.location, steps.daemon, steps.systemExtension, steps.filter]
         guard !all.contains(.checking) else { return nil }
         return !all.allSatisfy(\.isOK)
     }

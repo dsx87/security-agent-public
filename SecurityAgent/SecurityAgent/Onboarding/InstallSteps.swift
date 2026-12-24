@@ -35,6 +35,11 @@ final class InstallSteps: NSObject {
     @ObservationIgnored private var filterError: String?
     /// Delegate callbacks for any other request come from a properties request.
     @ObservationIgnored private var activation: OSSystemExtensionRequest?
+    /// Set only by `install()`, so an update never turns on a filter the user turned off.
+    @ObservationIgnored private var enablesFilterWhenActive = false
+
+    private static let extensionApproval =
+        "Turn on SecurityAgent in System Settings → General → Login Items & Extensions → Network Extensions"
 
     init(ids: AgentIdentifiers) {
         self.ids = ids
@@ -68,6 +73,25 @@ final class InstallSteps: NSObject {
         refreshDaemon()
         refreshExtension()
         await refreshFilter()
+    }
+
+    /// Setup's one button: does whatever is not ok yet. The filter follows once the extension is active.
+    func install() {
+        enablesFilterWhenActive = !filter.isOK
+        if !daemon.isOK { registerDaemon(openingSettings: true) }
+        if systemExtension.isOK {
+            enableFilterIfRequested()
+        } else if activation == nil {
+            activateExtension()
+        } else {
+            SMAppService.openSystemSettingsLoginItems()
+        }
+    }
+
+    private func enableFilterIfRequested() {
+        guard enablesFilterWhenActive else { return }
+        enablesFilterWhenActive = false
+        Task { await enableFilter() }
     }
 
     // MARK: Step 1: Location
@@ -122,7 +146,8 @@ final class InstallSteps: NSObject {
             daemonError = nil
         } catch {
             log.error("daemon register failed: \(error.localizedDescription, privacy: .public)")
-            daemonError = error.localizedDescription
+            // `register()` also throws "Operation not permitted" while it only waits for the user's approval.
+            daemonError = daemonService.status == .requiresApproval ? nil : error.localizedDescription
         }
         refreshDaemon()
         if openingSettings, daemonService.status == .requiresApproval {
@@ -134,9 +159,9 @@ final class InstallSteps: NSObject {
         let status = daemonService.status
         let detail = switch status {
         case .enabled: "Registered"
-        case .requiresApproval: "Allow it in System Settings → General → Login Items & Extensions"
-        case .notRegistered: "Not registered"
-        case .notFound: "Not found in the app bundle"
+        case .requiresApproval: "Turn on SecurityAgent in System Settings → General → Login Items & Extensions"
+        // macOS reports `.notFound`, not `.notRegistered`, before the first registration.
+        case .notRegistered, .notFound: "Not installed"
         @unknown default: "Unknown status \(status.rawValue)"
         }
         daemon = StepState(isOK: status == .enabled, detail: detail).noting(daemonError)
@@ -231,8 +256,11 @@ extension InstallSteps: @preconcurrency OSSystemExtensionRequestDelegate {
     }
 
     func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
-        systemExtension = StepState(
-            isOK: false, detail: "Allow it in System Settings → General → Login Items & Extensions")
+        systemExtension = StepState(isOK: false, detail: Self.extensionApproval)
+        // Otherwise `registerDaemon` has already opened it.
+        if enablesFilterWhenActive, daemonService.status == .enabled {
+            SMAppService.openSystemSettingsLoginItems()
+        }
     }
 
     func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
@@ -244,6 +272,7 @@ extension InstallSteps: @preconcurrency OSSystemExtensionRequestDelegate {
         case .willCompleteAfterReboot: StepState(isOK: false, detail: "Restart the Mac to finish activation")
         @unknown default: StepState(isOK: false, detail: "Unknown activation result \(result.rawValue)")
         }
+        if systemExtension.isOK { enableFilterIfRequested() }
     }
 
     func request(_ request: OSSystemExtensionRequest, didFailWithError error: any Error) {
@@ -256,6 +285,7 @@ extension InstallSteps: @preconcurrency OSSystemExtensionRequestDelegate {
                 return
             }
             log.error("extension activation failed: \(error.localizedDescription, privacy: .public)")
+            enablesFilterWhenActive = false
             extensionError = "Activation failed: \(error.localizedDescription)"
             systemExtension = StepState(isOK: false, detail: "Not active").noting(extensionError)
         } else if activation == nil {
@@ -271,10 +301,11 @@ extension InstallSteps: @preconcurrency OSSystemExtensionRequestDelegate {
         }) {
             StepState(isOK: true, detail: "Active, version \(active.bundleShortVersion) (\(active.bundleVersion))")
         } else if properties.contains(where: \.isAwaitingUserApproval) {
-            StepState(isOK: false, detail: "Allow it in System Settings → General → Login Items & Extensions")
+            StepState(isOK: false, detail: Self.extensionApproval)
         } else {
             StepState(isOK: false, detail: "Not installed")
         }
         systemExtension = state.noting(extensionError)
+        if systemExtension.isOK { enableFilterIfRequested() }
     }
 }

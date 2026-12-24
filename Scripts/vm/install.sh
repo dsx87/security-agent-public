@@ -80,11 +80,11 @@ EOF
 
 cat <<EOF
 == Installed /Applications/SecurityAgent.app in $VM; it opens in 2 s.
-On a fresh VM, launch installs nothing: click Register, Activate and Enable in Setup.
+On a fresh VM, launch installs nothing: click Install in Setup.
 Approve in the VM GUI, if prompted:
   1. System Settings > General > Login Items & Extensions: allow the SecurityAgent daemon.
   2. Same pane: allow the SecurityAgent network extension.
   3. The "would like to filter network content" prompt: Allow.
-  4. Setup step 5: System Settings > Privacy & Security > Full Disk Access: turn on SecurityAgent (admin password).
+  4. Optional, for file monitoring: System Settings > Privacy & Security > Full Disk Access: turn on SecurityAgent (admin password).
 Check in the VM: systemextensionsctl list; sudo launchctl print system/com.igorpivnyk.SecurityAgent.daemon
 EOF

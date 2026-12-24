@@ -24,12 +24,13 @@ The project focuses on Network Extension, privileged daemons, and Endpoint Secur
 Requires macOS 15 or later on Apple Silicon and an administrator account.
 
 1. Download the DMG from [Releases](https://github.com/dsx87/security-agent-public/releases) and drag SecurityAgent into Applications.
-2. Open the app. **Setup** opens and shows what is still missing, with a button next to each step.
-3. Click **Register** to add the background daemon, then **Activate** to request the network extension. macOS asks you to turn each one on in System Settings, under **Login Items & Extensions**, with an administrator password.
-4. Click **Enable** to start the filter, then **Allow** in the macOS prompt.
-5. For file monitoring, click **Open Privacy Settings** and turn on **SecurityAgent** under **Full Disk Access**.
+2. Open the app and click **Install** in **Setup**. That registers the background daemon and requests the network extension.
+3. In System Settings under **Login Items & Extensions**, turn on both switches for **SecurityAgent**: the background item and the network extension. macOS asks for an administrator password each time. It also shows an alert for the extension whose **Open System Settings** button takes you straight to that switch. If **Setup** still shows a warning afterwards, click **Install** again to go back to System Settings.
+4. The filter then turns itself on, and macOS asks you to confirm it. Click **Allow**.
 
-macOS asks for these approvals and the app cannot skip them. Without Full Disk Access, the **Files** tab stays empty and the menu-bar icon shows a warning, but network rules still work.
+macOS asks for these approvals and the app cannot skip them. File monitoring is optional: granting **Full Disk Access** in **Setup** lets SecurityAgent record per-app file activity and highlight sensitive paths in the **Files** tab. Without it, **Files** stays empty and everything else works.
+
+Release 1.0 does not have the **Install** button yet. Its **Setup** has a button for each step instead: **Register** for the daemon, **Activate** for the extension, and **Enable** for the filter.
 
 ### Try it
 
@@ -44,7 +45,7 @@ Both attempts appear in **Monitor**. Select a row and click **+ Rule from select
 
 ### Uninstall
 
-Use **Settings → General → Uninstall…**. It removes the filter configuration, network extension, daemon, and launch-at-login entry, and deletes policies, settings, history, and the change log. Drag SecurityAgent to the Trash afterwards. macOS may wait until the next restart to finish removing the extension.
+Use **Settings → General → Uninstall…**. It removes the filter configuration, network extension, daemon, and launch-at-login entry, and deletes policies, settings, history, and the change log. Drag SecurityAgent to the Trash afterwards. macOS may wait until the next restart to finish removing the extension, but you can install SecurityAgent again without restarting.
 
 ## Architecture
 
