@@ -588,8 +588,8 @@ The lists were taken from the daemons seen on sa-dev (macOS 15, 2026-12-19) and 
 
 Each image was copied to the VM with a quarantine flag, and `spctl` accepted it as `Notarized Developer ID`. Images and builds:
 
-- `SecurityAgent-1.0-3.dmg`, built from 15c4f67: tested on `sa-rel`, a fresh clone of `sa-dev-clean` (macOS 15.7.7).
-- `SecurityAgent-1.0-4.dmg`, built from the last code change before `v1.0`, SHA-256 `edab055415415c3902f217f2c2dec4cfe20d4256cbfebb69ade12ffedfc8c9fb`: tested on sa-26 (macOS 26.6.2). It differs from build 3 only in the uninstall sheet. **This is the released image.**
+- `SecurityAgent-1.0-3.dmg`: tested on `sa-rel`, a fresh clone of `sa-dev-clean` (macOS 15.7.7).
+- `SecurityAgent-1.0-4.dmg`, built from the last code change before `v1.0`, SHA-256 `edab055415415c3902f217f2c2dec4cfe20d4256cbfebb69ade12ffedfc8c9fb`: tested on sa-26 (macOS 26.6.2). It differs from build 3 only in the uninstall sheet. **This is the released 1.0 image.**
 
 | Check | macOS 15, build 3 | macOS 26, build 4 |
 |---|---|---|
