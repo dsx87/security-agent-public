@@ -30,8 +30,6 @@ Requires macOS 15 or later on Apple Silicon and an administrator account.
 
 macOS asks for these approvals and the app cannot skip them. File monitoring is optional: granting **Full Disk Access** in **Setup** lets SecurityAgent record per-app file activity and highlight sensitive paths in the **Files** tab. Without it, **Files** stays empty and everything else works.
 
-Release 1.0 does not have the **Install** button yet. Its **Setup** has a button for each step instead: **Register** for the daemon, **Activate** for the extension, and **Enable** for the filter.
-
 ### Try it
 
 Open **Policies…** from the menu bar, click **Import…**, and choose [`block-example-com.json`](Examples/policies/block-example-com.json). Then run:

@@ -584,12 +584,16 @@ The lists were taken from the daemons seen on sa-dev (macOS 15, 2026-12-19) and 
 - Mute and policy edits from two windows are applied in arrival order. The Settings list does not refresh after **Mute app** until the next edit or reopen. A failed **Mute app** error stays until the next load.
 - `MuteEntry` has a hand-written `Codable` with a fixed shape: `{"path":"…"}` or `{"app":{…target…},"name":"…"}` (the target in the same form as policy rules). `settings.json` and the `editMuteList` audit detail use it. The earlier `{"path":{"_0":"…"}}` form no longer loads: on a VM that ran an M3B build with saved mutes (sa-dev, sa-26), delete `/Library/Application Support/com.igorpivnyk.SecurityAgent/settings.json` before installing, or the whole file falls back to the defaults.
 
+## Release 1.1 (2026-12-25)
+
+`SecurityAgent-1.1-5.dmg`, built from 7a55cf5, SHA-256 `66207b2a7096ff7f30d3df7d73e8ee5eb90891a66c1da83a864ec74763289e19`. The signature, notarization and Gatekeeper were checked on the build Mac. The image was not installed in a VM: its code is the same as the Debug build tested in [Setup approvals](#setup-approvals-verified-2026-12-24-macos-1577-and-2662-clean-vms), apart from the version number.
+
 ## Release 1.0 smoke test (2026-12-23)
 
 Each image was copied to the VM with a quarantine flag, and `spctl` accepted it as `Notarized Developer ID`. Images and builds:
 
-- `SecurityAgent-1.0-3.dmg`, built from 15c4f67: tested on `sa-rel`, a fresh clone of `sa-dev-clean` (macOS 15.7.7).
-- `SecurityAgent-1.0-4.dmg`, built from the last code change before `v1.0`, SHA-256 `edab055415415c3902f217f2c2dec4cfe20d4256cbfebb69ade12ffedfc8c9fb`: tested on sa-26 (macOS 26.6.2). It differs from build 3 only in the uninstall sheet. **This is the released image.**
+- `SecurityAgent-1.0-3.dmg`: tested on `sa-rel`, a fresh clone of `sa-dev-clean` (macOS 15.7.7).
+- `SecurityAgent-1.0-4.dmg`, built from the last code change before `v1.0`, SHA-256 `edab055415415c3902f217f2c2dec4cfe20d4256cbfebb69ade12ffedfc8c9fb`: tested on sa-26 (macOS 26.6.2). It differs from build 3 only in the uninstall sheet. **This is the released 1.0 image.**
 
 | Check | macOS 15, build 3 | macOS 26, build 4 |
 |---|---|---|
