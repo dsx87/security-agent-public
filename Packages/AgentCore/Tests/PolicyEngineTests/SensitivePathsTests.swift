@@ -421,3 +421,11 @@ private let scanners = [
     let cookies = "/Users/alice/Library/Application Support/Google/Chrome/Default/Cookies"
     #expect(!isSensitive(builtIn, cookies, by: origin(helper, app: chromeApp)))
 }
+
+@Test func googleUpdaterOwnsTheChromeProfileOnly() {
+    let path = "/Users/alice/Library/Application Support/Google/Chrome/Crashpad/settings.dat"
+    let updater = origin(program("com.google.GoogleUpdater", team: "EQHXZ8M8AV"))
+    #expect(!isSensitive(builtIn, path, by: updater))
+    #expect(isSensitive(builtIn, "/Users/alice/.ssh/id_ed25519", by: updater))
+    #expect(isSensitive(builtIn, path, by: origin(program("com.google.GoogleUpdater", team: "TEAM000001"))))
+}

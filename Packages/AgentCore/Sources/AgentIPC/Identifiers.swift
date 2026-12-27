@@ -39,6 +39,14 @@ public struct AgentIdentifiers: Sendable, Equatable {
         return name
     }
 
+    /// `<short version> (<build>)`. The daemon reports it, and the app compares it with the daemon in its own bundle.
+    public static func version(inInfo info: [String: Any]?) -> String? {
+        guard let short = info?["CFBundleShortVersionString"] as? String,
+              let build = info?["CFBundleVersion"] as? String
+        else { return nil }
+        return "\(short) (\(build))"
+    }
+
     public var modifyRight: String { prefix + ".modify-protection" }
     public var readAllRight: String { prefix + ".read-all-activity" }
 

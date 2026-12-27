@@ -147,3 +147,14 @@ private let sample = AgentIdentifiers(teamID: "ABCDE12345", prefix: "com.example
 @Test func baseFilterMachServiceIsUnaffectedByTheInfoPlistLookup() {
     #expect(sample.filterMachService == "ABCDE12345.com.example.sa.filter.xpc")
 }
+
+@Test func versionJoinsShortVersionAndBuild() {
+    let info = ["CFBundleShortVersionString": "1.2", "CFBundleVersion": "6"]
+    #expect(AgentIdentifiers.version(inInfo: info) == "1.2 (6)")
+}
+
+@Test(arguments: ["CFBundleShortVersionString", "CFBundleVersion"])
+func versionNeedsBothKeys(only key: String) {
+    #expect(AgentIdentifiers.version(inInfo: [key: "1"]) == nil)
+    #expect(AgentIdentifiers.version(inInfo: nil) == nil)
+}

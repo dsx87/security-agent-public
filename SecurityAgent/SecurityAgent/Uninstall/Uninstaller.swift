@@ -33,6 +33,7 @@ final class Uninstaller: NSObject, Identifiable {
 
     @ObservationIgnored private let client: DaemonClient
     @ObservationIgnored private let ids: AgentIdentifiers
+    @ObservationIgnored private let steps: InstallSteps
     @ObservationIgnored private let log: Logger
     /// True once the daemon accepted `uninstall` in this run, so its deletion is armed.
     @ObservationIgnored private var isArmed = false
@@ -40,9 +41,10 @@ final class Uninstaller: NSObject, Identifiable {
     @ObservationIgnored private var deactivation: OSSystemExtensionRequest?
     @ObservationIgnored private var deactivationResult: CheckedContinuation<Void, any Error>?
 
-    init(client: DaemonClient, ids: AgentIdentifiers) {
+    init(client: DaemonClient, ids: AgentIdentifiers, steps: InstallSteps) {
         self.client = client
         self.ids = ids
+        self.steps = steps
         log = Logger(subsystem: ids.prefix, category: "app")
     }
 
@@ -95,6 +97,8 @@ final class Uninstaller: NSObject, Identifiable {
     private func perform(_ step: Step) async throws {
         switch step {
         case .data:
+            // Mid-replacement the daemon looks uninstalled, and is then registered again with its data.
+            while steps.isReplacingDaemon { try await Task.sleep(for: .milliseconds(100)) }
             let status = SMAppService.daemon(plistName: "\(ids.daemon).plist").status
             if status == .notRegistered || status == .notFound { return }
             try await client.uninstall()
@@ -112,6 +116,7 @@ final class Uninstaller: NSObject, Identifiable {
             if service.status != .notRegistered, service.status != .notFound {
                 try await service.unregister()
             }
+            UserDefaults.standard.removeObject(forKey: InstallSteps.replacingDaemonKey)
             // The same path as the daemon's main.swift. Root 0700, but its existence is visible to the app.
             let stateDirectory = "/Library/Application Support/\(ids.prefix)"
             leftoverData = FileManager.default.fileExists(atPath: stateDirectory) ? stateDirectory : nil

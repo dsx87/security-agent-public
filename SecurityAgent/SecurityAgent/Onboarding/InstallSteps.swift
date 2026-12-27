@@ -30,6 +30,12 @@ final class InstallSteps: NSObject {
     @ObservationIgnored private let ids: AgentIdentifiers
     @ObservationIgnored private let log: Logger
     @ObservationIgnored private let daemonService: SMAppService
+    /// Read from the daemon's executable: Debug builds stamp a new build version into the app's Info.plist only.
+    /// Read each time: another user's session can update the app and the daemon while this copy runs.
+    var bundledDaemonVersion: String? {
+        let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/SecurityAgentDaemon")
+        return AgentIdentifiers.version(inInfo: CFBundleCopyInfoDictionaryForURL(executable as CFURL) as? [String: Any])
+    }
     @ObservationIgnored private var daemonError: String?
     @ObservationIgnored private var extensionError: String?
     @ObservationIgnored private var filterError: String?
@@ -38,6 +44,11 @@ final class InstallSteps: NSObject {
     /// Set only by `install()`, so an update never turns on a filter the user turned off.
     @ObservationIgnored private var enablesFilterWhenActive = false
 
+    @ObservationIgnored private(set) var isReplacingDaemon = false
+
+    /// Set from before `replaceOutdatedDaemon` unregisters the daemon until it is registered again, so a quit or a
+    /// failure in between does not look like an uninstall.
+    static let replacingDaemonKey = "replacingDaemon"
     private static let extensionApproval =
         "Turn on SecurityAgent in System Settings → General → Login Items & Extensions → Network Extensions"
 
@@ -60,10 +71,12 @@ final class InstallSteps: NSObject {
     /// Re-submits the activation request (installs updates) and re-registers the daemon if needed.
     /// Skipped outside /Applications: a registration there would point at the bundle about to move. Skipped while
     /// the daemon is not registered: nothing is installed (or it was uninstalled), and Onboarding does the first install.
+    /// A replacement that the last run did not finish is the exception; `replaceOutdatedDaemon` registers that daemon.
     func performLaunchMaintenance() {
         let status = daemonService.status
-        guard isInApplications, status != .notRegistered, status != .notFound else { return }
-        if status != .enabled {
+        let isRegistered = status == .enabled || status == .requiresApproval
+        guard isInApplications, isRegistered || UserDefaults.standard.bool(forKey: Self.replacingDaemonKey) else { return }
+        if status == .requiresApproval {
             registerDaemon(openingSettings: false)
         }
         submitActivation()
@@ -149,13 +162,54 @@ final class InstallSteps: NSObject {
             // `register()` also throws "Operation not permitted" while it only waits for the user's approval.
             daemonError = daemonService.status == .requiresApproval ? nil : error.localizedDescription
         }
+        if [.enabled, .requiresApproval].contains(daemonService.status) {
+            UserDefaults.standard.removeObject(forKey: Self.replacingDaemonKey)
+        }
         refreshDaemon()
         if openingSettings, daemonService.status == .requiresApproval {
             SMAppService.openSystemSettingsLoginItems()
         }
     }
 
+    /// launchd keeps the old daemon running after the app is replaced, and the registration stays `.enabled`.
+    /// `unregister()` returns once that daemon has exited; the filter keeps enforcing its saved rules meanwhile.
+    func replaceOutdatedDaemon(client: DaemonClient) async {
+        guard isInApplications, !isReplacingDaemon else { return }
+        isReplacingDaemon = true
+        defer {
+            isReplacingDaemon = false
+            refreshDaemon()
+        }
+        if daemonService.status == .enabled {
+            guard let bundledDaemonVersion, let running = try? await client.status().version,
+                  running != bundledDaemonVersion
+            else { return }
+            log.info("replacing daemon \(running, privacy: .public) with \(bundledDaemonVersion, privacy: .public)")
+            UserDefaults.standard.set(true, forKey: Self.replacingDaemonKey)
+            do {
+                try await daemonService.unregister()
+            } catch {
+                log.error("daemon unregister failed: \(error.localizedDescription, privacy: .public)")
+                UserDefaults.standard.removeObject(forKey: Self.replacingDaemonKey)
+                return
+            }
+        } else {
+            guard UserDefaults.standard.bool(forKey: Self.replacingDaemonKey) else { return }
+        }
+        // Right after `unregister()` macOS can refuse with "Operation not permitted", although the approval is kept.
+        for _ in 0..<10 {
+            registerDaemon(openingSettings: false)
+            if [.enabled, .requiresApproval].contains(daemonService.status) { return }
+            try? await Task.sleep(for: .seconds(1))
+        }
+    }
+
     private func refreshDaemon() {
+        // The gap is not a missing install: `.checking` keeps Setup closed and its button disabled.
+        guard !isReplacingDaemon else {
+            daemon = .checking
+            return
+        }
         let status = daemonService.status
         let detail = switch status {
         case .enabled: "Registered"

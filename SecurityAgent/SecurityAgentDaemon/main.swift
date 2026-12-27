@@ -10,7 +10,7 @@ guard let ids = AgentIdentifiers.fromMainBundle() else {
     exit(EXIT_FAILURE)
 }
 
-let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
+let version = AgentIdentifiers.version(inInfo: Bundle.main.infoDictionary) ?? "unknown"
 daemonLog.info("daemon started: version \(version, privacy: .public), pid \(getpid()), ppid \(getppid())")
 
 let stateDirectory = URL(fileURLWithPath: "/Library/Application Support", isDirectory: true)

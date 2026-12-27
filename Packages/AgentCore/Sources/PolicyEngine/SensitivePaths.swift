@@ -62,8 +62,13 @@ public struct SensitivePaths: Sendable {
             "com.apple.Safari.SafariLinkExtension", "com.apple.Safari.SafariWidgetExtension", "com.apple.Safari.SearchHelper",
             "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
         ].map { .platform(signingID: $0) }
-        // Unverified: third-party signing and team ids from each vendor's published signature, not checked on a VM.
-        let chrome: [TargetMatch] = [.signed(signingID: "com.google.Chrome", teamID: "EQHXZ8M8AV")]
+        // Third-party signing and team ids. Chrome, Firefox and Brave were checked on macOS 26 (2026-12-27); Arc comes
+        // from the vendor's published signature and is not checked on a VM.
+        // The updater runs from ~/Library/Application Support/Google, outside the Chrome app.
+        let chrome: [TargetMatch] = [
+            .signed(signingID: "com.google.Chrome", teamID: "EQHXZ8M8AV"),
+            .signed(signingID: "com.google.GoogleUpdater", teamID: "EQHXZ8M8AV"),
+        ]
         let firefox: [TargetMatch] = [.signed(signingID: "org.mozilla.firefox", teamID: "43AQ936H96")]
         let arc: [TargetMatch] = [.signed(signingID: "company.thebrowser.Browser", teamID: "S6N382Y83G")]
         let brave: [TargetMatch] = [.signed(signingID: "com.brave.Browser", teamID: "KL8N8XSYF4")]

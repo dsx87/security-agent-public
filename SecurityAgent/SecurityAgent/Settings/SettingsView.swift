@@ -6,10 +6,11 @@ struct SettingsView: View {
     @Bindable var model: SettingsModel
     let client: DaemonClient
     let ids: AgentIdentifiers
+    let steps: InstallSteps
 
     var body: some View {
         TabView {
-            Tab("General", systemImage: "gearshape") { GeneralTab(model: model, client: client, ids: ids) }
+            Tab("General", systemImage: "gearshape") { GeneralTab(model: model, client: client, ids: ids, steps: steps) }
             Tab("Change log", systemImage: "list.bullet.rectangle") { ChangeLogView(model: model) }
         }
         .frame(minWidth: 860, minHeight: 480)
@@ -22,6 +23,7 @@ private struct GeneralTab: View {
     @Bindable var model: SettingsModel
     let client: DaemonClient
     let ids: AgentIdentifiers
+    let steps: InstallSteps
     @Environment(\.openWindow) private var openWindow
     @State private var uninstaller: Uninstaller?
 
@@ -70,7 +72,9 @@ private struct GeneralTab: View {
             Section("Protection") {
                 HStack {
                     Button("Protection Status…") { openWindow(id: WindowID.protection) }
-                    Button("Uninstall…", role: .destructive) { uninstaller = Uninstaller(client: client, ids: ids) }
+                    Button("Uninstall…", role: .destructive) {
+                        uninstaller = Uninstaller(client: client, ids: ids, steps: steps)
+                    }
                 }
             }
         }

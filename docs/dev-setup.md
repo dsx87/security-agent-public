@@ -221,6 +221,18 @@ Measured with a throwaway daemon build. It logged the result of `AuthorizationCo
 
 Consequence for M2 Part B1: the audit entry records the caller's UID and name (audit token + `getpwuid_r`), plus `authenticated_as` from CopyInfo, taken only on success.
 
+## VM tests without passwords (verified 2026-12-27, macOS 15.7.7 and 26.6.2)
+
+`Scripts/vm/no-password.sh --vm NAME` (on the host) sets the authorization rules behind the admin prompts to `allow` inside a running VM. The app is unchanged, so this also works with a release image. Use a disposable clone.
+
+- The daemon writes its own two rules again at every start. Run the script after each install, daemon start and reboot.
+- The macOS rules survive a reboot. The Full Disk Access switch asks for four rights at once, listed in the script.
+- The change log has no `authenticated_as` for changes made this way.
+- `tart clone` keeps the daemon, extension, filter and Full Disk Access approvals.
+- To test the prompts themselves (Cancel, standard user), use a VM where the script was not run.
+
+Passed with no password on both: clean install, Full Disk Access, uninstall, disabling a policy, **All users** in the change log, the reboot. The script refuses a stopped VM and a machine that is not virtual.
+
 ## Notification and uninstall facts (verified 2026-12-15, macOS 15 guests)
 
 Measured with a throwaway build on sa-dbg (SIP off) and a disposable clone of sa-dev (SIP on).
@@ -438,7 +450,7 @@ Identity parity:
 - curl: the NE identity equals the eslogger identity (path, cdhash, uid, signing id). The responsible pid is not curl, so attribution goes to the enclosing bundle.
 - Safari and WebKit: `CodePath.normalized` maps `/System/Volumes/Preboot/Cryptexes/OS/` and `/System/Volumes/Preboot/Cryptexes/Incoming/OS/` to `/`. The NE reports WebKit.Networking under `/System/Library/Frameworks`. The Safari.app cryptex path is identical on both sides and is not mapped.
 - Platform flag: on stock macOS 26 (sa-26), Safari, WebKit.Networking and Finder have platform identifier 26 and `is_platform_binary` true. The host 26.7.3 reads differently (see [Known limits (M3 Part A)](#known-limits-m3-part-a)).
-- Chrome helpers: not checked (Chrome is not installed in the VMs).
+- Chrome helpers: not checked here; file access checked later, see [Known limits (M3 Part B)](#known-limits-m3-part-b).
 
 Fixtures: 9 per macOS version in `Packages/AgentCore/Tests/DaemonCoreTests/Fixtures/eslogger/15` and `.../26`. The decoder tests pass on both.
 
@@ -555,12 +567,12 @@ The built-in list in `PolicyEngine/SensitivePaths.swift` (`SensitivePaths.builtI
 | `~/.ssh/**`, `~/.aws/**`, `~/.config/gcloud/**`, `~/.kube/**`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.cargo/credentials.toml`, `**/.env`, `**/.env.*` | every | disk scanners |
 | `~/Library/Keychains/**` | every | Keychain list (platform), disk scanners |
 | `~/Library/Safari/**`, `~/Library/Containers/com.apple.Safari/**` | every | Safari list (platform), disk scanners |
-| `~/Library/Application Support/Google/Chrome/**` | every | `com.google.Chrome`, team `EQHXZ8M8AV`; disk scanners |
+| `~/Library/Application Support/Google/Chrome/**` | every | `com.google.Chrome`, `com.google.GoogleUpdater`, team `EQHXZ8M8AV`; disk scanners |
 | `~/Library/Application Support/Firefox/Profiles/**` | every | `org.mozilla.firefox`, team `43AQ936H96`; disk scanners |
 | `~/Library/Application Support/Arc/**` | every | `company.thebrowser.Browser`, team `S6N382Y83G`; disk scanners |
 | `~/Library/Application Support/BraveSoftware/**` | every | `com.brave.Browser`, team `KL8N8XSYF4`; disk scanners |
 
-Platform owners match the process signing ID only (see [Known limits (M3 Part B)](#known-limits-m3-part-b)). Browser owners are unverified (same section).
+Platform owners match the process signing ID only (see [Known limits (M3 Part B)](#known-limits-m3-part-b)). Chrome, Firefox and Brave are checked on a VM; Arc is not (same section).
 
 - Keychain list: `com.apple.securityd`, `com.apple.secd`, `com.apple.trustd`, `com.apple.networkserviceproxy`, `com.apple.identityservicesd`, `com.apple.accountsd`, `com.apple.sharingd`, `com.apple.talagent`, `com.apple.assistantd`, `com.apple.dataaccess.dataaccessd`, `com.apple.security.XPCKeychainSandboxCheck`, `com.apple.Spotlight`, `com.apple.Safari`, `com.apple.ScopedBookmarkAgent`, `com.apple.studentd`.
 - Disk scanners (owners of every entry): `com.apple.StorageManagement.Service` (storage sizes for System Settings), `com.apple.apfsd` (APFS maintenance).
@@ -571,7 +583,8 @@ The lists were taken from the daemons seen on sa-dev (macOS 15, 2026-12-19) and 
 ## Known limits (M3 Part B)
 
 - The sensitive list is built in and not editable (MVP §4). Sensitive is display only: recording, rules and would-block counts are the same with or without it.
-- Browser owners other than Safari are unverified. Chrome, Firefox, Arc and Brave signing and team ids come from vendors' published signatures and are not checked on a VM (`SensitivePaths.swift`).
+- The Arc owner is unverified: its signing and team ids come from the vendor's published signature (`SensitivePaths.swift`). Chrome, Firefox and Brave were checked on macOS 26.6.2 (2026-12-27): two sites in each, and none of their own profile accesses, helpers included, counted as sensitive. `cat` and `find` on the same profiles did.
+- Google's updater (`com.google.GoogleUpdater`, installed in `~/Library/Application Support/Google`, outside the Chrome app) reads `Chrome/Crashpad/settings.dat`. It is a Chrome owner since 2026-12-27, so none of its accesses to the Chrome profile count as sensitive.
 - An Apple daemon missing from the owner lists (for example on macOS 26, or with iCloud signed in) shows as sensitive.
 - `sshd-session` reading `authorized_keys` shows at each SSH login. `security` reading the keychain shows (deliberate).
 - `~` is the home of the event's user (the process uid). `sudo cat /Users/alice/.ssh/id_ed25519` (root) or another user reading alice's keys is not counted.
@@ -583,6 +596,30 @@ The lists were taken from the daemons seen on sa-dev (macOS 15, 2026-12-19) and 
 - Muting applies to file activity only and never counts toward rules (the Settings note: "Muted file activity is not recorded and never counts toward file rules."). A `**` mute entry mutes all file activity (admin only, audited).
 - Mute and policy edits from two windows are applied in arrival order. The Settings list does not refresh after **Mute app** until the next edit or reopen. A failed **Mute app** error stays until the next load.
 - `MuteEntry` has a hand-written `Codable` with a fixed shape: `{"path":"…"}` or `{"app":{…target…},"name":"…"}` (the target in the same form as policy rules). `settings.json` and the `editMuteList` audit detail use it. The earlier `{"path":{"_0":"…"}}` form no longer loads: on a VM that ran an M3B build with saved mutes (sa-dev, sa-26), delete `/Library/Application Support/com.igorpivnyk.SecurityAgent/settings.json` before installing, or the whole file falls back to the defaults.
+
+## Daemon update (verified 2026-12-26, sa-dev, macOS 15.7.7)
+
+launchd keeps the old daemon running after the app is replaced. At launch, the app compares the running daemon's version and build with the daemon in its own bundle. If they differ, it calls `unregister()`, then `register()` (`InstallSteps.replaceOutdatedDaemon`).
+
+- Right after `unregister()`, `register()` failed every time with "Operation not permitted", although macOS still listed the daemon as allowed. The retry 1 s later worked, with no new approval. The app tries up to 10 times.
+- In-place updates from the released 1.1 to build 5, and from build 5 to 4: the new daemon started about 1.1 s after the old one stopped, and the extension reconnected within 0.1 s of that. Policies were kept.
+- App killed between `unregister()` and `register()`: no daemon ran until the app was opened again, which registered it. The app keeps a marker (`replacingDaemon` in its defaults) until the daemon is registered; an uninstall clears it.
+- Opening the same version again left the daemon running.
+- Debug builds of one `CURRENT_PROJECT_VERSION` have the same daemon version, so `Scripts/vm/install.sh` still restarts the daemon itself.
+- macOS 26.6.2 (2026-12-27), 1.0 (4) to 1.1 (5): same result, a gap of about 1.1 s, no prompt, policies kept, extension reconnected. Still correct after a restart.
+- Standard user (2026-12-27, macOS 15.7.7 and 26.6.2, stock authorization rules): the app replaced as root, then opened by a user without admin rights. The daemon was replaced with no prompt, after a gap of 0.9 s and 1.4 s.
+- **Re-enable** (26, 2026-12-27), with a 1.0 daemon behind a running 1.1 app: Protection Status shows "Still running version 1.0…", and the button replaces the daemon in about 1.1 s.
+- Uninstall during a replacement (26, 2026-12-27): `Uninstaller` waits for `replaceOutdatedDaemon` before its first step. Before this fix it took the daemon for removed and showed every step as "Removed", and the replacement then registered the daemon again with its data. Checked with the daemon's plist hidden from the bundle: for 3.5 s, the uninstall waited and then removed the daemon and the data; for 6 s, macOS asked for the daemon's approval again, and the uninstall stopped at step 1 with **Retry**.
+
+## Release 1.2 (2026-12-27)
+
+`SecurityAgent-1.2-6.dmg`, built from the code tagged `v1.2`, SHA-256 `dff33727b717d5b81466fefb4be27b51b5ef4a1089093ede23aa4fca27c07ab5`. Tested on a clone of sa-dev (macOS 15.7.7):
+
+- `spctl` accepted the quarantined image and the app inside as `Notarized Developer ID`. The app was opened without the quarantine flag.
+- Update from the released `SecurityAgent-1.1-5.dmg`: the daemon was replaced about 1.2 s after the app opened, the extension went from 1.1 (5) to 1.2 (6), the five policies were kept, and no restart or approval was needed.
+- `m1-run.sh`: pass, both phases, including the reboot.
+
+This image was not installed on macOS 26. The daemon update was checked there with earlier builds (see [Daemon update](#daemon-update-verified-2026-12-26-sa-dev-macos-1577)).
 
 ## Release 1.1 (2026-12-25)
 
@@ -625,8 +662,8 @@ One-button Setup, Debug builds of 2026-12-24:
 - Filter turned off in Settings, then a newer build installed (15): the filter stays off, the icon warns, and **Re-enable** turns it on with no prompt.
 - Restart after the install (26): daemon, extension and filter come back, and Setup stays closed without Full Disk Access.
 - Full Disk Access (both): Setup shows "Granted" and Files lists activity. On 26 the running daemon picked it up 4 s after the grant. macOS offers to quit and reopen the app; **Later** works too.
-- Not tested: **Don't Allow** in the filter prompt. By the code, the save fails, the Filter row shows the error, and **Install** asks again.
-- Not tested on 15: quitting the app before the approvals.
+- **Don't Allow** in the filter prompt (15, 2026-12-27): the Filter row shows "Not configured (Could not save the configuration: permission denied)", and **Install** asks again.
+- App quit before any approval, daemon approved while it was closed (15, 2026-12-27): as on 26. Setup opens at the next launch, **Install** opens Settings, and the extension's switch is under **Network Extensions** ⓘ. The filter prompt then appears by itself.
 
 ## Known limits
 

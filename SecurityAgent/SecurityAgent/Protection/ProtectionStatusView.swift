@@ -30,6 +30,12 @@ final class ProtectionStatus {
     var daemon: StepState {
         guard steps.daemon.isOK else { return steps.daemon }
         if let daemonStatus {
+            // Outside /Applications this copy is not the installed one, so its version says nothing about the daemon.
+            if steps.isInApplications, let bundled = steps.bundledDaemonVersion, daemonStatus.version != bundled {
+                return StepState(
+                    isOK: false,
+                    detail: "Still running version \(daemonStatus.version). Restart the Mac to finish the update to \(bundled)")
+            }
             return StepState(isOK: true, detail: "Running, version \(daemonStatus.version)")
         }
         return StepState(isOK: false, detail: "Registered but not reachable: \(daemonError ?? "no reply yet")")
@@ -122,10 +128,20 @@ final class ProtectionStatus {
         hasQueriedDaemon = true
     }
 
+    /// `register()` leaves a registered daemon running, so an outdated one is replaced first.
+    func reenableDaemon() async {
+        guard !steps.isReplacingDaemon else { return }
+        await steps.replaceOutdatedDaemon(client: client)
+        if !steps.daemon.isOK { steps.registerDaemon(openingSettings: true) }
+        await refresh()
+    }
+
     /// Keeps the menu-bar icon current while no window is open.
     func startMonitoring() {
         guard monitor == nil else { return }
         monitor = Task {
+            // Before the first refresh, so the short gap does not open Setup.
+            await steps.replaceOutdatedDaemon(client: client)
             while !Task.isCancelled {
                 await refresh()
                 try? await Task.sleep(for: Self.refreshInterval)
@@ -142,7 +158,7 @@ struct ProtectionStatusView: View {
         VStack(alignment: .leading, spacing: 16) {
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 12) {
                 StatusRow(title: "Daemon", state: status.daemon) {
-                    Button("Re-enable") { steps.registerDaemon(openingSettings: true) }
+                    Button("Re-enable") { Task { await status.reenableDaemon() } }
                         .disabled(!steps.isInApplications)
                 }
                 StatusRow(title: "Network extension", state: steps.systemExtension) {
